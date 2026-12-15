@@ -87,7 +87,7 @@ class FreeLLMRouter:
         budget_guard: TokenBudgetGuard | None = None,
         google_client: GoogleGenAIProviderClient | None = None,
         openai_client: OpenAICompatibleProviderClient | None = None,
-        max_models_per_provider: int = 3,
+        max_models_per_provider: int = 5,
     ) -> None:
         self.settings = settings
         self.discovery = discovery or ModelDiscoveryService(settings)
@@ -188,6 +188,23 @@ class FreeLLMRouter:
                     )
                     return response
                 except LLMRateLimitError as exc:
+                    err_lower = str(exc).lower()
+                    is_model_token_cap = (
+                        "request too large for model" in err_lower
+                        or "reduce max_tokens" in err_lower
+                        or "output tokens per minute" in err_lower
+                    )
+                    if is_model_token_cap:
+                        self.health_tracker.mark_model_unavailable(
+                            provider_name, model, cooldown_seconds=120
+                        )
+                        attempts.append(f"{provider_name}/{model}: model token cap ({exc})")
+                        logger.warning(
+                            "Model token cap on %s/%s; trying next model on provider.",
+                            provider_name,
+                            model,
+                        )
+                        break
                     self.health_tracker.mark_rate_limited(
                         provider=provider_name,
                         key_index=key_index,
@@ -209,8 +226,10 @@ class FreeLLMRouter:
                     logger.warning("Model unavailable %s/%s; skipping model.", provider_name, model)
                     break
                 except LLMProviderError as exc:
-                    self.health_tracker.mark_transient_failure(
-                        provider_name, key_index, reason=str(exc)
+                    # Scope transient 503/empty-content/timeout failures to this model so sibling
+                    # healthy models on the same provider can still be tried immediately.
+                    self.health_tracker.mark_model_unavailable(
+                        provider_name, model, cooldown_seconds=45
                     )
                     attempts.append(f"{provider_name}[k{key_index}]/{model}: {exc}")
                     logger.warning("Provider error on %s/%s: %s", provider_name, model, exc)

@@ -1,7 +1,9 @@
-"""Autonomous Data Science agents (Layer 1: ChiefDSEditor & BusinessFramingAgent)."""
+"""Pipeline agents for dnr-ds-forge."""
 
 from dnr_ds_forge.agents.base import AgentContext, BaseAgent
 from dnr_ds_forge.agents.business_framing import BusinessFramingAgent
+from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
+from dnr_ds_forge.agents.data_scout import OpenDataScoutAgent
 from dnr_ds_forge.agents.triage_editor import ChiefDSEditor
 
 __all__ = [
@@ -9,4 +11,6 @@ __all__ = [
     "BaseAgent",
     "BusinessFramingAgent",
     "ChiefDSEditor",
+    "DataPrepEDAAgent",
+    "OpenDataScoutAgent",
 ]

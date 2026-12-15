@@ -149,10 +149,10 @@ def triage_cmd(
 def run_cmd(
     window_days: int = typer.Option(7, "--window-days", "-w", min=1, max=90),
     stop_after: PipelinePhase = typer.Option(
-        PipelinePhase.FRAMING,
+        PipelinePhase.DATA_PREP,
         "--stop-after",
         case_sensitive=False,
-        help="Stop cleanly after completing this phase (Layer 1 supports intake, triage, framing).",
+        help="Stop cleanly after completing this phase (Layers 1-2: intake, triage, framing, data_scout, data_prep).",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -204,9 +204,62 @@ def run_cmd(
             )
         )
 
+    if result.data_manifest:
+        _render_data_manifest(result.data_manifest)
+
+    if result.eda_report:
+        _render_eda_report(result.eda_report, result.workspace_dir)
+
     console.print(
         f"[green]Run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value} "
         f"| tokens={result.checkpoint.tokens_used} | checkpoint={result.checkpoint_path}[/green]"
+    )
+
+
+def _render_data_manifest(manifest) -> None:
+    table = Table(title=f"Phase 2 — Open Data Scout (status={manifest.status.value})")
+    table.add_column("File", style="bold cyan")
+    table.add_column("Source")
+    table.add_column("Rows", justify="right")
+    table.add_column("Cols", justify="right")
+    table.add_column("Encoding")
+    table.add_column("SHA-256 (prefix)")
+
+    for vf in manifest.verified_files:
+        table.add_row(
+            Path(vf.local_path).name,
+            vf.source_name[:45],
+            f"{vf.row_count:,}",
+            str(len(vf.column_names)),
+            vf.encoding,
+            vf.sha256[:14],
+        )
+    console.print(table)
+    if manifest.human_input_request:
+        console.print(
+            Panel(
+                manifest.human_input_request.instructions,
+                title="Paused — WAITING_HUMAN_INPUT",
+                border_style="yellow",
+            )
+        )
+
+
+def _render_eda_report(report, workspace_dir: Path | None) -> None:
+    lines = [
+        f"[bold]Workspace:[/bold] {workspace_dir}",
+        f"[bold]Processed Dataset:[/bold] {report.processed_dataset_path} ({report.row_count_clean:,} rows x {report.column_count} cols)",
+        f"[bold]Temporal Coverage:[/bold] {report.temporal_coverage or 'N/A'}",
+        f"[bold]Data Dictionary:[/bold] {report.data_dictionary_path}",
+        f"[bold]Schema Tests Passed:[/bold] {'YES' if report.data_schema_tests_passed else 'NO'}",
+        "[bold]Top Findings:[/bold]\n  - " + "\n  - ".join(report.preliminary_findings[:4]),
+    ]
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="Phase 3 — Data Prep & Honest EDA (03_eda_report.json)",
+            border_style="green",
+        )
     )
 
 

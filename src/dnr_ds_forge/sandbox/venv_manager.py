@@ -1,0 +1,249 @@
+"""Isolated per-project `.venv` lifecycle manager for generated DS workspaces."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BASE_DS_PACKAGES: tuple[str, ...] = (
+    "pandas>=2.2.0",
+    "numpy>=1.26.0",
+    "openpyxl>=3.1.0",
+    "httpx>=0.27.0",
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+)
+
+
+class VenvCreationError(RuntimeError):
+    """Raised when creating or provisioning a workspace `.venv` fails."""
+
+
+class WorkspaceVenvManager:
+    """Creates and manages an isolated `.venv` inside a weekly project workspace."""
+
+    def __init__(
+        self,
+        workspace_dir: Path,
+        *,
+        venv_name: str = ".venv",
+        prefer_uv: bool = True,
+        base_python: str | None = None,
+    ) -> None:
+        self.workspace_dir = workspace_dir.resolve()
+        self.venv_dir = self.workspace_dir / venv_name
+        self.prefer_uv = prefer_uv
+        self.base_python = base_python or sys.executable
+        self._uv_bin = shutil.which("uv") if prefer_uv else None
+
+    @property
+    def bin_dir(self) -> Path:
+        scripts = self.venv_dir / "Scripts"
+        if os.name == "nt" or (scripts.exists() and not (self.venv_dir / "bin").exists()):
+            return scripts
+        return self.venv_dir / "bin"
+
+    @property
+    def python_executable(self) -> Path:
+        exe = "python.exe" if os.name == "nt" else "python"
+        return self.bin_dir / exe
+
+    @property
+    def pytest_executable(self) -> Path:
+        exe = "pytest.exe" if os.name == "nt" else "pytest"
+        return self.bin_dir / exe
+
+    @property
+    def ruff_executable(self) -> Path:
+        exe = "ruff.exe" if os.name == "nt" else "ruff"
+        return self.bin_dir / exe
+
+    def exists(self) -> bool:
+        return self.python_executable.exists()
+
+    def ensure_venv(self, timeout_seconds: int = 180) -> Path:
+        """Create the isolated `.venv` if missing and return its python executable path."""
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        if self.exists():
+            return self.python_executable
+
+        start = time.monotonic()
+        if self._uv_bin:
+            cmd = [
+                self._uv_bin,
+                "venv",
+                "--python",
+                self.base_python,
+                str(self.venv_dir),
+            ]
+            logger.info("Creating isolated workspace venv with uv at %s", self.venv_dir)
+            proc = subprocess.run(
+                cmd,
+                cwd=str(self.workspace_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if proc.returncode == 0 and self.exists():
+                logger.info(
+                    "Created uv venv at %s in %.2fs",
+                    self.venv_dir,
+                    time.monotonic() - start,
+                )
+                return self.python_executable
+            logger.warning(
+                "uv venv failed (rc=%d), falling back to stdlib venv: %s",
+                proc.returncode,
+                (proc.stderr or proc.stdout).strip()[:400],
+            )
+
+        cmd = [self.base_python, "-m", "venv", str(self.venv_dir)]
+        logger.info("Creating isolated workspace venv with stdlib venv at %s", self.venv_dir)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(self.workspace_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if proc.returncode != 0 or not self.exists():
+            raise VenvCreationError(
+                f"Failed to create workspace venv at {self.venv_dir} (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()[:800]}"
+            )
+        logger.info(
+            "Created stdlib venv at %s in %.2fs",
+            self.venv_dir,
+            time.monotonic() - start,
+        )
+        return self.python_executable
+
+    def install_packages(
+        self,
+        packages: Sequence[str],
+        *,
+        timeout_seconds: int = 300,
+    ) -> tuple[int, str, str]:
+        """Install Python packages into the workspace `.venv`."""
+        cleaned = [pkg.strip() for pkg in packages if pkg and pkg.strip()]
+        if not cleaned:
+            return 0, "", ""
+
+        python_exe = self.ensure_venv()
+        start = time.monotonic()
+
+        if self._uv_bin:
+            cmd = [
+                self._uv_bin,
+                "pip",
+                "install",
+                "--python",
+                str(python_exe),
+                *cleaned,
+            ]
+            proc = subprocess.run(
+                cmd,
+                cwd=str(self.workspace_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if proc.returncode == 0:
+                logger.info(
+                    "Installed %d packages with uv in %.2fs: %s",
+                    len(cleaned),
+                    time.monotonic() - start,
+                    ", ".join(cleaned),
+                )
+                return proc.returncode, proc.stdout, proc.stderr
+            logger.warning(
+                "uv pip install failed (rc=%d), trying pip fallback: %s",
+                proc.returncode,
+                (proc.stderr or proc.stdout).strip()[:400],
+            )
+
+        cmd = [str(python_exe), "-m", "pip", "install", "--quiet", *cleaned]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(self.workspace_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise VenvCreationError(
+                f"Failed to install packages {cleaned} into {self.venv_dir} (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()[:1000]}"
+            )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def ensure_base_ds_packages(
+        self,
+        extra_packages: Sequence[str] | None = None,
+        *,
+        timeout_seconds: int = 300,
+    ) -> Path:
+        """Ensure `.venv` exists and has the baseline DS + test + lint stack installed."""
+        python_exe = self.ensure_venv()
+        requested = list(DEFAULT_BASE_DS_PACKAGES)
+        if extra_packages:
+            for pkg in extra_packages:
+                if pkg not in requested:
+                    requested.append(pkg)
+
+        if not self._imports_available(["pandas", "numpy", "openpyxl", "httpx", "pytest", "ruff"]):
+            self.install_packages(requested, timeout_seconds=timeout_seconds)
+        elif extra_packages:
+            self.install_packages(list(extra_packages), timeout_seconds=timeout_seconds)
+        return python_exe
+
+    def _imports_available(self, modules: Sequence[str]) -> bool:
+        """Quick check whether required modules/tools are already installed in the venv."""
+        if not self.exists():
+            return False
+        python_modules = [m for m in modules if m != "ruff"]
+        if "ruff" in modules and not self.ruff_executable.exists():
+            return False
+        if not python_modules:
+            return True
+        code = "; ".join(f"import {mod}" for mod in python_modules)
+        proc = subprocess.run(
+            [str(self.python_executable), "-c", code],
+            cwd=str(self.workspace_dir),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def build_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+        """Build an isolated subprocess environment pinned to this workspace `.venv`."""
+        env = dict(os.environ)
+        env["VIRTUAL_ENV"] = str(self.venv_dir)
+        existing_path = env.get("PATH", "")
+        env["PATH"] = f"{self.bin_dir}{os.pathsep}{existing_path}" if existing_path else str(self.bin_dir)
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{self.workspace_dir}{os.pathsep}{existing_py}"
+            if existing_py
+            else str(self.workspace_dir)
+        )
+        env["PYTHONUNBUFFERED"] = "1"
+        env["MPLBACKEND"] = "Agg"
+        env.pop("PYTHONHOME", None)
+        if extra_env:
+            env.update(extra_env)
+        return env

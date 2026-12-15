@@ -1,4 +1,4 @@
-"""State-machine orchestrator with atomic checkpointing (Layer 1: Intake -> Triage -> Framing)."""
+"""State-machine orchestrator with atomic checkpointing (Layers 1-2: Intake -> Data Prep & EDA)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,17 @@ from pathlib import Path
 
 from dnr_ds_forge.agents.base import AgentContext
 from dnr_ds_forge.agents.business_framing import BusinessFramingAgent
+from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
+from dnr_ds_forge.agents.data_scout import OpenDataScoutAgent
 from dnr_ds_forge.agents.triage_editor import ChiefDSEditor
 from dnr_ds_forge.config import ForgeSettings
+from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
 from dnr_ds_forge.contracts.pipeline_contracts import (
+    DataManifestArtifact,
+    DataManifestStatus,
+    EDAReportArtifact,
     ProblemSpecArtifact,
+    TriagedCandidate,
     WeeklyTriageArtifact,
 )
 from dnr_ds_forge.contracts.run_state import (
@@ -24,6 +31,7 @@ from dnr_ds_forge.contracts.run_state import (
 )
 from dnr_ds_forge.intake.dnr_bridge import DNRBridge
 from dnr_ds_forge.llm.router import FreeLLMRouter
+from dnr_ds_forge.tools.global_open_data import OpenDataToolkit
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +43,11 @@ class ForgeRunResult:
     checkpoint: RunCheckpoint
     checkpoint_path: Path
     run_dir: Path
+    workspace_dir: Path | None = None
     triage_artifact: WeeklyTriageArtifact | None = None
     problem_spec: ProblemSpecArtifact | None = None
+    data_manifest: DataManifestArtifact | None = None
+    eda_report: EDAReportArtifact | None = None
 
 
 def _phase_reached(current: PipelinePhase, target: PipelinePhase | None) -> bool:
@@ -53,16 +64,20 @@ class ForgeEngine:
         settings: ForgeSettings,
         router: FreeLLMRouter | None = None,
         dnr_bridge: DNRBridge | None = None,
+        open_data_toolkit: OpenDataToolkit | None = None,
+        install_sandbox_deps: bool = True,
     ) -> None:
         self.settings = settings
         self.router = router or FreeLLMRouter(settings)
         self.dnr_bridge = dnr_bridge or DNRBridge(settings)
+        self.open_data_toolkit = open_data_toolkit
+        self.install_sandbox_deps = install_sandbox_deps
 
     def run(
         self,
         *,
         window_days: int | None = None,
-        stop_after: PipelinePhase | None = PipelinePhase.FRAMING,
+        stop_after: PipelinePhase | None = PipelinePhase.DATA_PREP,
         dry_run: bool = False,
         run_id: str | None = None,
         reference_time_utc: datetime | None = None,
@@ -99,6 +114,9 @@ class ForgeEngine:
 
         triage_artifact: WeeklyTriageArtifact | None = None
         problem_spec: ProblemSpecArtifact | None = None
+        data_manifest: DataManifestArtifact | None = None
+        eda_report: EDAReportArtifact | None = None
+        workspace_dir: Path | None = None
 
         try:
             # ------------------------------------------------------------------
@@ -169,44 +187,308 @@ class ForgeEngine:
                 )
 
             # ------------------------------------------------------------------
-            # Phase 1: FRAMING (Agent 1: BusinessFramingAgent)
+            # Phases 1-2: FRAMING -> DATA_SCOUT (with automatic fallback on UNVIABLE)
             # ------------------------------------------------------------------
-            candidates_by_id = {c.id: c for c in candidates}
-            selected_entry = candidates_by_id[triage_artifact.selected_primary.dnr_id]
+            candidates_by_id: dict[str, DNRHistoryEntry] = {c.id: c for c in candidates}
+            ordered_triaged: list[TriagedCandidate] = [
+                triage_artifact.selected_primary,
+                *triage_artifact.fallback_queue,
+            ]
 
-            framing_agent = BusinessFramingAgent(ctx)
-            problem_spec, framing_path = framing_agent.run(
-                entry=selected_entry,
-                triaged=triage_artifact.selected_primary,
-            )
+            for idx, triaged_candidate in enumerate(ordered_triaged):
+                selected_entry = candidates_by_id[triaged_candidate.dnr_id]
+                remaining_fallbacks = [c.dnr_id for c in ordered_triaged[idx + 1 :]]
+                checkpoint.active_dnr_id = triaged_candidate.dnr_id
+                checkpoint.fallback_dnr_ids = remaining_fallbacks
+                checkpoint.current_phase = PipelinePhase.FRAMING
+                checkpoint.save_atomic(checkpoint_path)
 
-            checkpoint.project_slug = problem_spec.project_slug
-            checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
-            checkpoint.current_phase = PipelinePhase.DATA_SCOUT
-            checkpoint.save_atomic(checkpoint_path)
+                framing_agent = BusinessFramingAgent(ctx)
+                problem_spec, framing_path = framing_agent.run(
+                    entry=selected_entry,
+                    triaged=triaged_candidate,
+                )
 
-            if _phase_reached(PipelinePhase.FRAMING, stop_after):
+                checkpoint.project_slug = problem_spec.project_slug
+                workspace_dir = (self.settings.workspaces_dir / problem_spec.project_slug).resolve()
+                checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
+                checkpoint.current_phase = PipelinePhase.DATA_SCOUT
+                checkpoint.save_atomic(checkpoint_path)
+
+                if _phase_reached(PipelinePhase.FRAMING, stop_after):
+                    checkpoint.status = RunStatus.STOPPED_EARLY
+                    checkpoint.save_atomic(checkpoint_path)
+                    return ForgeRunResult(
+                        checkpoint=checkpoint,
+                        checkpoint_path=checkpoint_path,
+                        run_dir=run_dir,
+                        workspace_dir=workspace_dir,
+                        triage_artifact=triage_artifact,
+                        problem_spec=problem_spec,
+                    )
+
+                scout_agent = OpenDataScoutAgent(ctx)
+                data_manifest, manifest_path = scout_agent.run(
+                    problem_spec=problem_spec,
+                    dnr_entry=selected_entry,
+                    workspace_dir=workspace_dir,
+                    toolkit=self.open_data_toolkit,
+                )
+
+                if data_manifest.status == DataManifestStatus.READY:
+                    checkpoint.mark_phase_completed(
+                        PipelinePhase.DATA_SCOUT, artifact_path=manifest_path
+                    )
+                    checkpoint.current_phase = PipelinePhase.DATA_PREP
+                    checkpoint.pending_human_prompt = None
+                    checkpoint.save_atomic(checkpoint_path)
+                    break
+
+                if data_manifest.status == DataManifestStatus.WAITING_HUMAN_INPUT:
+                    checkpoint.status = RunStatus.WAITING_HUMAN_INPUT
+                    checkpoint.current_phase = PipelinePhase.DATA_SCOUT
+                    checkpoint.artifact_paths[PipelinePhase.DATA_SCOUT.value] = str(manifest_path)
+                    checkpoint.pending_human_prompt = (
+                        data_manifest.human_input_request.instructions
+                        if data_manifest.human_input_request
+                        else "Open data source requires credentials. Reply /key NAME=VALUE or /skip."
+                    )
+                    checkpoint.save_atomic(checkpoint_path)
+                    return ForgeRunResult(
+                        checkpoint=checkpoint,
+                        checkpoint_path=checkpoint_path,
+                        run_dir=run_dir,
+                        workspace_dir=workspace_dir,
+                        triage_artifact=triage_artifact,
+                        problem_spec=problem_spec,
+                        data_manifest=data_manifest,
+                    )
+
+                # UNVIABLE -> skip candidate and try next fallback in weekly queue
+                if triaged_candidate.dnr_id not in checkpoint.skipped_dnr_ids:
+                    checkpoint.skipped_dnr_ids.append(triaged_candidate.dnr_id)
+                if PipelinePhase.FRAMING in checkpoint.completed_phases:
+                    checkpoint.completed_phases.remove(PipelinePhase.FRAMING)
+                logger.warning(
+                    "Candidate '%s' (%s) had UNVIABLE open data; remaining fallbacks=%s",
+                    triaged_candidate.dnr_id,
+                    problem_spec.project_slug,
+                    remaining_fallbacks,
+                )
+                checkpoint.save_atomic(checkpoint_path)
+            else:
+                checkpoint.status = RunStatus.FAILED
+                checkpoint.last_error = (
+                    "All triaged candidates failed the Open Data Gate (UNVIABLE). "
+                    "Zero synthetic data generated."
+                )
+                checkpoint.save_atomic(checkpoint_path)
+                raise ValueError(checkpoint.last_error)
+
+            assert problem_spec is not None and data_manifest is not None and workspace_dir is not None
+
+            if _phase_reached(PipelinePhase.DATA_SCOUT, stop_after):
                 checkpoint.status = RunStatus.STOPPED_EARLY
                 checkpoint.save_atomic(checkpoint_path)
                 return ForgeRunResult(
                     checkpoint=checkpoint,
                     checkpoint_path=checkpoint_path,
                     run_dir=run_dir,
+                    workspace_dir=workspace_dir,
                     triage_artifact=triage_artifact,
                     problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                )
+
+            # ------------------------------------------------------------------
+            # Phase 3: DATA_PREP & EDA (Agent 3: DataPrepEDAAgent)
+            # ------------------------------------------------------------------
+            prep_agent = DataPrepEDAAgent(ctx)
+            eda_report, eda_path = prep_agent.run(
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                workspace_dir=workspace_dir,
+                install_deps=self.install_sandbox_deps,
+            )
+
+            checkpoint.mark_phase_completed(PipelinePhase.DATA_PREP, artifact_path=eda_path)
+            checkpoint.current_phase = PipelinePhase.MODELING
+            checkpoint.save_atomic(checkpoint_path)
+
+            if _phase_reached(PipelinePhase.DATA_PREP, stop_after):
+                checkpoint.status = RunStatus.STOPPED_EARLY
+                checkpoint.save_atomic(checkpoint_path)
+                return ForgeRunResult(
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    run_dir=run_dir,
+                    workspace_dir=workspace_dir,
+                    triage_artifact=triage_artifact,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    eda_report=eda_report,
                 )
 
             raise NotImplementedError(
-                f"Phase '{checkpoint.current_phase.value}' is scheduled for Layers 2-5. "
-                "Use `--stop-after framing` in Layer 1."
+                f"Phase '{checkpoint.current_phase.value}' is scheduled for Layers 3-5. "
+                "Use `--stop-after data_prep` in Layer 2."
             )
 
         except Exception as exc:
-            if checkpoint.status != RunStatus.FAILED:
+            if checkpoint.status not in {RunStatus.FAILED, RunStatus.WAITING_HUMAN_INPUT}:
                 checkpoint.status = RunStatus.FAILED
                 checkpoint.last_error = f"{type(exc).__name__}: {exc}"
                 checkpoint.save_atomic(checkpoint_path)
             raise
+
+    def skip_waiting_candidate(
+        self,
+        *,
+        run_dir: Path,
+        stop_after: PipelinePhase = PipelinePhase.DATA_PREP,
+        history_path_override: Path | None = None,
+    ) -> ForgeRunResult:
+        """Resume a run paused in WAITING_HUMAN_INPUT by skipping to the next fallback candidate."""
+        checkpoint_path = run_dir / "checkpoint.json"
+        artifacts_dir = run_dir / "artifacts"
+        checkpoint = RunCheckpoint.load(checkpoint_path)
+
+        if checkpoint.status != RunStatus.WAITING_HUMAN_INPUT:
+            raise ValueError(
+                f"Run {checkpoint.run_id} is not in WAITING_HUMAN_INPUT (status={checkpoint.status.value})."
+            )
+        if not checkpoint.fallback_dnr_ids:
+            checkpoint.status = RunStatus.FAILED
+            checkpoint.last_error = "No fallback candidates left to skip to."
+            checkpoint.save_atomic(checkpoint_path)
+            raise ValueError(checkpoint.last_error)
+
+        triage_artifact = WeeklyTriageArtifact.model_validate_json(
+            (artifacts_dir / "00_weekly_triage.json").read_text(encoding="utf-8")
+        )
+        if checkpoint.active_dnr_id and checkpoint.active_dnr_id not in checkpoint.skipped_dnr_ids:
+            checkpoint.skipped_dnr_ids.append(checkpoint.active_dnr_id)
+
+        next_dnr_id = checkpoint.fallback_dnr_ids[0]
+        remaining_fallbacks = checkpoint.fallback_dnr_ids[1:]
+
+        triaged_by_id = {
+            c.dnr_id: c for c in [triage_artifact.selected_primary, *triage_artifact.fallback_queue]
+        }
+        next_triaged = triaged_by_id[next_dnr_id]
+
+        # Re-load full DNR entry from history
+        entries = self.dnr_bridge.load_all_entries(history_path_override=history_path_override)
+        entries_by_id = {e.id: e for e in entries}
+        if next_dnr_id not in entries_by_id:
+            raise ValueError(f"Fallback DNR ID '{next_dnr_id}' not found in DNR history.")
+        next_entry = entries_by_id[next_dnr_id]
+
+        checkpoint.status = RunStatus.RUNNING
+        checkpoint.active_dnr_id = next_dnr_id
+        checkpoint.fallback_dnr_ids = remaining_fallbacks
+        checkpoint.pending_human_prompt = None
+        if PipelinePhase.FRAMING in checkpoint.completed_phases:
+            checkpoint.completed_phases.remove(PipelinePhase.FRAMING)
+        if PipelinePhase.DATA_SCOUT in checkpoint.completed_phases:
+            checkpoint.completed_phases.remove(PipelinePhase.DATA_SCOUT)
+        checkpoint.current_phase = PipelinePhase.FRAMING
+        checkpoint.save_atomic(checkpoint_path)
+
+        ctx = AgentContext(
+            run_id=checkpoint.run_id,
+            run_dir=run_dir,
+            artifacts_dir=artifacts_dir,
+            settings=self.settings,
+            router=self.router,
+            checkpoint=checkpoint,
+        )
+
+        framing_agent = BusinessFramingAgent(ctx)
+        problem_spec, framing_path = framing_agent.run(entry=next_entry, triaged=next_triaged)
+        checkpoint.project_slug = problem_spec.project_slug
+        workspace_dir = (self.settings.workspaces_dir / problem_spec.project_slug).resolve()
+        checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
+        checkpoint.current_phase = PipelinePhase.DATA_SCOUT
+        checkpoint.save_atomic(checkpoint_path)
+
+        if _phase_reached(PipelinePhase.FRAMING, stop_after):
+            checkpoint.status = RunStatus.STOPPED_EARLY
+            checkpoint.save_atomic(checkpoint_path)
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+            )
+
+        scout_agent = OpenDataScoutAgent(ctx)
+        data_manifest, manifest_path = scout_agent.run(
+            problem_spec=problem_spec,
+            dnr_entry=next_entry,
+            workspace_dir=workspace_dir,
+            toolkit=self.open_data_toolkit,
+        )
+        if data_manifest.status != DataManifestStatus.READY:
+            checkpoint.status = (
+                RunStatus.WAITING_HUMAN_INPUT
+                if data_manifest.status == DataManifestStatus.WAITING_HUMAN_INPUT
+                else RunStatus.FAILED
+            )
+            checkpoint.artifact_paths[PipelinePhase.DATA_SCOUT.value] = str(manifest_path)
+            if data_manifest.human_input_request:
+                checkpoint.pending_human_prompt = data_manifest.human_input_request.instructions
+            checkpoint.save_atomic(checkpoint_path)
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+            )
+
+        checkpoint.mark_phase_completed(PipelinePhase.DATA_SCOUT, artifact_path=manifest_path)
+        checkpoint.current_phase = PipelinePhase.DATA_PREP
+        checkpoint.save_atomic(checkpoint_path)
+
+        if _phase_reached(PipelinePhase.DATA_SCOUT, stop_after):
+            checkpoint.status = RunStatus.STOPPED_EARLY
+            checkpoint.save_atomic(checkpoint_path)
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+            )
+
+        prep_agent = DataPrepEDAAgent(ctx)
+        eda_report, eda_path = prep_agent.run(
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            workspace_dir=workspace_dir,
+            install_deps=self.install_sandbox_deps,
+        )
+        checkpoint.mark_phase_completed(PipelinePhase.DATA_PREP, artifact_path=eda_path)
+        checkpoint.current_phase = PipelinePhase.MODELING
+        checkpoint.status = RunStatus.STOPPED_EARLY
+        checkpoint.save_atomic(checkpoint_path)
+        return ForgeRunResult(
+            checkpoint=checkpoint,
+            checkpoint_path=checkpoint_path,
+            run_dir=run_dir,
+            workspace_dir=workspace_dir,
+            triage_artifact=triage_artifact,
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            eda_report=eda_report,
+        )
 
     @staticmethod
     def _generate_run_id() -> str:

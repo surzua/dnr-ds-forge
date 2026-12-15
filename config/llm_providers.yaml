@@ -128,10 +128,11 @@ providers:
         - "llama-3.3-70b-versatile"
         - "deepseek-r1"
       coding:
-        - "qwen/qwen3.8"
-        - "qwen/qwen3"
         - "openai/gpt-oss-120b"
         - "llama-3.3-70b-versatile"
+        - "openai/gpt-oss-20b"
+        - "qwen/qwen3.8"
+        - "qwen/qwen3"
       structured_fast:
         - "openai/gpt-oss-20b"
         - "llama-3.1-8b-instant"
@@ -223,5 +224,5 @@ providers:
 
 tier_provider_order:
   reasoning: ["gemini", "groq", "nvidia", "openrouter", "cerebras", "mistral"]
-  coding: ["nvidia", "groq", "gemini", "openrouter", "cerebras", "mistral"]
+  coding: ["groq", "gemini", "nvidia", "openrouter", "cerebras", "mistral"]
   structured_fast: ["groq", "gemini", "openrouter", "nvidia", "cerebras", "mistral"]
