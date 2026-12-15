@@ -1,0 +1,158 @@
+"""Agent 0: ChiefDSEditor — weekly opportunity triage and editorial ranking."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from dnr_ds_forge.agents.base import BaseAgent
+from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
+from dnr_ds_forge.contracts.pipeline_contracts import (
+    TriagedCandidate,
+    WeeklyTriageArtifact,
+)
+
+
+class _LLMTriageResponse(BaseModel):
+    """Schema requested directly from the LLM (timestamps and counts injected deterministically)."""
+
+    selected_primary_dnr_id: str = Field(
+        description="Exact dnr_id from the input list chosen as the Top 1 weekly project."
+    )
+    ranked_candidates: list[TriagedCandidate] = Field(
+        min_length=1,
+        description="Evaluated candidates from the input list, including primary, fallbacks, and rejected items.",
+    )
+    editorial_summary: str = Field(min_length=15)
+
+
+SYSTEM_PROMPT = """\
+Eres el Chief Data Science Editor de un estudio autónomo de portafolio senior en Chile y LATAM (`dnr-ds-forge`).
+Tu misión es seleccionar la MEJOR oportunidad semanal proveniente de DNR (Data Newsjacking Radar) para construir un proyecto público de Data Science de nivel senior que maximice posicionamiento profesional ("darme a conocer") e impacto comunitario real.
+
+CRITERIOS DE EVALUACIÓN (escala 0.0 a 10.0 cada uno):
+1. `community_impact` (peso 40%): ¿A cuántas personas importa este tema esta semana? ¿Genera conversación genuina en LinkedIn, Reddit (r/chile, r/datascience) o prensa? ¿Responde una pregunta ciudadana o económica concreta?
+2. `ds_rigor` (peso 35%): ¿Permite aplicar Data Science real y amplio? (ML supervisado tabular, series de tiempo / forecasting, clustering espacial o comunal, detección de anomalías, inferencia estadística/econométrica o simulación empírica sobre datos reales).
+   - REGLA CRÍTICA: Penaliza fuertemente (`ds_rigor <= 3.5` y `is_pure_rule_calculator = true`) cualquier idea que sea solo una calculadora de reglas fijas sin datos empíricos reales (por ejemplo, una calculadora simple de retención de boletas con una fórmula fija o un verificador de tabla estática), A MENOS que se pueda transformar genuinamente en un análisis empírico con datos abiertos históricos reales.
+3. `open_data_viability` (peso 25%): ¿Existen fuentes de datos abiertos descargables reales (datos.gob.cl, SEC, DEIS, INE, CMF, SERNAC, Banco Central / mindicador.cl, World Bank, OWID, registros públicos chilenos o globales) sin paywall ni datos sintéticos?
+
+REGLAS ESTRICTAS:
+- Evalúa TODOS los candidatos proporcionados usando ÚNICAMENTE sus `id` exactos en `dnr_id`. Nunca inventes un `dnr_id`.
+- `selected_primary_dnr_id` debe ser el `dnr_id` de un candidato con `is_pure_rule_calculator = false` y el mayor `composite_score`.
+- Propón un `proposed_ds_angle` concreto de Data Science (1-2 frases concisas, no una calculadora trivial) y lista posibles fuentes abiertas concretas en `candidate_open_data_sources`.
+- Mantén `rationale`, `risks` y `editorial_summary` concisos (1-2 frases cada uno) y en español claro y directo para que la respuesta JSON completa nunca se trunque.
+"""
+
+
+class ChiefDSEditor(BaseAgent):
+    """Agent 0: ranks weekly DNR candidates and produces 00_weekly_triage.json."""
+
+    name = "ChiefDSEditor"
+    phase_name = "triage"
+
+    def run(
+        self,
+        *,
+        candidates: list[DNRHistoryEntry],
+        window_start_utc: datetime,
+        window_end_utc: datetime,
+    ) -> tuple[WeeklyTriageArtifact, Path]:
+        if not candidates:
+            raise ValueError("ChiefDSEditor received zero candidates to evaluate.")
+
+        by_id = {entry.id: entry for entry in candidates}
+        compact_payload = [entry.compact_summary() for entry in candidates]
+
+        user_prompt = (
+            f"Ventana analizada (UTC): {window_start_utc.isoformat()} a {window_end_utc.isoformat()}.\n"
+            f"Total de candidatos aceptados y no publicados: {len(candidates)}.\n\n"
+            "Evalúa cada candidato y selecciona el Top 1 semanal más fuerte para un proyecto de Data Science "
+            "público con datos abiertos reales:\n\n"
+            f"{json.dumps(compact_payload, indent=2, ensure_ascii=False)}"
+        )
+
+        raw_result, _ = self.call_structured(
+            tier=CapabilityTier.REASONING,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_model=_LLMTriageResponse,
+            temperature=0.15,
+            max_tokens=8192,
+        )
+
+        artifact = self._normalize_artifact(
+            raw_result=raw_result,
+            by_id=by_id,
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+        )
+        artifact_path = self.save_artifact("00_weekly_triage.json", artifact)
+        return artifact, artifact_path
+
+    def _normalize_artifact(
+        self,
+        *,
+        raw_result: _LLMTriageResponse,
+        by_id: dict[str, DNRHistoryEntry],
+        window_start_utc: datetime,
+        window_end_utc: datetime,
+    ) -> WeeklyTriageArtifact:
+        """Deterministically ground IDs, URLs, sorting, and fallback queue against real DNR entries."""
+        grounded: list[TriagedCandidate] = []
+        seen_ids: set[str] = set()
+
+        for cand in raw_result.ranked_candidates:
+            if cand.dnr_id not in by_id or cand.dnr_id in seen_ids:
+                continue
+            seen_ids.add(cand.dnr_id)
+            source_entry = by_id[cand.dnr_id]
+            grounded.append(
+                cand.model_copy(
+                    update={
+                        "topic": source_entry.topic,
+                        "category": source_entry.category,
+                        "trigger_article_url": source_entry.trigger_article_url,
+                    }
+                )
+            )
+
+        if not grounded:
+            raise ValueError(
+                "LLM triage response contained no valid dnr_id matching the input candidates."
+            )
+
+        # Sort non-calculator candidates first by composite_score descending
+        grounded.sort(
+            key=lambda c: (not c.is_pure_rule_calculator, c.scores.composite_score),
+            reverse=True,
+        )
+
+        # Prefer LLM's chosen primary if valid and not a pure rule calculator; else highest ranked
+        primary: TriagedCandidate | None = None
+        for cand in grounded:
+            if cand.dnr_id == raw_result.selected_primary_dnr_id and not cand.is_pure_rule_calculator:
+                primary = cand
+                break
+        if primary is None:
+            primary = grounded[0]
+
+        remaining = [c for c in grounded if c.dnr_id != primary.dnr_id]
+        eligible_fallbacks = [c for c in remaining if not c.is_pure_rule_calculator]
+        fallback_limit = self.ctx.settings.forge.triage.fallback_queue_size
+        fallback_queue = eligible_fallbacks[:fallback_limit]
+        fallback_ids = {c.dnr_id for c in fallback_queue}
+        rejected = [c for c in remaining if c.dnr_id not in fallback_ids]
+
+        return WeeklyTriageArtifact(
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+            total_candidates_reviewed=len(by_id),
+            selected_primary=primary,
+            fallback_queue=fallback_queue,
+            rejected_candidates=rejected,
+            editorial_summary=raw_result.editorial_summary,
+        )

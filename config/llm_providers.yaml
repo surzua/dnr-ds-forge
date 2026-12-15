@@ -1,0 +1,227 @@
+# Catálogo de proveedores LLM, filtros anti-deprecación y prioridades por perfil
+providers:
+  gemini:
+    enabled: true
+    kind: google_genai
+    env_keys: ["GEMINI_API_KEYS", "GEMINI_API_KEY"]
+    discovery_mode: google_genai_list
+    excluded_prefixes:
+      - "gemini-1.0"
+      - "gemini-1.5"
+      - "gemini-2.0"
+      - "gemini-2.5"
+    excluded_substrings:
+      - "embedding"
+      - "imagen"
+      - "image"
+      - "nano-banana"
+      - "veo"
+      - "tts"
+      - "audio"
+      - "live"
+      - "robotics"
+      - "computer-use"
+      - "deep-research"
+      - "aqa"
+      - "learnlm"
+      - "vision"
+    preferred_models:
+      reasoning:
+        - "gemini-4-hydrogen"
+        - "gemini-3.8-flash"
+        - "gemini-3.7-flash"
+        - "gemini-3.6-flash"
+        - "gemini-3.5-flash"
+        - "gemini-3-flash-preview"
+        - "gemini-flash-latest"
+      coding:
+        - "gemini-3.8-flash"
+        - "gemini-3.7-flash"
+        - "gemini-3.6-flash"
+        - "gemini-3.5-flash"
+        - "gemini-3.5-flash-lite"
+        - "gemini-3-flash-preview"
+        - "gemma-4"
+      structured_fast:
+        - "gemini-3.5-flash-lite"
+        - "gemini-3.6-flash"
+        - "gemini-3.8-flash"
+        - "gemini-3-flash-preview"
+        - "gemma-4"
+
+  nvidia:
+    enabled: true
+    kind: openai_compatible
+    base_url: "https://integrate.api.nvidia.com/v1"
+    env_keys: ["NVIDIA_API_KEYS", "NVIDIA_API_KEY"]
+    discovery_mode: openai_models
+    excluded_substrings:
+      - "embed"
+      - "rerank"
+      - "guard"
+      - "safety"
+      - "parse"
+      - "ocr"
+      - "vision"
+      - "vl"
+      - "cosmos"
+      - "riva"
+      - "parakeet"
+      - "whisper"
+      - "tts"
+      - "speech"
+      - "diffusion"
+      - "flux"
+      - "sdxl"
+      - "reward"
+      - "detector"
+      - "nvclip"
+      - "gliner"
+      - "decider"
+      - "calibration"
+    preferred_models:
+      reasoning:
+        - "deepseek-ai/deepseek-r1"
+        - "deepseek-ai/deepseek-v3"
+        - "qwen/qwen4"
+        - "nvidia/nemotron-3-ultra"
+        - "nvidia/nemotron-3.5-lightning"
+        - "qwen/qwen3"
+        - "nvidia/llama-3.3-nemotron"
+        - "nvidia/nemotron"
+        - "meta/llama-3.3-70b-instruct"
+      coding:
+        - "qwen/qwen4"
+        - "nvidia/nemotron-3.5-lightning"
+        - "qwen/qwen3"
+        - "qwen/qwen2.5-coder"
+        - "deepseek-ai/deepseek-v3"
+        - "nvidia/nemotron"
+        - "meta/llama-3.3-70b-instruct"
+      structured_fast:
+        - "nvidia/nemotron-3.5-lightning"
+        - "nvidia/nemotron-3.5-bolt"
+        - "qwen/qwen4"
+        - "nvidia/nemotron"
+        - "meta/llama-3.3-70b-instruct"
+
+  groq:
+    enabled: true
+    kind: openai_compatible
+    base_url: "https://api.groq.com/openai/v1"
+    env_keys: ["GROQ_API_KEYS", "GROQ_API_KEY"]
+    discovery_mode: openai_models
+    excluded_substrings:
+      - "whisper"
+      - "tts"
+      - "guard"
+      - "safeguard"
+      - "playai"
+      - "orpheus"
+      - "embed"
+      - "compound"
+    preferred_models:
+      reasoning:
+        - "openai/gpt-oss-120b"
+        - "qwen/qwen3.8"
+        - "qwen/qwen3"
+        - "llama-3.3-70b-versatile"
+        - "deepseek-r1"
+      coding:
+        - "qwen/qwen3.8"
+        - "qwen/qwen3"
+        - "openai/gpt-oss-120b"
+        - "llama-3.3-70b-versatile"
+      structured_fast:
+        - "openai/gpt-oss-20b"
+        - "llama-3.1-8b-instant"
+        - "qwen/qwen3"
+        - "llama-3.3-70b-versatile"
+
+  openrouter:
+    enabled: true
+    kind: openai_compatible
+    base_url: "https://openrouter.ai/api/v1"
+    env_keys: ["OPENROUTER_API_KEYS", "OPENROUTER_API_KEY"]
+    discovery_mode: openrouter_free_models
+    require_free_pricing: true
+    excluded_substrings:
+      - "embed"
+      - "tts"
+      - "whisper"
+      - "guard"
+      - "moderation"
+      - "image"
+      - "vision-only"
+    preferred_models:
+      reasoning:
+        - "deepseek/deepseek-r1"
+        - "qwen/qwen4"
+        - "qwen/qwen3"
+        - "nvidia/nemotron"
+        - "meta-llama/llama-3.3-70b-instruct"
+        - "google/gemma-4"
+        - "openrouter/free"
+      coding:
+        - "qwen/qwen4"
+        - "qwen/qwen3"
+        - "deepseek/deepseek-v3"
+        - "nvidia/nemotron"
+        - "meta-llama/llama-3.3-70b-instruct"
+        - "openrouter/free"
+      structured_fast:
+        - "nvidia/nemotron"
+        - "google/gemma-4"
+        - "meta-llama/llama-3.3-70b-instruct"
+        - "openrouter/free"
+
+  cerebras:
+    enabled: true
+    optional: true
+    kind: openai_compatible
+    base_url: "https://api.cerebras.ai/v1"
+    env_keys: ["CEREBRAS_API_KEYS", "CEREBRAS_API_KEY"]
+    discovery_mode: openai_models
+    excluded_substrings:
+      - "embed"
+      - "tts"
+      - "guard"
+    preferred_models:
+      reasoning:
+        - "qwen-3"
+        - "llama-3.3-70b"
+      coding:
+        - "qwen-3"
+        - "llama-3.3-70b"
+      structured_fast:
+        - "llama3.1-8b"
+        - "qwen-3"
+
+  mistral:
+    enabled: true
+    optional: true
+    kind: openai_compatible
+    base_url: "https://api.mistral.ai/v1"
+    env_keys: ["MISTRAL_API_KEYS", "MISTRAL_API_KEY"]
+    discovery_mode: openai_models
+    excluded_substrings:
+      - "embed"
+      - "moderation"
+      - "ocr"
+      - "voxtral"
+    preferred_models:
+      reasoning:
+        - "mistral-large"
+        - "magistral"
+      coding:
+        - "codestral"
+        - "devstral"
+        - "mistral-medium"
+      structured_fast:
+        - "mistral-small"
+        - "ministral"
+
+tier_provider_order:
+  reasoning: ["gemini", "groq", "nvidia", "openrouter", "cerebras", "mistral"]
+  coding: ["nvidia", "groq", "gemini", "openrouter", "cerebras", "mistral"]
+  structured_fast: ["groq", "gemini", "openrouter", "nvidia", "cerebras", "mistral"]

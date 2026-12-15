@@ -1,0 +1,42 @@
+# Configuración operativa principal de dnr-ds-forge
+project:
+  name: dnr-ds-forge
+  timezone: America/Santiago
+
+intake:
+  default_window_days: 7
+  require_evaluation_status: accepted
+  require_publication_status: unpublished
+  max_candidates_for_llm: 25
+
+triage:
+  weights:
+    community_impact: 0.40
+    ds_rigor: 0.35
+    open_data_viability: 0.25
+  min_composite_score: 6.5
+  fallback_queue_size: 2
+
+budget:
+  max_tokens_per_run: 600000
+  max_llm_calls_per_phase: 15
+  max_json_repair_attempts: 3
+
+llm:
+  discovery_cache_ttl_hours: 24
+  request_timeout_seconds: 90
+  rpm_cooldown_seconds: 65
+  cache_path: state/active_models_cache.json
+  health_state_path: state/llm_health.json
+
+sandbox:
+  command_timeout_seconds: 180
+  max_self_heal_attempts: 3
+  min_verified_rows: 30
+  max_single_file_mb: 25
+  max_repo_size_mb: 45
+
+paths:
+  runs_dir: runs
+  workspaces_dir: workspaces
+  state_dir: state

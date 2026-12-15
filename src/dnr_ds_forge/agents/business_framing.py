@@ -1,0 +1,75 @@
+"""Agent 1: BusinessFramingAgent — formulates rigorous DS problem specification."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from dnr_ds_forge.agents.base import BaseAgent
+from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
+from dnr_ds_forge.contracts.pipeline_contracts import (
+    ProblemSpecArtifact,
+    TriagedCandidate,
+)
+
+SYSTEM_PROMPT = """\
+Eres un Principal Data Scientist diseñando la especificación técnica y editorial de un proyecto público semanal de portafolio senior (`01_problem_spec.json`).
+
+Tu objetivo es transformar la oportunidad seleccionada por el ChiefDSEditor en un problema de Data Science riguroso, reproducible y de alto impacto comunitario.
+
+GUARDARRAÍLES NO NEGOCIABLES:
+1. Cero datos sintéticos o inventados: especifica únicamente requerimientos de datos abiertos reales y verificables (`data_requirements` y `candidate_data_queries` para buscar en datos.gob.cl, portales públicos chilenos, mindicador.cl, World Bank, OWID o APIs abiertas).
+2. Cero ML forzado: elige `ds_task_family` honestamente entre:
+   - `supervised_tabular`
+   - `time_series_forecasting`
+   - `spatial_or_communal_clustering`
+   - `anomaly_detection`
+   - `statistical_or_econometric_inference`
+   - `empirical_simulation_or_optimization`
+3. Anti-leakage desde el diseño: define `recommended_split_strategy` (`temporal` si hay eje temporal, `grouped` si hay entidades/comunas repetidas, `stratified`, o `descriptive_inference` si el objetivo es inferencia/clustering sin predicción supervisada).
+4. Baseline honesto obligatorio (`baseline_definition`): siempre define un benchmark simple y defendible contra el cual cualquier modelo o hallazgo debe demostrar valor real.
+5. Traducción ciudadana (`business_or_citizen_metric`): además de la métrica técnica (`primary_ds_metric`), define una métrica comprensible para ciudadanos/periodistas/tomadores de decisión.
+6. `project_slug`: corto (3 a 6 palabras), en kebab-case ASCII en minúsculas (solo a-z, 0-9 y guiones, sin tildes ni ñ), ideal para nombre de repositorio en GitHub `github.com/surzua/<project-slug>`.
+7. `preferred_deployment_platform`:
+   - `hf_spaces` si la app requiere Python vivo / Streamlit / inferencia o simulación interactiva.
+   - `vercel` si los datos y predicciones son precomputables y conviene una web ligera ultrarrápida (<1s en móvil).
+8. Escribe todo el contenido descriptivo en español claro y profesional.
+"""
+
+
+class BusinessFramingAgent(BaseAgent):
+    """Agent 1: formulates 01_problem_spec.json from the selected DNR opportunity."""
+
+    name = "BusinessFramingAgent"
+    phase_name = "framing"
+
+    def run(
+        self,
+        *,
+        entry: DNRHistoryEntry,
+        triaged: TriagedCandidate,
+    ) -> tuple[ProblemSpecArtifact, Path]:
+        payload = {
+            "dnr_entry": entry.compact_summary(),
+            "triage_decision": triaged.model_dump(mode="json"),
+        }
+        user_prompt = (
+            "Formula la especificación completa de Data Science (`01_problem_spec.json`) para esta oportunidad:\n\n"
+            f"{json.dumps(payload, indent=2, ensure_ascii=False)}\n\n"
+            f"IMPORTANTE: `dnr_id` debe ser exactamente `{entry.id}`."
+        )
+
+        spec, _ = self.call_structured(
+            tier=CapabilityTier.REASONING,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_model=ProblemSpecArtifact,
+            temperature=0.15,
+            max_tokens=8192,
+        )
+
+        # Ground dnr_id deterministically
+        grounded_spec = spec.model_copy(update={"dnr_id": entry.id})
+        artifact_path = self.save_artifact("01_problem_spec.json", grounded_spec)
+        return grounded_spec, artifact_path

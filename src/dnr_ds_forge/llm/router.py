@@ -1,0 +1,337 @@
+"""FreeLLMRouter: multi-provider routing, failover, and Pydantic JSON auto-repair."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, TypeVar
+
+from pydantic import BaseModel, ValidationError
+
+from dnr_ds_forge.config import CapabilityTier, ForgeSettings, ProviderSpec
+from dnr_ds_forge.llm.discovery import ModelDiscoveryService, ProviderDiscoveryResult
+from dnr_ds_forge.llm.health_tracker import KeyHealthTracker, TokenBudgetGuard
+from dnr_ds_forge.llm.providers import (
+    GoogleGenAIProviderClient,
+    LLMAuthError,
+    LLMModelUnavailableError,
+    LLMProviderError,
+    LLMRateLimitError,
+    LLMResponse,
+    OpenAICompatibleProviderClient,
+)
+
+logger = logging.getLogger(__name__)
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE)
+
+
+class AllProvidersFailedError(RuntimeError):
+    """Raised when every configured provider/key/model in the pool failed."""
+
+    def __init__(self, message: str, attempts: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.attempts = attempts or []
+
+
+def extract_json_payload(raw_text: str) -> Any:
+    """Robustly parse JSON from model output (strips <think>, code fences, and surrounding prose)."""
+    cleaned = THINK_BLOCK_RE.sub("", raw_text).strip()
+
+    # 1. Direct parse
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Markdown fenced block
+    for match in FENCED_JSON_RE.finditer(cleaned):
+        candidate = match.group(1).strip()
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+
+    # 3. Outer JSON object or array extraction
+    first_obj = cleaned.find("{")
+    last_obj = cleaned.rfind("}")
+    if first_obj != -1 and last_obj > first_obj:
+        try:
+            return json.loads(cleaned[first_obj : last_obj + 1])
+        except json.JSONDecodeError:
+            pass
+
+    first_arr = cleaned.find("[")
+    last_arr = cleaned.rfind("]")
+    if first_arr != -1 and last_arr > first_arr:
+        try:
+            return json.loads(cleaned[first_arr : last_arr + 1])
+        except json.JSONDecodeError:
+            pass
+
+    raise json.JSONDecodeError("Could not locate valid JSON in model output", cleaned, 0)
+
+
+class FreeLLMRouter:
+    """Routes prompts across configured free LLM providers with automatic failover."""
+
+    def __init__(
+        self,
+        settings: ForgeSettings,
+        discovery: ModelDiscoveryService | None = None,
+        health_tracker: KeyHealthTracker | None = None,
+        budget_guard: TokenBudgetGuard | None = None,
+        google_client: GoogleGenAIProviderClient | None = None,
+        openai_client: OpenAICompatibleProviderClient | None = None,
+        max_models_per_provider: int = 3,
+    ) -> None:
+        self.settings = settings
+        self.discovery = discovery or ModelDiscoveryService(settings)
+        self.health_tracker = health_tracker or KeyHealthTracker(
+            rpm_cooldown_seconds=settings.forge.llm.rpm_cooldown_seconds,
+            state_path=settings.llm_health_path,
+        )
+        self.budget_guard = budget_guard or TokenBudgetGuard(
+            max_tokens_per_run=settings.forge.budget.max_tokens_per_run,
+            max_llm_calls_per_phase=settings.forge.budget.max_llm_calls_per_phase,
+        )
+        self.google_client = google_client or GoogleGenAIProviderClient(
+            timeout_seconds=settings.forge.llm.request_timeout_seconds
+        )
+        self.openai_client = openai_client or OpenAICompatibleProviderClient(
+            timeout_seconds=settings.forge.llm.request_timeout_seconds
+        )
+        self.max_models_per_provider = max_models_per_provider
+        self._discovered: dict[str, ProviderDiscoveryResult] | None = None
+
+    def get_discovered_models(
+        self, force_refresh: bool = False
+    ) -> dict[str, ProviderDiscoveryResult]:
+        if self._discovered is None or force_refresh:
+            self._discovered = self.discovery.discover_all(force_refresh=force_refresh)
+        return self._discovered
+
+    def build_route_plan(self, tier: CapabilityTier) -> list[tuple[str, str]]:
+        """Build ordered (provider, model) candidates for a given capability tier."""
+        discovered = self.get_discovered_models()
+        provider_order = self.settings.providers_catalog.tier_provider_order.get(
+            tier.value, list(discovered.keys())
+        )
+        route: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        for provider_name in provider_order:
+            result = discovered.get(provider_name)
+            if not result or not result.active_models:
+                continue
+            tier_models = result.ranked_by_tier.get(tier.value) or result.active_models
+            for model in tier_models[: self.max_models_per_provider]:
+                pair = (provider_name, model)
+                if pair not in seen and self.health_tracker.is_model_available(provider_name, model):
+                    seen.add(pair)
+                    route.append(pair)
+        return route
+
+    def complete_text(
+        self,
+        *,
+        tier: CapabilityTier,
+        system_prompt: str,
+        user_prompt: str,
+        phase: str,
+        temperature: float = 0.2,
+        max_tokens: int = 4096,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        """Execute a completion across the multi-provider pool with key rotation & failover."""
+        self.budget_guard.check_can_call(phase)
+        route = self.build_route_plan(tier)
+        if not route:
+            raise AllProvidersFailedError(
+                f"No active LLM providers/models available for tier '{tier.value}'. "
+                "Run `ds-forge llm check` to diagnose API keys and discovery."
+            )
+
+        attempts: list[str] = []
+        for provider_name, model in route:
+            spec = self.settings.providers_catalog.providers[provider_name]
+            keys = self.settings.provider_api_keys.get(provider_name, [])
+            key_indices = self.health_tracker.select_available_keys(provider_name, len(keys))
+            if not key_indices:
+                attempts.append(f"{provider_name}/{model}: all keys in cooldown")
+                continue
+
+            for key_index in key_indices:
+                api_key = keys[key_index]
+                try:
+                    response = self._invoke_provider(
+                        spec=spec,
+                        api_key=api_key,
+                        key_index=key_index,
+                        model=model,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=json_mode,
+                    )
+                    self.health_tracker.mark_success(provider_name, key_index)
+                    self.budget_guard.record_usage(
+                        phase=phase,
+                        prompt_tokens=response.prompt_tokens,
+                        completion_tokens=response.completion_tokens,
+                        total_tokens=response.total_tokens,
+                    )
+                    return response
+                except LLMRateLimitError as exc:
+                    self.health_tracker.mark_rate_limited(
+                        provider=provider_name,
+                        key_index=key_index,
+                        error_message=str(exc),
+                        retry_after_seconds=exc.retry_after_seconds,
+                        is_daily_limit=exc.is_daily_limit,
+                    )
+                    attempts.append(f"{provider_name}[k{key_index}]/{model}: 429 ({exc})")
+                    logger.warning("Rate limited on %s[k%d]/%s; rotating.", provider_name, key_index, model)
+                    continue
+                except LLMAuthError as exc:
+                    self.health_tracker.mark_auth_error(provider_name, key_index, reason=str(exc))
+                    attempts.append(f"{provider_name}[k{key_index}]/{model}: auth error ({exc})")
+                    logger.warning("Auth error on %s[k%d]; disabling key.", provider_name, key_index)
+                    continue
+                except LLMModelUnavailableError as exc:
+                    self.health_tracker.mark_model_unavailable(provider_name, model)
+                    attempts.append(f"{provider_name}/{model}: unavailable ({exc})")
+                    logger.warning("Model unavailable %s/%s; skipping model.", provider_name, model)
+                    break
+                except LLMProviderError as exc:
+                    self.health_tracker.mark_transient_failure(
+                        provider_name, key_index, reason=str(exc)
+                    )
+                    attempts.append(f"{provider_name}[k{key_index}]/{model}: {exc}")
+                    logger.warning("Provider error on %s/%s: %s", provider_name, model, exc)
+                    break
+
+        raise AllProvidersFailedError(
+            f"All LLM attempts failed for tier '{tier.value}' in phase '{phase}'. "
+            f"Summary: {' | '.join(attempts[:6])}",
+            attempts=attempts,
+        )
+
+    def complete_structured(
+        self,
+        *,
+        tier: CapabilityTier,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[TModel],
+        phase: str,
+        temperature: float = 0.15,
+        max_tokens: int = 8192,
+    ) -> tuple[TModel, LLMResponse]:
+        """Request JSON conforming to a Pydantic model with automatic schema repair retries."""
+        schema_json = json.dumps(response_model.model_json_schema(), indent=2, ensure_ascii=False)
+        enriched_system = (
+            f"{system_prompt}\n\n"
+            "CRITICAL OUTPUT REQUIREMENT:\n"
+            "Respond ONLY with a single valid JSON object strictly matching the JSON Schema below.\n"
+            "Do NOT wrap the response in prose. Ensure all required fields and types match exactly.\n"
+            f"JSON Schema:\n{schema_json}"
+        )
+
+        response = self.complete_text(
+            tier=tier,
+            system_prompt=enriched_system,
+            user_prompt=user_prompt,
+            phase=phase,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=True,
+        )
+
+        max_repairs = self.settings.forge.budget.max_json_repair_attempts
+        last_raw = response.content
+        last_error = ""
+
+        for attempt in range(max_repairs + 1):
+            try:
+                parsed_json = extract_json_payload(last_raw)
+                validated = response_model.model_validate(parsed_json)
+                return validated, response
+            except (json.JSONDecodeError, ValidationError) as exc:
+                last_error = str(exc)
+                if attempt >= max_repairs:
+                    break
+                logger.warning(
+                    "Structured output validation failed (attempt %d/%d) for %s: %s",
+                    attempt + 1,
+                    max_repairs,
+                    response_model.__name__,
+                    last_error[:300],
+                )
+                repair_prompt = (
+                    "The previous JSON response failed schema validation or was truncated.\n"
+                    f"Validation Error:\n{last_error}\n\n"
+                    f"Target JSON Schema:\n{schema_json}\n\n"
+                    f"Broken Output:\n{last_raw[:16000]}\n\n"
+                    "Return ONLY the corrected, valid JSON object matching the schema. "
+                    "Preserve all real content verbatim and NEVER insert placeholder text like 'Example ...'."
+                )
+                response = self.complete_text(
+                    tier=CapabilityTier.STRUCTURED_FAST,
+                    system_prompt=(
+                        "You are a strict JSON schema repair engine. Output ONLY valid JSON "
+                        "matching the target schema without any markdown or explanations."
+                    ),
+                    user_prompt=repair_prompt,
+                    phase=phase,
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                    json_mode=True,
+                )
+                last_raw = response.content
+
+        raise ValueError(
+            f"Failed to parse/validate {response_model.__name__} after {max_repairs} repair attempts. "
+            f"Last error: {last_error}"
+        )
+
+    def _invoke_provider(
+        self,
+        *,
+        spec: ProviderSpec,
+        api_key: str,
+        key_index: int,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_tokens: int,
+        json_mode: bool,
+    ) -> LLMResponse:
+        if spec.kind == "google_genai":
+            return self.google_client.generate(
+                api_key=api_key,
+                key_index=key_index,
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+            )
+        return self.openai_client.generate(
+            spec=spec,
+            api_key=api_key,
+            key_index=key_index,
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )

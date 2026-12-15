@@ -1,0 +1,303 @@
+"""Pydantic v2 contracts exchanged between the 7 pipeline agents."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+class DSTaskFamily(StrEnum):
+    """Broad Data Science task families supported by dnr-ds-forge."""
+
+    SUPERVISED_TABULAR = "supervised_tabular"
+    TIME_SERIES_FORECASTING = "time_series_forecasting"
+    SPATIAL_OR_COMMUNAL_CLUSTERING = "spatial_or_communal_clustering"
+    ANOMALY_DETECTION = "anomaly_detection"
+    STATISTICAL_OR_ECONOMETRIC_INFERENCE = "statistical_or_econometric_inference"
+    EMPIRICAL_SIMULATION_OR_OPTIMIZATION = "empirical_simulation_or_optimization"
+
+
+# =============================================================================
+# Phase 0: 00_weekly_triage.json
+# =============================================================================
+
+
+class TriageScoreBreakdown(BaseModel):
+    """Weighted scoring breakdown for weekly opportunity selection."""
+
+    community_impact: float = Field(ge=0.0, le=10.0)
+    ds_rigor: float = Field(ge=0.0, le=10.0)
+    open_data_viability: float = Field(ge=0.0, le=10.0)
+    composite_score: float = Field(default=0.0, ge=0.0, le=10.0)
+
+    @model_validator(mode="after")
+    def _compute_weighted_composite(self) -> TriageScoreBreakdown:
+        expected = round(
+            self.community_impact * 0.40
+            + self.ds_rigor * 0.35
+            + self.open_data_viability * 0.25,
+            2,
+        )
+        # Always enforce deterministic weighted score so LLM arithmetic drift cannot sneak through.
+        self.composite_score = expected
+        return self
+
+
+class TriagedCandidate(BaseModel):
+    """Single evaluated candidate from DNR history."""
+
+    dnr_id: str
+    topic: str
+    category: str | None = None
+    trigger_article_url: str | None = None
+    scores: TriageScoreBreakdown
+    is_pure_rule_calculator: bool = Field(
+        default=False,
+        description="True if the idea is only a static rule calculator without real open data analysis.",
+    )
+    proposed_ds_angle: str = Field(min_length=10)
+    candidate_open_data_sources: list[str] = Field(default_factory=list)
+    rationale: str = Field(min_length=10)
+    risks: list[str] = Field(default_factory=list)
+
+
+class WeeklyTriageArtifact(BaseModel):
+    """Output contract of Agent 0 (ChiefDSEditor)."""
+
+    window_start_utc: datetime
+    window_end_utc: datetime
+    total_candidates_reviewed: int = Field(ge=1)
+    selected_primary: TriagedCandidate
+    fallback_queue: list[TriagedCandidate] = Field(default_factory=list, max_length=3)
+    rejected_candidates: list[TriagedCandidate] = Field(default_factory=list)
+    editorial_summary: str = Field(min_length=15)
+
+    def passes_gate(self, min_composite_score: float = 6.5) -> bool:
+        """Check whether the primary candidate clears the weekly triage quality bar."""
+        return (
+            not self.selected_primary.is_pure_rule_calculator
+            and self.selected_primary.scores.composite_score >= min_composite_score
+        )
+
+
+# =============================================================================
+# Phase 1: 01_problem_spec.json
+# =============================================================================
+
+
+class HypothesisItem(BaseModel):
+    """Testable analytical or statistical hypothesis."""
+
+    id: str = Field(description="Short identifier such as H1, H2, H3.")
+    statement: str = Field(min_length=10)
+    testable_signal: str = Field(min_length=5)
+    expected_direction: str = Field(min_length=3)
+
+
+class BaselineDefinition(BaseModel):
+    """Explicit honest baseline model or benchmark."""
+
+    name: str = Field(min_length=3)
+    description: str = Field(min_length=10)
+    why_honest_benchmark: str = Field(min_length=10)
+
+
+class ProblemSpecArtifact(BaseModel):
+    """Output contract of Agent 1 (BusinessFramingAgent)."""
+
+    dnr_id: str
+    project_slug: str = Field(min_length=3, max_length=60)
+    title: str = Field(min_length=5, max_length=140)
+    executive_question: str = Field(min_length=15)
+    ds_task_family: DSTaskFamily
+    target_audience: str = Field(min_length=5)
+    community_value_proposition: str = Field(min_length=15)
+    hypotheses: list[HypothesisItem] = Field(min_length=2, max_length=6)
+    primary_ds_metric: str = Field(min_length=2)
+    secondary_ds_metrics: list[str] = Field(default_factory=list)
+    baseline_definition: BaselineDefinition
+    business_or_citizen_metric: str = Field(min_length=10)
+    recommended_split_strategy: Literal[
+        "temporal", "grouped", "stratified", "descriptive_inference"
+    ]
+    data_requirements: list[str] = Field(min_length=1)
+    candidate_data_queries: list[str] = Field(default_factory=list)
+    explicit_non_goals: list[str] = Field(min_length=2)
+    preferred_deployment_platform: Literal["hf_spaces", "vercel"]
+    deployment_rationale: str = Field(min_length=10)
+
+    @field_validator("project_slug")
+    @classmethod
+    def _validate_slug(cls, value: str) -> str:
+        cleaned = value.strip().lower().replace("_", "-")
+        cleaned = re.sub(r"[^a-z0-9-]+", "-", cleaned).strip("-")
+        cleaned = re.sub(r"-{2,}", "-", cleaned)
+        if not cleaned or not SLUG_PATTERN.match(cleaned):
+            raise ValueError(f"Invalid project_slug: {value!r}")
+        if len(cleaned) > 60:
+            cleaned = cleaned[:60].rstrip("-")
+        return cleaned
+
+
+# =============================================================================
+# Phase 2: 02_data_manifest.json
+# =============================================================================
+
+
+class DataManifestStatus(StrEnum):
+    READY = "ready"
+    WAITING_HUMAN_INPUT = "waiting_human_input"
+    UNVIABLE = "unviable"
+
+
+class VerifiedDataFile(BaseModel):
+    """Provenance record for a real downloaded open-data file."""
+
+    local_path: str
+    source_name: str
+    source_url: str
+    downloaded_at_utc: datetime
+    http_status: int
+    content_type: str | None = None
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=1)
+    row_count: int = Field(ge=0)
+    column_names: list[str] = Field(default_factory=list)
+    license: str = "Unknown / Public Portal"
+    encoding: str = "utf-8"
+
+
+class HumanInputRequest(BaseModel):
+    """Details sent to Telegram when an indispensable source requires credentials."""
+
+    credential_env_var: str
+    provider_name: str
+    reason: str
+    instructions: str
+    can_skip_to_fallback: bool = True
+
+
+class DataManifestArtifact(BaseModel):
+    """Output contract of Agent 2 (OpenDataScoutAgent)."""
+
+    dnr_id: str
+    project_slug: str
+    status: DataManifestStatus
+    verified_files: list[VerifiedDataFile] = Field(default_factory=list)
+    failed_sources: list[str] = Field(default_factory=list)
+    human_input_request: HumanInputRequest | None = None
+    notes: str = ""
+
+
+# =============================================================================
+# Phase 3: 03_eda_report.json
+# =============================================================================
+
+
+class EDAReportArtifact(BaseModel):
+    """Output contract of Agent 3 (DataPrepEDAAgent)."""
+
+    project_slug: str
+    fetch_script_path: str
+    clean_script_path: str
+    processed_dataset_path: str
+    data_dictionary_path: str
+    row_count_clean: int = Field(ge=1)
+    column_count: int = Field(ge=1)
+    temporal_coverage: str | None = None
+    missingness_summary: dict[str, float] = Field(default_factory=dict)
+    outlier_notes: list[str] = Field(default_factory=list)
+    preliminary_findings: list[str] = Field(min_length=1)
+    data_schema_tests_passed: bool = False
+
+
+# =============================================================================
+# Phase 4: 04_modeling_result.json
+# =============================================================================
+
+
+class ModelComparisonRow(BaseModel):
+    """Performance row for baseline or candidate model."""
+
+    model_name: str
+    is_baseline: bool = False
+    primary_metric_name: str
+    primary_metric_value: float
+    secondary_metrics: dict[str, float] = Field(default_factory=dict)
+
+
+class ModelingResultArtifact(BaseModel):
+    """Output contract of Agent 4 (FeatureAndModelingAgent)."""
+
+    project_slug: str
+    split_strategy: Literal["temporal", "grouped", "stratified", "descriptive_inference"]
+    train_script_module: str = "src.models.train"
+    baseline_metric_value: float
+    best_model_name: str
+    best_model_metric_value: float
+    beats_baseline: bool
+    comparisons: list[ModelComparisonRow] = Field(min_length=1)
+    top_features_or_shap: list[dict[str, float | str]] = Field(default_factory=list)
+    exported_artifacts: list[str] = Field(default_factory=list)
+    reproducibility_verified: bool = False
+
+
+# =============================================================================
+# Phase 5: 05_validation_card.json
+# =============================================================================
+
+
+class ReviewerDecision(StrEnum):
+    APPROVE_MODEL = "APPROVE_MODEL"
+    RETRY_MODELING = "RETRY_MODELING"
+    PIVOT_TO_STATISTICAL_INSIGHT = "PIVOT_TO_STATISTICAL_INSIGHT"
+
+
+class ValidationCardArtifact(BaseModel):
+    """Output contract of Agent 5 (SkepticalSeniorReviewerAgent)."""
+
+    project_slug: str
+    decision: ReviewerDecision
+    leakage_audit_passed: bool
+    leakage_findings: list[str] = Field(default_factory=list)
+    baseline_comparison_summary: str
+    citizen_impact_translation: str
+    limitations: list[str] = Field(min_length=1)
+    model_card_path: str
+    retry_instructions: str | None = None
+
+
+# =============================================================================
+# Phase 6: 06_deployment_card.json
+# =============================================================================
+
+
+class QualityGateResult(BaseModel):
+    """Outcome of one deterministic pre-GitHub quality gate."""
+
+    gate_name: str
+    passed: bool
+    details: str
+
+
+class DeploymentCardArtifact(BaseModel):
+    """Output contract of Agent 6 (SoftwareCraftAndPublisherAgent)."""
+
+    project_slug: str
+    dnr_id: str
+    target_platform: Literal["hf_spaces", "vercel"]
+    private_github_url: str | None = None
+    preview_app_url: str | None = None
+    public_github_url: str | None = None
+    public_app_url: str | None = None
+    quality_gates: list[QualityGateResult] = Field(default_factory=list)
+    launch_kit_path: str
+    linkedin_draft: str = ""
+    reddit_draft: str = ""
+    x_draft: str = ""

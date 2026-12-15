@@ -1,0 +1,245 @@
+"""Typer CLI entrypoint (`ds-forge`) for dnr-ds-forge."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from dnr_ds_forge.config import CapabilityTier, load_settings
+from dnr_ds_forge.contracts.run_state import PipelinePhase
+from dnr_ds_forge.llm.discovery import ModelDiscoveryService
+from dnr_ds_forge.llm.router import FreeLLMRouter
+from dnr_ds_forge.orchestrator.engine import ForgeEngine
+
+app = typer.Typer(
+    name="ds-forge",
+    help="Autonomous multi-agent Data Science studio downstream of DNR.",
+    no_args_is_help=True,
+)
+llm_app = typer.Typer(help="Inspect and verify free LLM providers and active models.")
+app.add_typer(llm_app, name="llm")
+
+console = Console()
+
+
+def _configure_logging(verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+@llm_app.command("check")
+def llm_check(
+    refresh: bool = typer.Option(
+        True,
+        "--refresh/--cached",
+        help="Force live /models discovery instead of reading 24h cache.",
+    ),
+    probe: bool = typer.Option(
+        False,
+        "--probe",
+        help="Send a tiny live completion probe to verify end-to-end inference.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Verify configured free LLM providers and list non-deprecated active models."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    discovery = ModelDiscoveryService(settings)
+    results = discovery.discover_all(force_refresh=refresh, only_configured=False)
+
+    table = Table(title="dnr-ds-forge — Free LLM Pool Discovery")
+    table.add_column("Provider", style="bold cyan")
+    table.add_column("Keys", justify="right")
+    table.add_column("Status")
+    table.add_column("Active", justify="right")
+    table.add_column("Top Reasoning")
+    table.add_column("Top Coding")
+    table.add_column("Top Fast")
+
+    healthy_providers = 0
+    for name, spec in settings.providers_catalog.providers.items():
+        res = results.get(name)
+        key_count = len(settings.provider_api_keys.get(name, []))
+        if key_count == 0:
+            tag = "[dim]optional (not set)[/dim]" if spec.optional else "[yellow]missing key[/yellow]"
+            table.add_row(name, "0", tag, "0", "-", "-", "-")
+            continue
+        if res is None or res.error:
+            err_msg = (res.error if res else "not queried")[:55]
+            table.add_row(name, str(key_count), f"[red]ERROR: {err_msg}[/red]", "0", "-", "-", "-")
+            continue
+
+        healthy_providers += 1
+        top_r = (res.ranked_by_tier.get("reasoning") or ["-"])[0]
+        top_c = (res.ranked_by_tier.get("coding") or ["-"])[0]
+        top_f = (res.ranked_by_tier.get("structured_fast") or ["-"])[0]
+        status_label = "[green]OK (cached)[/green]" if res.from_cache else "[green]OK (live)[/green]"
+        table.add_row(
+            name,
+            str(key_count),
+            status_label,
+            str(len(res.active_models)),
+            top_r,
+            top_c,
+            top_f,
+        )
+
+    console.print(table)
+    console.print(f"Cache file: [dim]{settings.models_cache_path}[/dim]")
+
+    if healthy_providers == 0:
+        console.print("[red]No healthy LLM providers discovered.[/red]")
+        raise typer.Exit(code=1)
+
+    if probe:
+        router = FreeLLMRouter(settings, discovery=discovery)
+        resp = router.complete_text(
+            tier=CapabilityTier.STRUCTURED_FAST,
+            system_prompt="Reply with exactly: OK",
+            user_prompt="Ping",
+            phase="llm_probe",
+            temperature=0.0,
+            max_tokens=128,
+        )
+        console.print(
+            Panel.fit(
+                f"Provider: [bold]{resp.provider}[/bold]\n"
+                f"Model: [bold]{resp.model}[/bold]\n"
+                f"Latency: {resp.latency_ms} ms | Tokens: {resp.total_tokens}\n"
+                f"Reply: {resp.content[:120]}",
+                title="Live Probe Result",
+                border_style="green",
+            )
+        )
+
+
+@app.command("triage")
+def triage_cmd(
+    window_days: int = typer.Option(7, "--window-days", "-w", min=1, max=90),
+    history: Path | None = typer.Option(
+        None, "--history", help="Optional override path to DNR history.json."
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run Intake + Agent 0 (ChiefDSEditor) over the trailing DNR window."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings)
+    result = engine.run(
+        window_days=window_days,
+        stop_after=PipelinePhase.TRIAGE,
+        dry_run=True,
+        history_path_override=history,
+    )
+    assert result.triage_artifact is not None
+    _render_triage(result.triage_artifact, result.checkpoint_path)
+
+
+@app.command("run")
+def run_cmd(
+    window_days: int = typer.Option(7, "--window-days", "-w", min=1, max=90),
+    stop_after: PipelinePhase = typer.Option(
+        PipelinePhase.FRAMING,
+        "--stop-after",
+        case_sensitive=False,
+        help="Stop cleanly after completing this phase (Layer 1 supports intake, triage, framing).",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Execute locally without external publishing side effects.",
+    ),
+    run_id: str | None = typer.Option(None, "--run-id", help="Optional explicit run identifier."),
+    history: Path | None = typer.Option(
+        None, "--history", help="Optional override path to DNR history.json."
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run the dnr-ds-forge autonomous pipeline with atomic checkpointing."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings)
+
+    result = engine.run(
+        window_days=window_days,
+        stop_after=stop_after,
+        dry_run=dry_run,
+        run_id=run_id,
+        history_path_override=history,
+    )
+
+    if result.triage_artifact:
+        _render_triage(result.triage_artifact, result.checkpoint_path)
+
+    if result.problem_spec:
+        spec = result.problem_spec
+        lines = [
+            f"[bold]Slug:[/bold] {spec.project_slug}",
+            f"[bold]Title:[/bold] {spec.title}",
+            f"[bold]Task Family:[/bold] {spec.ds_task_family.value}",
+            f"[bold]Question:[/bold] {spec.executive_question}",
+            f"[bold]Primary DS Metric:[/bold] {spec.primary_ds_metric}",
+            f"[bold]Citizen Metric:[/bold] {spec.business_or_citizen_metric}",
+            f"[bold]Baseline:[/bold] {spec.baseline_definition.name} — {spec.baseline_definition.description}",
+            f"[bold]Split Strategy:[/bold] {spec.recommended_split_strategy}",
+            f"[bold]Target Platform:[/bold] {spec.preferred_deployment_platform}",
+            f"[bold]Hypotheses:[/bold] {len(spec.hypotheses)}",
+            f"[bold]Data Requirements:[/bold] {'; '.join(spec.data_requirements[:3])}",
+        ]
+        console.print(
+            Panel(
+                "\n".join(lines),
+                title="Phase 1 — Business Framing (01_problem_spec.json)",
+                border_style="cyan",
+            )
+        )
+
+    console.print(
+        f"[green]Run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value} "
+        f"| tokens={result.checkpoint.tokens_used} | checkpoint={result.checkpoint_path}[/green]"
+    )
+
+
+def _render_triage(triage, checkpoint_path: Path) -> None:
+    table = Table(title="Phase 0 — Weekly Editorial Triage (00_weekly_triage.json)")
+    table.add_column("Rank", style="bold")
+    table.add_column("DNR ID", style="cyan")
+    table.add_column("Topic")
+    table.add_column("Comm (40%)", justify="right")
+    table.add_column("DS (35%)", justify="right")
+    table.add_column("Data (25%)", justify="right")
+    table.add_column("Score", justify="right", style="bold green")
+    table.add_column("Calc?")
+
+    rows = [("PRIMARY", triage.selected_primary)] + [
+        (f"FALLBACK #{idx}", cand) for idx, cand in enumerate(triage.fallback_queue, start=1)
+    ]
+    for label, cand in rows:
+        s = cand.scores
+        table.add_row(
+            label,
+            cand.dnr_id,
+            cand.topic[:65],
+            f"{s.community_impact:.1f}",
+            f"{s.ds_rigor:.1f}",
+            f"{s.open_data_viability:.1f}",
+            f"{s.composite_score:.2f}",
+            "yes" if cand.is_pure_rule_calculator else "no",
+        )
+    console.print(table)
+    console.print(f"[dim]Editorial Summary:[/dim] {triage.editorial_summary}")
+    console.print(f"[dim]Checkpoint:[/dim] {checkpoint_path}")
+
+
+if __name__ == "__main__":
+    app()

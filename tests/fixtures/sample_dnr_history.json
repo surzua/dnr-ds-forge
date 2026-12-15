@@ -1,0 +1,103 @@
+[
+  {
+    "id": "2026-12-01-001",
+    "timestamp": "2026-12-01T14:00:00.000000Z",
+    "topic": "Antigua oportunidad fuera de ventana de 7 días",
+    "category": "Economía & Finanzas",
+    "analytical_angle": "Demasiado antigua para esta corrida semanal.",
+    "data_sources": [],
+    "feasibility_score": 9,
+    "virality_score": 9,
+    "evaluation_status": "accepted",
+    "publication_status": "unpublished",
+    "priority_score": 4.9
+  },
+  {
+    "id": "2026-12-11-001",
+    "timestamp": "2026-12-11T14:37:39.757635Z",
+    "topic": "Sernac emite alerta de seguridad para 356 camionetas Toyota Hilux",
+    "category": "Sociedad & Tendencias",
+    "analytical_angle": "Análisis histórico de alertas de seguridad vehicular en Chile por marca y riesgo.",
+    "data_sources": [
+      {
+        "name": "SERNAC Alertas de Seguridad",
+        "type": "Portal Abierto",
+        "potential_url_or_query": "https://www.sernac.cl/portal/619/w3-propertyvalue-21061.html",
+        "friction_level": "Media (1-2 días)",
+        "verification_status": "accessible"
+      }
+    ],
+    "feasibility_score": 7,
+    "virality_score": 8,
+    "recommended_deliverable": "Análisis Predictivo/Optimización",
+    "trigger_article_title": "Sernac emite alerta de seguridad para 356 camionetas Toyota Hilux",
+    "trigger_article_url": "https://www.latercera.com/nacional/noticia/sernac-hilux/",
+    "evaluation_status": "accepted",
+    "publication_status": "unpublished",
+    "priority_score": 4.1
+  },
+  {
+    "id": "2026-12-12-001",
+    "timestamp": "2026-12-12T14:37:38.839593Z",
+    "topic": "Sistema frontal deja a más de 60 mil clientes sin luz entre O'Higgins y Los Lagos",
+    "category": "Sociedad & Tendencias",
+    "analytical_angle": "Modelamiento espaciotemporal y clustering comunal de vulnerabilidad a cortes de suministro eléctrico frente a precipitaciones intensas usando registros abiertos SEC + meteorología.",
+    "data_sources": [
+      {
+        "name": "SEC Interrupciones en Línea / Datos Abiertos",
+        "type": "Portal Abierto",
+        "potential_url_or_query": "https://www.sec.cl/interrupciones-en-linea/",
+        "friction_level": "Baja (Horas)",
+        "verification_status": "accessible"
+      },
+      {
+        "name": "Dirección Meteorológica de Chile / datos.gob.cl",
+        "type": "Portal Abierto",
+        "potential_url_or_query": "https://datos.gob.cl/",
+        "friction_level": "Baja (Horas)"
+      }
+    ],
+    "feasibility_score": 8,
+    "virality_score": 9,
+    "recommended_deliverable": "App Interactiva (Streamlit)",
+    "trigger_article_title": "Sistema frontal deja a más de 60 mil clientes sin luz",
+    "trigger_article_url": "https://www.biobiochile.cl/noticias/nacional/chile/2026/12/12/cortes-luz.shtml",
+    "evaluation_status": "accepted",
+    "publication_status": "unpublished",
+    "priority_score": 4.6
+  },
+  {
+    "id": "2026-12-12-006",
+    "timestamp": "2026-12-12T19:18:59.985639Z",
+    "topic": "Calculadora de Impacto Retención Boletas SII 2027",
+    "category": "Economía & Finanzas",
+    "analytical_angle": "Calcular retención fija de 15.25% en boletas de honorarios.",
+    "data_sources": [],
+    "feasibility_score": 9,
+    "virality_score": 8,
+    "product_type": "Calculadora",
+    "trigger_article_url": "https://www.df.cl/economia/boletas-2027",
+    "evaluation_status": "accepted",
+    "publication_status": "unpublished",
+    "priority_score": 4.2
+  },
+  {
+    "id": "2026-12-13-002",
+    "timestamp": "2026-12-13T14:38:15.646915Z",
+    "topic": "Oportunidad rechazada por DNR",
+    "category": "Economía & Finanzas",
+    "evaluation_status": "rejected",
+    "publication_status": "unpublished",
+    "priority_score": 4.7
+  },
+  {
+    "id": "2026-12-14-009",
+    "timestamp": "2026-12-14T10:00:00.000000Z",
+    "topic": "Oportunidad ya publicada anteriormente",
+    "category": "Sociedad & Tendencias",
+    "evaluation_status": "accepted",
+    "publication_status": "published",
+    "product_url": "https://github.com/surzua/already-published",
+    "priority_score": 4.8
+  }
+]
