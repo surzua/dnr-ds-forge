@@ -61,6 +61,14 @@ class SandboxConfig(BaseModel):
     max_repo_size_mb: int = 45
 
 
+class ModelingConfig(BaseModel):
+    max_review_retries: int = 2
+    suspicious_r2_threshold: float = 0.995
+    suspicious_auc_threshold: float = 0.995
+    min_relative_improvement: float = 0.005
+    install_optional_packages: bool = True
+
+
 class PathsConfig(BaseModel):
     runs_dir: str = "runs"
     workspaces_dir: str = "workspaces"
@@ -79,6 +87,7 @@ class ForgeYamlConfig(BaseModel):
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     llm: LLMRuntimeConfig = Field(default_factory=LLMRuntimeConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    modeling: ModelingConfig = Field(default_factory=ModelingConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
 

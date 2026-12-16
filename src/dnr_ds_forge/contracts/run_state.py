@@ -71,6 +71,8 @@ class RunCheckpoint(BaseModel):
     artifact_paths: dict[str, str] = Field(default_factory=dict)
     tokens_used: int = 0
     llm_calls_by_phase: dict[str, int] = Field(default_factory=dict)
+    modeling_iterations: int = 0
+    pivoted_to_statistical_insight: bool = False
 
     pending_human_prompt: str | None = None
     last_error: str | None = None

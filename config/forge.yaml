@@ -36,6 +36,13 @@ sandbox:
   max_single_file_mb: 25
   max_repo_size_mb: 45
 
+modeling:
+  max_review_retries: 2
+  suspicious_r2_threshold: 0.995
+  suspicious_auc_threshold: 0.995
+  min_relative_improvement: 0.005
+  install_optional_packages: true
+
 paths:
   runs_dir: runs
   workspaces_dir: workspaces

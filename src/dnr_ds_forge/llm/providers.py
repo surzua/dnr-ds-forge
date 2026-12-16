@@ -204,15 +204,24 @@ class OpenAICompatibleProviderClient:
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+            if spec.name == "nvidia":
+                # Avoid NVIDIA reasoning models burning max_tokens in reasoning_content and returning null content.
+                body["chat_template_kwargs"] = {"enable_thinking": False}
 
         start = time.perf_counter()
         response = self._post(url, headers=headers, json_body=body)
 
-        # Some free endpoints reject response_format=json_object with HTTP 400; retry cleanly without it.
-        if response.status_code == 400 and json_mode:
+        # Some free endpoints reject response_format or chat_template_kwargs with HTTP 400; retry cleanly without them.
+        if response.status_code == 400 and (json_mode or "chat_template_kwargs" in body):
             err_text = _extract_error_message(response).lower()
-            if "response_format" in err_text or "json_object" in err_text or "json" in err_text:
+            retry_clean = False
+            if "chat_template_kwargs" in body and ("chat_template" in err_text or "thinking" in err_text or "extra" in err_text):
+                body.pop("chat_template_kwargs", None)
+                retry_clean = True
+            if json_mode and ("response_format" in err_text or "json_object" in err_text or "json" in err_text):
                 body.pop("response_format", None)
+                retry_clean = True
+            if retry_clean:
                 response = self._post(url, headers=headers, json_body=body)
 
         self._raise_for_status(response, provider=spec.name, model=model)

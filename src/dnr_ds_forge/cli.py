@@ -149,10 +149,10 @@ def triage_cmd(
 def run_cmd(
     window_days: int = typer.Option(7, "--window-days", "-w", min=1, max=90),
     stop_after: PipelinePhase = typer.Option(
-        PipelinePhase.DATA_PREP,
+        PipelinePhase.VALIDATION,
         "--stop-after",
         case_sensitive=False,
-        help="Stop cleanly after completing this phase (Layers 1-2: intake, triage, framing, data_scout, data_prep).",
+        help="Stop cleanly after completing this phase (Layers 1-3: intake, triage, framing, data_scout, data_prep, modeling, validation).",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -210,8 +210,49 @@ def run_cmd(
     if result.eda_report:
         _render_eda_report(result.eda_report, result.workspace_dir)
 
+    if result.modeling_result:
+        _render_modeling_result(result.modeling_result)
+
+    if result.validation_card:
+        _render_validation_card(result.validation_card, result.workspace_dir)
+
     console.print(
         f"[green]Run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value} "
+        f"| tokens={result.checkpoint.tokens_used} | checkpoint={result.checkpoint_path}[/green]"
+    )
+
+
+@app.command("resume")
+def resume_cmd(
+    run_id: str = typer.Argument(..., help="Existing run_id under runs/ to resume from checkpoint."),
+    stop_after: PipelinePhase = typer.Option(
+        PipelinePhase.VALIDATION,
+        "--stop-after",
+        case_sensitive=False,
+        help="Stop cleanly after completing this phase (modeling, validation).",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Resume an existing run from its saved checkpoint into Modeling & Skeptical Validation."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    run_dir = settings.runs_dir / run_id
+    if not (run_dir / "checkpoint.json").exists():
+        console.print(f"[red]Checkpoint not found for run_id={run_id} at {run_dir}[/red]")
+        raise typer.Exit(code=1)
+
+    engine = ForgeEngine(settings)
+    result = engine.resume_from_checkpoint(run_dir=run_dir, stop_after=stop_after)
+
+    if result.eda_report:
+        _render_eda_report(result.eda_report, result.workspace_dir)
+    if result.modeling_result:
+        _render_modeling_result(result.modeling_result)
+    if result.validation_card:
+        _render_validation_card(result.validation_card, result.workspace_dir)
+
+    console.print(
+        f"[green]Resumed run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value} "
         f"| tokens={result.checkpoint.tokens_used} | checkpoint={result.checkpoint_path}[/green]"
     )
 
@@ -259,6 +300,67 @@ def _render_eda_report(report, workspace_dir: Path | None) -> None:
             "\n".join(lines),
             title="Phase 3 — Data Prep & Honest EDA (03_eda_report.json)",
             border_style="green",
+        )
+    )
+
+
+def _render_modeling_result(result) -> None:
+    table = Table(
+        title=(
+            f"Phase 4 — Feature Engineering & Modeling "
+            f"(split={result.split_strategy} | repro={'YES' if result.reproducibility_verified else 'NO'})"
+        )
+    )
+    table.add_column("Model", style="bold cyan")
+    table.add_column("Role")
+    table.add_column("Primary Metric")
+    table.add_column("Value", justify="right")
+    table.add_column("Secondary Metrics")
+
+    for row in result.comparisons:
+        role = "[yellow]Baseline[/yellow]" if row.is_baseline else "Candidate"
+        sec = (
+            ", ".join(f"{k}={v:.4f}" for k, v in row.secondary_metrics.items())
+            if row.secondary_metrics
+            else "-"
+        )
+        table.add_row(
+            row.model_name,
+            role,
+            row.primary_metric_name,
+            f"{row.primary_metric_value:.4f}",
+            sec[:70],
+        )
+    console.print(table)
+    top_feats = ", ".join(
+        f"{item.get('feature', item.get('name', '?'))} ({item.get('importance', '?')})"
+        for item in result.top_features_or_shap[:5]
+    )
+    console.print(
+        f"[dim]Best Model:[/dim] {result.best_model_name} ({result.best_model_metric_value:.4f}) "
+        f"| [dim]Beats Baseline:[/dim] {'YES' if result.beats_baseline else 'NO'}"
+    )
+    if top_feats:
+        console.print(f"[dim]Top Features / SHAP:[/dim] {top_feats}")
+
+
+def _render_validation_card(card, workspace_dir: Path | None) -> None:
+    border = "green" if card.decision.value == "APPROVE_MODEL" else "yellow"
+    lines = [
+        f"[bold]Decision:[/bold] {card.decision.value}",
+        f"[bold]Leakage Audit Passed:[/bold] {'YES' if card.leakage_audit_passed else 'NO'}",
+        f"[bold]Model Card:[/bold] {(workspace_dir / card.model_card_path) if workspace_dir else card.model_card_path}",
+        f"[bold]Baseline Summary:[/bold] {card.baseline_comparison_summary}",
+        f"[bold]Citizen Impact:[/bold] {card.citizen_impact_translation}",
+        "[bold]Limitations:[/bold]\n  - " + "\n  - ".join(card.limitations[:4]),
+    ]
+    if card.leakage_findings:
+        lines.append("[bold]Audit Findings:[/bold]\n  - " + "\n  - ".join(card.leakage_findings[:4]))
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="Phase 5 — Skeptical Senior Review (05_validation_card.json)",
+            border_style=border,
         )
     )
 

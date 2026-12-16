@@ -22,6 +22,18 @@ DEFAULT_BASE_DS_PACKAGES: tuple[str, ...] = (
     "ruff>=0.7.0",
 )
 
+DEFAULT_MODELING_PACKAGES: tuple[str, ...] = (
+    "scikit-learn>=1.5.0",
+    "scipy>=1.13.0",
+    "statsmodels>=0.14.0",
+    "joblib>=1.4.0",
+)
+
+OPTIONAL_MODELING_PACKAGES: tuple[tuple[str, str], ...] = (
+    ("lightgbm>=4.5.0", "lightgbm"),
+    ("shap>=0.46.0", "shap"),
+)
+
 
 class VenvCreationError(RuntimeError):
     """Raised when creating or provisioning a workspace `.venv` fails."""
@@ -208,6 +220,48 @@ class WorkspaceVenvManager:
         elif extra_packages:
             self.install_packages(list(extra_packages), timeout_seconds=timeout_seconds)
         return python_exe
+
+    def ensure_modeling_packages(
+        self,
+        extra_packages: Sequence[str] | None = None,
+        *,
+        install_optional: bool = True,
+        timeout_seconds: int = 360,
+    ) -> list[str]:
+        """Ensure core ML/stats packages are installed and probe optional ones (lightgbm, shap).
+
+        Returns the list of verified importable modeling modules in this workspace `.venv`.
+        """
+        self.ensure_base_ds_packages(timeout_seconds=timeout_seconds)
+        core_imports = ["sklearn", "scipy", "statsmodels", "joblib"]
+        if not self._imports_available(core_imports):
+            self.install_packages(list(DEFAULT_MODELING_PACKAGES), timeout_seconds=timeout_seconds)
+
+        if extra_packages:
+            self.install_packages(list(extra_packages), timeout_seconds=timeout_seconds)
+
+        available = [mod for mod in core_imports if self._imports_available([mod])]
+        if install_optional:
+            for pkg_spec, import_name in OPTIONAL_MODELING_PACKAGES:
+                if self._imports_available([import_name]):
+                    available.append(import_name)
+                    continue
+                try:
+                    self.install_packages([pkg_spec], timeout_seconds=timeout_seconds)
+                    if self._imports_available([import_name]):
+                        available.append(import_name)
+                    else:
+                        logger.warning(
+                            "Optional package '%s' installed but failed runtime import check (e.g. missing native lib); skipping.",
+                            import_name,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "Optional modeling package '%s' unavailable (%s); continuing with scikit-learn/statsmodels.",
+                        pkg_spec,
+                        exc,
+                    )
+        return available
 
     def _imports_available(self, modules: Sequence[str]) -> bool:
         """Quick check whether required modules/tools are already installed in the venv."""

@@ -1,9 +1,10 @@
-"""State-machine orchestrator with atomic checkpointing (Layers 1-2: Intake -> Data Prep & EDA)."""
+"""State-machine orchestrator with atomic checkpointing (Layers 1-3: Intake -> Modeling & Skeptical Validation)."""
 
 from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +13,8 @@ from dnr_ds_forge.agents.base import AgentContext
 from dnr_ds_forge.agents.business_framing import BusinessFramingAgent
 from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
 from dnr_ds_forge.agents.data_scout import OpenDataScoutAgent
+from dnr_ds_forge.agents.feature_modeler import FeatureAndModelingAgent
+from dnr_ds_forge.agents.skeptical_reviewer import SkepticalSeniorReviewerAgent
 from dnr_ds_forge.agents.triage_editor import ChiefDSEditor
 from dnr_ds_forge.config import ForgeSettings
 from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
@@ -19,8 +22,11 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     DataManifestArtifact,
     DataManifestStatus,
     EDAReportArtifact,
+    ModelingResultArtifact,
     ProblemSpecArtifact,
+    ReviewerDecision,
     TriagedCandidate,
+    ValidationCardArtifact,
     WeeklyTriageArtifact,
 )
 from dnr_ds_forge.contracts.run_state import (
@@ -31,6 +37,7 @@ from dnr_ds_forge.contracts.run_state import (
 )
 from dnr_ds_forge.intake.dnr_bridge import DNRBridge
 from dnr_ds_forge.llm.router import FreeLLMRouter
+from dnr_ds_forge.sandbox.code_runner import SandboxCodeRunner
 from dnr_ds_forge.tools.global_open_data import OpenDataToolkit
 
 logger = logging.getLogger(__name__)
@@ -48,6 +55,8 @@ class ForgeRunResult:
     problem_spec: ProblemSpecArtifact | None = None
     data_manifest: DataManifestArtifact | None = None
     eda_report: EDAReportArtifact | None = None
+    modeling_result: ModelingResultArtifact | None = None
+    validation_card: ValidationCardArtifact | None = None
 
 
 def _phase_reached(current: PipelinePhase, target: PipelinePhase | None) -> bool:
@@ -66,18 +75,20 @@ class ForgeEngine:
         dnr_bridge: DNRBridge | None = None,
         open_data_toolkit: OpenDataToolkit | None = None,
         install_sandbox_deps: bool = True,
+        code_runner_factory: Callable[[Path], SandboxCodeRunner] | None = None,
     ) -> None:
         self.settings = settings
         self.router = router or FreeLLMRouter(settings)
         self.dnr_bridge = dnr_bridge or DNRBridge(settings)
         self.open_data_toolkit = open_data_toolkit
         self.install_sandbox_deps = install_sandbox_deps
+        self.code_runner_factory = code_runner_factory
 
     def run(
         self,
         *,
         window_days: int | None = None,
-        stop_after: PipelinePhase | None = PipelinePhase.DATA_PREP,
+        stop_after: PipelinePhase | None = PipelinePhase.VALIDATION,
         dry_run: bool = False,
         run_id: str | None = None,
         reference_time_utc: datetime | None = None,
@@ -303,11 +314,15 @@ class ForgeEngine:
             # ------------------------------------------------------------------
             # Phase 3: DATA_PREP & EDA (Agent 3: DataPrepEDAAgent)
             # ------------------------------------------------------------------
+            custom_runner = (
+                self.code_runner_factory(workspace_dir) if self.code_runner_factory else None
+            )
             prep_agent = DataPrepEDAAgent(ctx)
             eda_report, eda_path = prep_agent.run(
                 problem_spec=problem_spec,
                 data_manifest=data_manifest,
                 workspace_dir=workspace_dir,
+                code_runner=custom_runner,
                 install_deps=self.install_sandbox_deps,
             )
 
@@ -329,9 +344,40 @@ class ForgeEngine:
                     eda_report=eda_report,
                 )
 
+            # ------------------------------------------------------------------
+            # Phases 4-5: MODELING <-> SKEPTICAL VALIDATION (with retry & pivot)
+            # ------------------------------------------------------------------
+            modeling_result, validation_card, stopped_at_modeling = (
+                self._run_modeling_and_validation(
+                    ctx=ctx,
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    problem_spec=problem_spec,
+                    eda_report=eda_report,
+                    workspace_dir=workspace_dir,
+                    stop_after=stop_after,
+                    code_runner=custom_runner,
+                )
+            )
+            if stopped_at_modeling or _phase_reached(PipelinePhase.VALIDATION, stop_after):
+                checkpoint.status = RunStatus.STOPPED_EARLY
+                checkpoint.save_atomic(checkpoint_path)
+                return ForgeRunResult(
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    run_dir=run_dir,
+                    workspace_dir=workspace_dir,
+                    triage_artifact=triage_artifact,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    eda_report=eda_report,
+                    modeling_result=modeling_result,
+                    validation_card=validation_card,
+                )
+
             raise NotImplementedError(
-                f"Phase '{checkpoint.current_phase.value}' is scheduled for Layers 3-5. "
-                "Use `--stop-after data_prep` in Layer 2."
+                f"Phase '{checkpoint.current_phase.value}' is scheduled for Layers 4-5. "
+                "Use `--stop-after validation` in Layer 3."
             )
 
         except Exception as exc:
@@ -468,15 +514,45 @@ class ForgeEngine:
                 data_manifest=data_manifest,
             )
 
+        custom_runner = (
+            self.code_runner_factory(workspace_dir) if self.code_runner_factory else None
+        )
         prep_agent = DataPrepEDAAgent(ctx)
         eda_report, eda_path = prep_agent.run(
             problem_spec=problem_spec,
             data_manifest=data_manifest,
             workspace_dir=workspace_dir,
+            code_runner=custom_runner,
             install_deps=self.install_sandbox_deps,
         )
         checkpoint.mark_phase_completed(PipelinePhase.DATA_PREP, artifact_path=eda_path)
         checkpoint.current_phase = PipelinePhase.MODELING
+        checkpoint.save_atomic(checkpoint_path)
+
+        if _phase_reached(PipelinePhase.DATA_PREP, stop_after):
+            checkpoint.status = RunStatus.STOPPED_EARLY
+            checkpoint.save_atomic(checkpoint_path)
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+            )
+
+        modeling_result, validation_card, _ = self._run_modeling_and_validation(
+            ctx=ctx,
+            checkpoint=checkpoint,
+            checkpoint_path=checkpoint_path,
+            problem_spec=problem_spec,
+            eda_report=eda_report,
+            workspace_dir=workspace_dir,
+            stop_after=stop_after,
+            code_runner=custom_runner,
+        )
         checkpoint.status = RunStatus.STOPPED_EARLY
         checkpoint.save_atomic(checkpoint_path)
         return ForgeRunResult(
@@ -488,7 +564,218 @@ class ForgeEngine:
             problem_spec=problem_spec,
             data_manifest=data_manifest,
             eda_report=eda_report,
+            modeling_result=modeling_result,
+            validation_card=validation_card,
         )
+
+    def _run_modeling_and_validation(
+        self,
+        *,
+        ctx: AgentContext,
+        checkpoint: RunCheckpoint,
+        checkpoint_path: Path,
+        problem_spec: ProblemSpecArtifact,
+        eda_report: EDAReportArtifact,
+        workspace_dir: Path,
+        stop_after: PipelinePhase | None,
+        code_runner: SandboxCodeRunner | None = None,
+    ) -> tuple[ModelingResultArtifact, ValidationCardArtifact | None, bool]:
+        """Run Agent 4 <-> Agent 5 with bounded retries (max 2) and statistical-insight pivot."""
+        max_retries = self.settings.forge.modeling.max_review_retries
+        modeling_attempt = 1
+        reviewer_feedback: ValidationCardArtifact | None = None
+        pivot_mode = False
+        already_pivoted = False
+
+        while True:
+            checkpoint.current_phase = PipelinePhase.MODELING
+            checkpoint.save_atomic(checkpoint_path)
+
+            modeler = FeatureAndModelingAgent(ctx)
+            modeling_result, modeling_path = modeler.run(
+                problem_spec=problem_spec,
+                eda_report=eda_report,
+                workspace_dir=workspace_dir,
+                code_runner=code_runner,
+                install_deps=self.install_sandbox_deps,
+                reviewer_feedback=reviewer_feedback,
+                pivot_to_statistical_insight=pivot_mode,
+                iteration=modeling_attempt,
+            )
+
+            checkpoint.modeling_iterations = modeling_attempt
+            checkpoint.pivoted_to_statistical_insight = already_pivoted or pivot_mode
+            checkpoint.mark_phase_completed(PipelinePhase.MODELING, artifact_path=modeling_path)
+            checkpoint.current_phase = PipelinePhase.VALIDATION
+            checkpoint.save_atomic(checkpoint_path)
+
+            if stop_after == PipelinePhase.MODELING:
+                return modeling_result, None, True
+
+            reviewer = SkepticalSeniorReviewerAgent(ctx)
+            validation_card, validation_path = reviewer.run(
+                problem_spec=problem_spec,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                workspace_dir=workspace_dir,
+                modeling_attempt=modeling_attempt,
+                already_pivoted=(already_pivoted or pivot_mode),
+            )
+
+            if validation_card.decision == ReviewerDecision.APPROVE_MODEL:
+                if not validation_card.leakage_audit_passed:
+                    checkpoint.status = RunStatus.FAILED
+                    checkpoint.last_error = (
+                        "Validation gate inconsistent: APPROVE_MODEL returned with leakage_audit_passed=False."
+                    )
+                    checkpoint.save_atomic(checkpoint_path)
+                    raise ValueError(checkpoint.last_error)
+
+                checkpoint.mark_phase_completed(
+                    PipelinePhase.VALIDATION, artifact_path=validation_path
+                )
+                checkpoint.current_phase = PipelinePhase.PACKAGING
+                checkpoint.save_atomic(checkpoint_path)
+                return modeling_result, validation_card, False
+
+            if (
+                validation_card.decision == ReviewerDecision.RETRY_MODELING
+                and modeling_attempt <= max_retries
+            ):
+                logger.warning(
+                    "SkepticalSeniorReviewer requested RETRY_MODELING (attempt %d/%d): %s",
+                    modeling_attempt,
+                    max_retries + 1,
+                    validation_card.retry_instructions or validation_card.leakage_findings,
+                )
+                reviewer_feedback = validation_card
+                modeling_attempt += 1
+                continue
+
+            if (
+                validation_card.decision == ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
+                and not already_pivoted
+            ):
+                logger.warning(
+                    "SkepticalSeniorReviewer requested PIVOT_TO_STATISTICAL_INSIGHT: %s",
+                    validation_card.baseline_comparison_summary,
+                )
+                reviewer_feedback = validation_card
+                pivot_mode = True
+                already_pivoted = True
+                modeling_attempt += 1
+                checkpoint.pivoted_to_statistical_insight = True
+                checkpoint.save_atomic(checkpoint_path)
+                continue
+
+            checkpoint.status = RunStatus.FAILED
+            checkpoint.last_error = (
+                f"Validation gate failed after {modeling_attempt} iteration(s) "
+                f"(decision={validation_card.decision.value}, "
+                f"leakage_audit_passed={validation_card.leakage_audit_passed}): "
+                f"{'; '.join(validation_card.leakage_findings[:3])}"
+            )
+            checkpoint.save_atomic(checkpoint_path)
+            raise ValueError(checkpoint.last_error)
+
+    def resume_from_checkpoint(
+        self,
+        *,
+        run_dir: Path,
+        stop_after: PipelinePhase = PipelinePhase.VALIDATION,
+    ) -> ForgeRunResult:
+        """Resume an existing run cleanly from its last completed phase (e.g., DATA_PREP -> MODELING -> VALIDATION)."""
+        checkpoint_path = run_dir / "checkpoint.json"
+        artifacts_dir = run_dir / "artifacts"
+        checkpoint = RunCheckpoint.load(checkpoint_path)
+
+        triage_path = artifacts_dir / "00_weekly_triage.json"
+        spec_path = artifacts_dir / "01_problem_spec.json"
+        manifest_path = artifacts_dir / "02_data_manifest.json"
+        eda_path = artifacts_dir / "03_eda_report.json"
+
+        triage_artifact = (
+            WeeklyTriageArtifact.model_validate_json(triage_path.read_text(encoding="utf-8"))
+            if triage_path.exists()
+            else None
+        )
+        problem_spec = (
+            ProblemSpecArtifact.model_validate_json(spec_path.read_text(encoding="utf-8"))
+            if spec_path.exists()
+            else None
+        )
+        data_manifest = (
+            DataManifestArtifact.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+            if manifest_path.exists()
+            else None
+        )
+        eda_report = (
+            EDAReportArtifact.model_validate_json(eda_path.read_text(encoding="utf-8"))
+            if eda_path.exists()
+            else None
+        )
+
+        if problem_spec is None or eda_report is None:
+            raise ValueError(
+                f"Cannot resume run '{checkpoint.run_id}' into modeling/validation: "
+                "missing 01_problem_spec.json or 03_eda_report.json."
+            )
+
+        workspace_dir = (self.settings.workspaces_dir / problem_spec.project_slug).resolve()
+        checkpoint.status = RunStatus.RUNNING
+        checkpoint.last_error = None
+        checkpoint.save_atomic(checkpoint_path)
+
+        ctx = AgentContext(
+            run_id=checkpoint.run_id,
+            run_dir=run_dir,
+            artifacts_dir=artifacts_dir,
+            settings=self.settings,
+            router=self.router,
+            checkpoint=checkpoint,
+        )
+        custom_runner = (
+            self.code_runner_factory(workspace_dir) if self.code_runner_factory else None
+        )
+
+        try:
+            modeling_result, validation_card, stopped_at_modeling = (
+                self._run_modeling_and_validation(
+                    ctx=ctx,
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    problem_spec=problem_spec,
+                    eda_report=eda_report,
+                    workspace_dir=workspace_dir,
+                    stop_after=stop_after,
+                    code_runner=custom_runner,
+                )
+            )
+            if stopped_at_modeling or _phase_reached(PipelinePhase.VALIDATION, stop_after):
+                checkpoint.status = RunStatus.STOPPED_EARLY
+                checkpoint.save_atomic(checkpoint_path)
+                return ForgeRunResult(
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    run_dir=run_dir,
+                    workspace_dir=workspace_dir,
+                    triage_artifact=triage_artifact,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    eda_report=eda_report,
+                    modeling_result=modeling_result,
+                    validation_card=validation_card,
+                )
+            raise NotImplementedError(
+                f"Phase '{checkpoint.current_phase.value}' is scheduled for Layers 4-5. "
+                "Use `--stop-after validation` in Layer 3."
+            )
+        except Exception as exc:
+            if checkpoint.status != RunStatus.FAILED:
+                checkpoint.status = RunStatus.FAILED
+                checkpoint.last_error = f"{type(exc).__name__}: {exc}"
+                checkpoint.save_atomic(checkpoint_path)
+            raise
 
     @staticmethod
     def _generate_run_id() -> str:

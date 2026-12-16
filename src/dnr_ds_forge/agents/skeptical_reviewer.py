@@ -1,0 +1,989 @@
+"""Agent 5: SkepticalSeniorReviewerAgent — AST + numerical anti-leakage audit, verdict, and MODEL_CARD.md."""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from dnr_ds_forge.agents.base import BaseAgent
+from dnr_ds_forge.agents.feature_modeler import compute_beats_baseline, is_higher_better_metric
+from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.pipeline_contracts import (
+    DSTaskFamily,
+    EDAReportArtifact,
+    ModelingResultArtifact,
+    ProblemSpecArtifact,
+    ReviewerDecision,
+    ValidationCardArtifact,
+)
+
+SYNTHETIC_GENERATORS = {
+    "make_regression",
+    "make_classification",
+    "make_blobs",
+    "make_moons",
+    "make_circles",
+    "Faker",
+}
+
+PREPROCESSOR_CLASSES = {
+    "StandardScaler",
+    "MinMaxScaler",
+    "RobustScaler",
+    "MaxAbsScaler",
+    "QuantileTransformer",
+    "PowerTransformer",
+    "SimpleImputer",
+    "KNNImputer",
+    "IterativeImputer",
+    "OneHotEncoder",
+    "OrdinalEncoder",
+    "TargetEncoder",
+    "CountVectorizer",
+    "TfidfVectorizer",
+    "PCA",
+    "SelectKBest",
+    "PolynomialFeatures",
+}
+
+SPLIT_SYMBOLS = {
+    "train_test_split",
+    "TimeSeriesSplit",
+    "GroupKFold",
+    "GroupShuffleSplit",
+    "StratifiedGroupKFold",
+    "LeaveOneGroupOut",
+    "LeavePGroupsOut",
+    "StratifiedKFold",
+    "KFold",
+    "cross_val_score",
+    "cross_validate",
+}
+
+GROUP_SPLIT_SYMBOLS = {
+    "GroupKFold",
+    "GroupShuffleSplit",
+    "StratifiedGroupKFold",
+    "LeaveOneGroupOut",
+    "LeavePGroupsOut",
+}
+
+FULL_DATA_VAR_NAMES = {"x", "x_all", "x_full", "df", "data", "features", "x_df"}
+TRAIN_DATA_VAR_HINTS = ("train", "_tr", "tr_")
+
+
+class AuditFinding(BaseModel):
+    """Single deterministic AST or numerical audit finding."""
+
+    code: str
+    severity: Literal["critical", "warning"]
+    location: str
+    message: str
+
+
+class DeterministicAuditReport(BaseModel):
+    """Aggregate deterministic anti-leakage and honesty check outcome."""
+
+    findings: list[AuditFinding] = Field(default_factory=list)
+    leakage_audit_passed: bool = True
+    baseline_gate_passed: bool = True
+    deterministic_beats_baseline: bool = False
+    relative_improvement_pct: float | None = None
+    audited_files: list[str] = Field(default_factory=list)
+
+    @property
+    def critical_findings(self) -> list[AuditFinding]:
+        return [f for f in self.findings if f.severity == "critical"]
+
+    @property
+    def warning_findings(self) -> list[AuditFinding]:
+        return [f for f in self.findings if f.severity == "warning"]
+
+
+def _get_call_name(node: ast.Call) -> str:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return ""
+
+
+def _get_keyword_value(node: ast.Call, kw_name: str) -> ast.expr | None:
+    for kw in node.keywords:
+        if kw.arg == kw_name:
+            return kw.value
+    return None
+
+
+def _extract_negative_numeric_literal(expr: ast.expr | None) -> float | None:
+    if (
+        isinstance(expr, ast.UnaryOp)
+        and isinstance(expr.op, ast.USub)
+        and isinstance(expr.operand, ast.Constant)
+        and isinstance(expr.operand.value, (int, float))
+    ):
+        return -float(expr.operand.value)
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, (int, float)) and expr.value < 0:
+        return float(expr.value)
+    return None
+
+
+def _is_inside_pipeline_call(node: ast.AST, parent_map: dict[ast.AST, ast.AST]) -> bool:
+    cur = parent_map.get(node)
+    while cur is not None:
+        if isinstance(cur, ast.Call):
+            cname = _get_call_name(cur)
+            if cname in {"Pipeline", "make_pipeline", "ColumnTransformer", "make_column_transformer"}:
+                return True
+        cur = parent_map.get(cur)
+    return False
+
+
+def _audit_single_python_file(
+    *,
+    rel_path: str,
+    source: str,
+    effective_split: str,
+    is_temporal_task: bool,
+    is_test_file: bool,
+) -> list[AuditFinding]:
+    """Run deterministic AST checks on one Python source file."""
+    findings: list[AuditFinding] = []
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError as exc:
+        findings.append(
+            AuditFinding(
+                code="SYNTAX_ERROR",
+                severity="critical",
+                location=f"{rel_path}:{exc.lineno or 1}",
+                message=f"SyntaxError prevents static audit: {exc.msg}",
+            )
+        )
+        return findings
+
+    parent_map: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[child] = parent
+
+    # Test-file check: detect trivial `assert True`
+    if is_test_file:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert) and isinstance(node.test, ast.Constant) and node.test.value is True:
+                findings.append(
+                    AuditFinding(
+                        code="TRIVIAL_ASSERT_TRUE",
+                        severity="critical",
+                        location=f"{rel_path}:{node.lineno}",
+                        message="Trivial `assert True` detected in model test suite.",
+                    )
+                )
+        return findings
+
+    # First pass: collect splitters used in this file (order-independent)
+    used_time_series_split = any(
+        isinstance(n, ast.Call) and _get_call_name(n) == "TimeSeriesSplit"
+        for n in ast.walk(tree)
+    )
+    used_group_split = any(
+        isinstance(n, ast.Call) and _get_call_name(n) in GROUP_SPLIT_SYMBOLS
+        for n in ast.walk(tree)
+    )
+
+    # Track preprocessor bindings (e.g. `scaler = StandardScaler()`), split line numbers, and symbols used
+    preprocessor_vars: dict[str, str] = {}
+    split_lines: list[int] = []
+    used_non_group_split_lines: list[tuple[int, str]] = []
+
+    for node in ast.walk(tree):
+        # 1. Synthetic data imports / calls
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in SYNTHETIC_GENERATORS:
+                    findings.append(
+                        AuditFinding(
+                            code="SYNTHETIC_DATA_API",
+                            severity="critical",
+                            location=f"{rel_path}:{node.lineno}",
+                            message=f"Prohibited synthetic data generator imported: `{alias.name}`.",
+                        )
+                    )
+        if isinstance(node, ast.Call):
+            cname = _get_call_name(node)
+            if cname in SYNTHETIC_GENERATORS:
+                findings.append(
+                    AuditFinding(
+                        code="SYNTHETIC_DATA_API",
+                        severity="critical",
+                        location=f"{rel_path}:{node.lineno}",
+                        message=f"Prohibited synthetic data generator called: `{cname}()`.",
+                    )
+                )
+
+            if cname in SPLIT_SYMBOLS:
+                split_lines.append(node.lineno)
+            if cname in {"train_test_split", "KFold", "StratifiedKFold"}:
+                used_non_group_split_lines.append((node.lineno, cname))
+
+            # 2. Negative shift look-ahead leakage: `.shift(-k)`
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "shift":
+                shift_arg = node.args[0] if node.args else _get_keyword_value(node, "periods")
+                neg_val = _extract_negative_numeric_literal(shift_arg)
+                if neg_val is not None:
+                    findings.append(
+                        AuditFinding(
+                            code="NEGATIVE_SHIFT_FUTURE_LEAK",
+                            severity="critical",
+                            location=f"{rel_path}:{node.lineno}",
+                            message=(
+                                f"Look-ahead leakage detected: `.shift({int(neg_val)})` peeks at future rows."
+                            ),
+                        )
+                    )
+
+            # 3. Temporal split violations
+            if is_temporal_task:
+                if cname == "train_test_split":
+                    shuffle_kw = _get_keyword_value(node, "shuffle")
+                    is_explicit_false = (
+                        isinstance(shuffle_kw, ast.Constant) and shuffle_kw.value is False
+                    )
+                    if not is_explicit_false:
+                        findings.append(
+                            AuditFinding(
+                                code="TEMPORAL_RANDOM_SPLIT",
+                                severity="critical",
+                                location=f"{rel_path}:{node.lineno}",
+                                message=(
+                                    "Temporal task calls `train_test_split` without `shuffle=False`; "
+                                    "use `TimeSeriesSplit` or chronological cutoff."
+                                ),
+                            )
+                        )
+                elif cname in {"KFold", "StratifiedKFold"}:
+                    shuffle_kw = _get_keyword_value(node, "shuffle")
+                    is_shuffle_true = (
+                        isinstance(shuffle_kw, ast.Constant) and shuffle_kw.value is True
+                    )
+                    if is_shuffle_true or not used_time_series_split:
+                        findings.append(
+                            AuditFinding(
+                                code="TEMPORAL_RANDOM_SPLIT",
+                                severity="critical",
+                                location=f"{rel_path}:{node.lineno}",
+                                message=(
+                                    f"Temporal task uses `{cname}` instead of `TimeSeriesSplit` / chronological split."
+                                ),
+                            )
+                        )
+
+        # Record assignments binding a preprocessor instance to a variable
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            rhs_name = _get_call_name(node.value)
+            if rhs_name in PREPROCESSOR_CLASSES and not _is_inside_pipeline_call(
+                node.value, parent_map
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        preprocessor_vars[target.id] = rhs_name
+
+    earliest_split_line = min(split_lines) if split_lines else None
+
+    # 4. Preprocessing fit_transform before split (or directly on full X/df)
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if node.func.attr != "fit_transform":
+            continue
+        if _is_inside_pipeline_call(node, parent_map):
+            continue
+
+        # Identify whether receiver is a known preprocessor instance or inline Preprocessor().fit_transform(...)
+        receiver = node.func.value
+        preproc_name: str | None = None
+        if isinstance(receiver, ast.Name) and receiver.id in preprocessor_vars:
+            preproc_name = preprocessor_vars[receiver.id]
+        elif isinstance(receiver, ast.Call) and _get_call_name(receiver) in PREPROCESSOR_CLASSES:
+            preproc_name = _get_call_name(receiver)
+
+        if preproc_name is None:
+            continue
+
+        first_arg_name = (
+            node.args[0].id.lower()
+            if node.args and isinstance(node.args[0], ast.Name)
+            else ""
+        )
+        looks_like_train_slice = any(hint in first_arg_name for hint in TRAIN_DATA_VAR_HINTS)
+        looks_like_full_data = first_arg_name in FULL_DATA_VAR_NAMES
+
+        called_before_split = earliest_split_line is not None and node.lineno < earliest_split_line
+        if (called_before_split and not looks_like_train_slice) or (
+            looks_like_full_data and not looks_like_train_slice
+        ):
+            findings.append(
+                AuditFinding(
+                    code="PREPROCESSING_FIT_BEFORE_SPLIT",
+                    severity="critical",
+                    location=f"{rel_path}:{node.lineno}",
+                    message=(
+                        f"Data leakage: `{preproc_name}.fit_transform({first_arg_name or '...'})` "
+                        "invoked outside a Pipeline before train/test split or on full feature matrix."
+                    ),
+                )
+            )
+
+    # 5. Group split check on train.py
+    if (
+        effective_split == "grouped"
+        and rel_path.endswith("train.py")
+        and used_non_group_split_lines
+        and not used_group_split
+    ):
+        line_no, sym = used_non_group_split_lines[0]
+        findings.append(
+            AuditFinding(
+                code="MISSING_GROUP_SPLIT",
+                severity="critical",
+                location=f"{rel_path}:{line_no}",
+                message=(
+                    f"Grouped task uses `{sym}` without `GroupKFold` / `GroupShuffleSplit` "
+                    "/ `StratifiedGroupKFold`, risking entity leakage across folds."
+                ),
+            )
+        )
+
+    return findings
+
+
+def audit_modeling_workspace(
+    *,
+    workspace_dir: Path,
+    problem_spec: ProblemSpecArtifact,
+    modeling_result: ModelingResultArtifact,
+    suspicious_r2_threshold: float = 0.995,
+    suspicious_auc_threshold: float = 0.995,
+    min_relative_improvement: float = 0.005,
+) -> DeterministicAuditReport:
+    """Run full deterministic AST + numerical anti-leakage and baseline-honesty audit."""
+    findings: list[AuditFinding] = []
+    audited_files: list[str] = []
+
+    effective_split = modeling_result.split_strategy
+    is_descriptive = effective_split == "descriptive_inference"
+    is_temporal_task = (
+        not is_descriptive
+        and (
+            effective_split == "temporal"
+            or problem_spec.recommended_split_strategy == "temporal"
+            or problem_spec.ds_task_family == DSTaskFamily.TIME_SERIES_FORECASTING
+        )
+    )
+
+    candidate_files = [
+        ("src/features/build_features.py", False),
+        ("src/models/train.py", False),
+        ("src/models/evaluate.py", False),
+        ("src/models/inference.py", False),
+        ("tests/test_features_and_model.py", True),
+    ]
+    for rel_path, is_test in candidate_files:
+        full_path = workspace_dir / rel_path
+        if not full_path.exists():
+            continue
+        audited_files.append(rel_path)
+        source = full_path.read_text(encoding="utf-8")
+        findings.extend(
+            _audit_single_python_file(
+                rel_path=rel_path,
+                source=source,
+                effective_split=effective_split,
+                is_temporal_task=is_temporal_task,
+                is_test_file=is_test,
+            )
+        )
+
+    # Load raw modeling_metrics.json if available for target_column & higher_is_better metadata
+    metrics_json_path = workspace_dir / "models" / "modeling_metrics.json"
+    metrics_raw: dict[str, Any] = {}
+    if metrics_json_path.exists():
+        try:
+            metrics_raw = json.loads(metrics_json_path.read_text(encoding="utf-8"))
+        except Exception:
+            metrics_raw = {}
+
+    # Numerical Check 1: Reproducibility
+    if not modeling_result.reproducibility_verified:
+        findings.append(
+            AuditFinding(
+                code="REPRODUCIBILITY_UNVERIFIED",
+                severity="critical",
+                location="04_modeling_result.json",
+                message="Clean subprocess reproducibility check (`python -m src.models.train`) did not pass.",
+            )
+        )
+
+    # Numerical Check 2: Baseline presence & finite metrics
+    baseline_rows = [row for row in modeling_result.comparisons if row.is_baseline]
+    candidate_rows = [row for row in modeling_result.comparisons if not row.is_baseline]
+    if not baseline_rows:
+        findings.append(
+            AuditFinding(
+                code="MISSING_BASELINE_ROW",
+                severity="critical",
+                location="04_modeling_result.json",
+                message="Modeling comparison table lacks an explicit honest baseline row (`is_baseline=True`).",
+            )
+        )
+
+    for row in modeling_result.comparisons:
+        if not math.isfinite(row.primary_metric_value):
+            findings.append(
+                AuditFinding(
+                    code="NON_FINITE_METRIC",
+                    severity="critical",
+                    location="04_modeling_result.json",
+                    message=f"Model `{row.model_name}` has non-finite primary metric.",
+                )
+            )
+        for sk, sv in row.secondary_metrics.items():
+            if not math.isfinite(sv):
+                findings.append(
+                    AuditFinding(
+                        code="NON_FINITE_METRIC",
+                        severity="critical",
+                        location="04_modeling_result.json",
+                        message=f"Model `{row.model_name}` has non-finite secondary metric `{sk}`.",
+                    )
+                )
+
+    # Numerical Check 3: Suspicious near-perfect metrics (leakage red flag)
+    if not is_descriptive:
+        for row in candidate_rows:
+            all_metrics: list[tuple[str, float]] = [
+                (row.primary_metric_name, row.primary_metric_value),
+                *list(row.secondary_metrics.items()),
+            ]
+            for m_name, m_val in all_metrics:
+                norm = m_name.strip().lower().replace("-", "_").replace(" ", "_")
+                if any(tok in norm for tok in ("r2", "r^2", "r²")) and m_val > suspicious_r2_threshold:
+                    findings.append(
+                        AuditFinding(
+                            code="SUSPICIOUS_PERFECT_METRIC",
+                            severity="critical",
+                            location="04_modeling_result.json",
+                            message=(
+                                f"Suspiciously near-perfect R²={m_val:.5f} (> {suspicious_r2_threshold}) "
+                                f"for `{row.model_name}` strongly suggests target leakage."
+                            ),
+                        )
+                    )
+                elif (
+                    any(tok in norm for tok in ("auc", "roc_auc", "accuracy", "f1"))
+                    and m_val > suspicious_auc_threshold
+                ):
+                    findings.append(
+                        AuditFinding(
+                            code="SUSPICIOUS_PERFECT_METRIC",
+                            severity="critical",
+                            location="04_modeling_result.json",
+                            message=(
+                                f"Suspiciously near-perfect {m_name}={m_val:.5f} (> {suspicious_auc_threshold}) "
+                                f"for `{row.model_name}` strongly suggests target leakage."
+                            ),
+                        )
+                    )
+                elif (
+                    any(tok in norm for tok in ("mae", "rmse", "mse", "mape"))
+                    and abs(m_val) <= 1e-9
+                ):
+                    findings.append(
+                        AuditFinding(
+                            code="SUSPICIOUS_PERFECT_METRIC",
+                            severity="critical",
+                            location="04_modeling_result.json",
+                            message=(
+                                f"Exact-zero error ({m_name}={m_val:.6f}) for `{row.model_name}` "
+                                "on real-world data strongly suggests target leakage."
+                            ),
+                        )
+                    )
+
+    # Numerical Check 4: Target name leaking into top_features_or_shap
+    target_col = str(metrics_raw.get("target_column") or "").strip().lower()
+    if target_col:
+        for feat_item in modeling_result.top_features_or_shap:
+            feat_name = str(feat_item.get("feature") or feat_item.get("name") or "").strip().lower()
+            if feat_name and feat_name == target_col:
+                findings.append(
+                    AuditFinding(
+                        code="TARGET_IN_TOP_FEATURES",
+                        severity="critical",
+                        location="04_modeling_result.json",
+                        message=(
+                            f"Target column `{target_col}` appears directly inside `top_features_or_shap`."
+                        ),
+                    )
+                )
+
+    # Numerical Check 5: Baseline honesty comparison
+    primary_metric_name = (
+        baseline_rows[0].primary_metric_name
+        if baseline_rows
+        else (
+            modeling_result.comparisons[0].primary_metric_name
+            if modeling_result.comparisons
+            else problem_spec.primary_ds_metric
+        )
+    )
+    explicit_higher = (
+        metrics_raw.get("higher_is_better")
+        if isinstance(metrics_raw.get("higher_is_better"), bool)
+        else None
+    )
+    higher_is_better = is_higher_better_metric(primary_metric_name, explicit_flag=explicit_higher)
+
+    baseline_val = modeling_result.baseline_metric_value
+    best_val = modeling_result.best_model_metric_value
+    denom = max(abs(baseline_val), 1e-9)
+    raw_improvement = (best_val - baseline_val) if higher_is_better else (baseline_val - best_val)
+    rel_improvement_pct = round((raw_improvement / denom) * 100.0, 2)
+
+    deterministic_beats = compute_beats_baseline(
+        baseline_value=baseline_val,
+        best_value=best_val,
+        metric_name=primary_metric_name,
+        higher_is_better=higher_is_better,
+        min_relative_improvement=min_relative_improvement,
+    )
+
+    baseline_gate_passed = True
+    if not is_descriptive and not deterministic_beats:
+        baseline_gate_passed = False
+        findings.append(
+            AuditFinding(
+                code="BASELINE_NOT_BEATEN",
+                severity="warning",
+                location="04_modeling_result.json",
+                message=(
+                    f"Best candidate `{modeling_result.best_model_name}` ({best_val:.4f}) does not "
+                    f"meaningfully beat honest baseline ({baseline_val:.4f}) on `{primary_metric_name}` "
+                    f"(relative change={rel_improvement_pct:+.2f}%, required >= {min_relative_improvement * 100:.2f}%)."
+                ),
+            )
+        )
+
+    leakage_audit_passed = not any(f.severity == "critical" for f in findings)
+    return DeterministicAuditReport(
+        findings=findings,
+        leakage_audit_passed=leakage_audit_passed,
+        baseline_gate_passed=baseline_gate_passed,
+        deterministic_beats_baseline=deterministic_beats,
+        relative_improvement_pct=rel_improvement_pct,
+        audited_files=audited_files,
+    )
+
+
+REVIEWER_SYSTEM_PROMPT = """\
+Eres un Principal Data Scientist escéptico y guardián de reputación profesional auditando un proyecto de Data Science antes de publicarlo en GitHub.
+
+TU MISIÓN:
+1. Revisar con escepticismo técnico tanto el código real (`build_features.py`, `train.py`) como las métricas calculadas (`04_modeling_result.json`) y el reporte determinista `deterministic_audit`.
+2. Detectar data leakage sutil (variables post-evento, proxies del target, fugas temporales/grupales) que incluso un análisis AST pueda haber pasado por alto.
+3. Evaluar si el modelo realmente supera de forma honesta al baseline o si conviene:
+   - `APPROVE_MODEL`: cero leakage, reproducibilidad verificada y valor real claro (ya sea modelo predictivo superior al baseline o hallazgo estadístico/descriptivo riguroso en modo `descriptive_inference`).
+   - `RETRY_MODELING`: hay leakage corregible, split inadecuado o margen claro para mejorar features/modelos en un nuevo intento (entregar `retry_instructions` concretas y accionables).
+   - `PIVOT_TO_STATISTICAL_INSIGHT`: el problema no tiene señal predictiva real sobre el baseline o los datos son demasiado acotados para ML complejo; pivotar honestamente a un hallazgo estadístico/econométrico/descriptivo transparente.
+4. Traducir los números reales a impacto ciudadano comprensible en español (`citizen_impact_translation`) sin exageraciones ni hype.
+5. Listar limitaciones metodológicas y de datos 100% honestas (`limitations`).
+
+REGLA ABSOLUTA:
+- Jamás inventes métricas ni afirmes que un modelo superó al baseline si los números reales no lo respaldan.
+- Si `deterministic_audit.leakage_audit_passed` es `false`, NO puedes aprobar el modelo (`APPROVE_MODEL` está prohibido).
+- Sé conciso y preciso (máximo 2 oraciones por ítem en listas y párrafos breves) para que la salida JSON sea completa y nunca se trunque.
+"""
+
+
+class SkepticalReviewNarrative(BaseModel):
+    """Structured LLM review output combined with deterministic audit enforcement."""
+
+    decision: ReviewerDecision
+    additional_leakage_findings: list[str] = Field(default_factory=list)
+    baseline_comparison_summary: str = Field(min_length=20)
+    citizen_impact_translation: str = Field(min_length=20)
+    methodology_overview: str = Field(min_length=20)
+    limitations: list[str] = Field(min_length=2)
+    ethical_and_data_caveats: list[str] = Field(default_factory=list)
+    retry_instructions: str | None = None
+
+
+def _enforce_deterministic_policy(
+    *,
+    llm_review: SkepticalReviewNarrative,
+    audit: DeterministicAuditReport,
+    modeling_result: ModelingResultArtifact,
+    modeling_attempt: int,
+    max_review_retries: int,
+    already_pivoted: bool,
+) -> tuple[ReviewerDecision, bool, list[str], str | None]:
+    """Enforce non-negotiable anti-leakage and baseline honesty guardrails over LLM judgment."""
+    all_findings: list[str] = [
+        f"[{f.severity.upper()}][{f.code}] ({f.location}) {f.message}" for f in audit.findings
+    ]
+    for extra in llm_review.additional_leakage_findings:
+        cleaned = extra.strip()
+        if cleaned and cleaned not in all_findings:
+            all_findings.append(f"[LLM_REVIEW] {cleaned}")
+
+    leakage_passed = audit.leakage_audit_passed
+    if (
+        llm_review.additional_leakage_findings
+        and llm_review.decision == ReviewerDecision.RETRY_MODELING
+    ):
+        leakage_passed = False
+    decision = llm_review.decision
+    retry_instructions = llm_review.retry_instructions
+    can_retry = modeling_attempt <= max_review_retries
+
+    # If already pivoted to descriptive_inference and leakage audit passed, treat a repeated PIVOT verdict as approved statistical insight
+    if (
+        already_pivoted
+        and leakage_passed
+        and decision == ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
+    ):
+        return ReviewerDecision.APPROVE_MODEL, True, all_findings, None
+
+    # Respect an explicit senior reviewer decision to pivot honestly to statistical insight
+    if decision == ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT and not already_pivoted:
+        if not retry_instructions:
+            retry_instructions = (
+                "Pivota a análisis estadístico/descriptivo honesto (`split_strategy='descriptive_inference'`) "
+                "con pruebas de hipótesis, tamaños de efecto, intervalos de confianza y comparación contra "
+                "benchmark nulo, sin forzar ML predictivo."
+            )
+        return decision, leakage_passed, all_findings, retry_instructions
+
+    # Hard Guardrail 1: Critical AST or numerical leakage NEVER gets APPROVE_MODEL
+    if not leakage_passed:
+        if can_retry:
+            decision = ReviewerDecision.RETRY_MODELING
+            if not retry_instructions:
+                crit_text = "; ".join(f.message for f in audit.critical_findings)
+                fallback_text = crit_text or "; ".join(all_findings[:3]) or "Revisa fugas de datos detectadas."
+                retry_instructions = (
+                    f"Corrige obligatoriamente los hallazgos críticos de leakage/integridad: {fallback_text}"
+                )
+        elif not already_pivoted:
+            decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
+            retry_instructions = (
+                "Reintentos de ML agotados con hallazgos de leakage. Pivota a análisis estadístico/descriptivo "
+                "honesto (`split_strategy='descriptive_inference'`) sin ML predictivo forzado."
+            )
+        else:
+            decision = ReviewerDecision.RETRY_MODELING
+
+    # Hard Guardrail 2: Predictive ML that fails to beat honest baseline NEVER gets APPROVE_MODEL
+    elif not audit.baseline_gate_passed and modeling_result.split_strategy != "descriptive_inference":
+        if decision == ReviewerDecision.APPROVE_MODEL:
+            if can_retry:
+                decision = ReviewerDecision.RETRY_MODELING
+            else:
+                decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
+        if decision == ReviewerDecision.RETRY_MODELING and not can_retry:
+            decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
+        if not retry_instructions:
+            retry_instructions = (
+                "El modelo candidato no supera al baseline honesto. Revisa ingeniería de variables "
+                "y regularización, o pivota a un hallazgo estadístico descriptivo transparente."
+            )
+
+    # Hard Guardrail 3: If LLM itself flags leakage and rejects, keep leakage_passed consistent
+    if decision == ReviewerDecision.RETRY_MODELING and not can_retry and not already_pivoted:
+        decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
+
+    if decision == ReviewerDecision.APPROVE_MODEL:
+        retry_instructions = None
+
+    return decision, leakage_passed, all_findings, retry_instructions
+
+
+def _render_model_card_md(
+    *,
+    problem_spec: ProblemSpecArtifact,
+    eda_report: EDAReportArtifact,
+    modeling_result: ModelingResultArtifact,
+    audit: DeterministicAuditReport,
+    narrative: SkepticalReviewNarrative,
+    final_decision: ReviewerDecision,
+    leakage_passed: bool,
+    all_findings: list[str],
+    pivoted: bool,
+) -> str:
+    """Render `docs/MODEL_CARD.md` with ground-truth metrics, audit findings, and honest caveats."""
+    pivot_badge = (
+        "Pivote honesto a Inferencia Estadística / Descriptiva"
+        if (pivoted or modeling_result.split_strategy == "descriptive_inference")
+        else "Modelamiento Predictivo Auditado"
+    )
+    lines = [
+        f"# Model Card — {problem_spec.title}",
+        "",
+        f"- **Proyecto (`slug`):** `{problem_spec.project_slug}`",
+        f"- **Familia Data Science:** `{problem_spec.ds_task_family.value}`",
+        f"- **Modalidad aprobada:** {pivot_badge}",
+        f"- **Veredicto Revisor Escéptico:** `{final_decision.value}`",
+        f"- **Auditoría Anti-Leakage:** `{'PASS' if leakage_passed else 'FAIL'}`",
+        f"- **Reproducibilidad verificada (`python -m src.models.train`):** `{'YES' if modeling_result.reproducibility_verified else 'NO'}`",
+        f"- **Estrategia de Split:** `{modeling_result.split_strategy}`",
+        "",
+        "## 1. Pregunta Ejecutiva y Traducción a Impacto Ciudadano",
+        "",
+        f"**Pregunta:** {problem_spec.executive_question}",
+        "",
+        narrative.citizen_impact_translation,
+        "",
+        "## 2. Metodología y Diseño Experimental",
+        "",
+        narrative.methodology_overview,
+        "",
+        f"- **Dataset procesado:** `{eda_report.processed_dataset_path}` (`{eda_report.row_count_clean:,}` filas x `{eda_report.column_count}` columnas)",
+        f"- **Cobertura temporal:** `{eda_report.temporal_coverage or 'No aplica / no temporal'}`",
+        f"- **Baseline honesto definido:** **{problem_spec.baseline_definition.name}** — {problem_spec.baseline_definition.description}",
+        "",
+        "## 3. Comparación Honesta: Baseline vs. Modelos Candidatos",
+        "",
+        narrative.baseline_comparison_summary,
+        "",
+        "| Modelo | Rol | Métrica Primaria | Valor | Métricas Secundarias |",
+        "|---|---|---|---:|---|",
+    ]
+
+    for row in modeling_result.comparisons:
+        role = "Baseline Honesto" if row.is_baseline else "Candidato"
+        sec_str = (
+            ", ".join(f"{k}={v:.4f}" for k, v in row.secondary_metrics.items())
+            if row.secondary_metrics
+            else "—"
+        )
+        lines.append(
+            f"| `{row.model_name}` | {role} | `{row.primary_metric_name}` | `{row.primary_metric_value:.4f}` | {sec_str} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"- **Mejor modelo:** `{modeling_result.best_model_name}` (`{modeling_result.best_model_metric_value:.4f}` vs baseline `{modeling_result.baseline_metric_value:.4f}`)",
+            f"- **¿Supera al baseline?:** `{'Sí' if modeling_result.beats_baseline else 'No'}`"
+            + (
+                f" (cambio relativo: `{audit.relative_improvement_pct:+.2f}%`)"
+                if audit.relative_improvement_pct is not None
+                else ""
+            ),
+            "",
+            "## 4. Interpretabilidad y Variables Más Influyentes",
+            "",
+        ]
+    )
+
+    if modeling_result.top_features_or_shap:
+        lines.extend(
+            [
+                "| Variable / Feature | Importancia / Efecto | Método |",
+                "|---|---:|---|",
+            ]
+        )
+        for item in modeling_result.top_features_or_shap[:12]:
+            fname = str(item.get("feature") or item.get("name") or "unknown")
+            imp = item.get("importance", item.get("value", "N/A"))
+            imp_str = f"{imp:.4f}" if isinstance(imp, (int, float)) else str(imp)
+            method = str(item.get("method", "feature_importance"))
+            lines.append(f"| `{fname}` | `{imp_str}` | `{method}` |")
+    else:
+        lines.append("_No se reportaron importancias individuales para este análisis._")
+
+    lines.extend(
+        [
+            "",
+            "## 5. Auditoría Anti-Leakage y Calidad (AST + Numérica)",
+            "",
+            f"- **Archivos auditados:** {', '.join(f'`{p}`' for p in audit.audited_files) or 'Ninguno'}",
+            f"- **Hallazgos críticos:** `{len(audit.critical_findings)}` | **Advertencias:** `{len(audit.warning_findings)}`",
+        ]
+    )
+    if all_findings:
+        lines.append("")
+        for finding in all_findings:
+            lines.append(f"- {finding}")
+    else:
+        lines.append("- Sin hallazgos de data leakage ni anomalías numéricas detectadas.")
+
+    lines.extend(["", "## 6. Limitaciones, Supuestos y No-Objetivos", ""])
+    for lim in narrative.limitations:
+        lines.append(f"- {lim}")
+    if narrative.ethical_and_data_caveats:
+        lines.extend(["", "### Consideraciones Éticas y de Cobertura de Datos", ""])
+        for caveat in narrative.ethical_and_data_caveats:
+            lines.append(f"- {caveat}")
+
+    lines.extend(["", "### No-Objetivos Explícitos", ""])
+    for ng in problem_spec.explicit_non_goals:
+        lines.append(f"- {ng}")
+
+    lines.extend(
+        [
+            "",
+            "## 7. Artefactos y Trazabilidad",
+            "",
+            "- Procedencia de datos crudos (`SHA-256`): `data/README.md`",
+            f"- Diccionario de datos: `{eda_report.data_dictionary_path}`",
+            f"- Módulo de entrenamiento reproducible: `python -m {modeling_result.train_script_module}`",
+        ]
+    )
+    for art in modeling_result.exported_artifacts:
+        lines.append(f"- Artefacto exportado: `{art}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+class SkepticalSeniorReviewerAgent(BaseAgent):
+    """Agent 5: audits leakage (AST + numerical), enforces baseline honesty, writes docs/MODEL_CARD.md."""
+
+    name = "SkepticalSeniorReviewerAgent"
+    phase_name = "validation"
+
+    def run(
+        self,
+        *,
+        problem_spec: ProblemSpecArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        workspace_dir: Path | None = None,
+        modeling_attempt: int = 1,
+        already_pivoted: bool = False,
+    ) -> tuple[ValidationCardArtifact, Path]:
+        resolved_workspace = (
+            workspace_dir or (self.ctx.settings.workspaces_dir / problem_spec.project_slug)
+        ).resolve()
+        (resolved_workspace / "docs").mkdir(parents=True, exist_ok=True)
+        (resolved_workspace / "models").mkdir(parents=True, exist_ok=True)
+
+        modeling_cfg = self.ctx.settings.forge.modeling
+
+        # 1. Deterministic AST + numerical leakage & baseline audit
+        audit = audit_modeling_workspace(
+            workspace_dir=resolved_workspace,
+            problem_spec=problem_spec,
+            modeling_result=modeling_result,
+            suspicious_r2_threshold=modeling_cfg.suspicious_r2_threshold,
+            suspicious_auc_threshold=modeling_cfg.suspicious_auc_threshold,
+            min_relative_improvement=modeling_cfg.min_relative_improvement,
+        )
+
+        # 2. Gather compact code excerpts for skeptical LLM review (AST already scanned full files)
+        code_snippets: dict[str, str] = {}
+        for rel in ("src/features/build_features.py", "src/models/train.py"):
+            fp = resolved_workspace / rel
+            if fp.exists():
+                code_snippets[rel] = fp.read_text(encoding="utf-8")[:2400]
+
+        review_payload = {
+            "modeling_attempt": modeling_attempt,
+            "max_review_retries": modeling_cfg.max_review_retries,
+            "already_pivoted": already_pivoted,
+            "problem_spec": {
+                "project_slug": problem_spec.project_slug,
+                "title": problem_spec.title,
+                "executive_question": problem_spec.executive_question,
+                "ds_task_family": problem_spec.ds_task_family.value,
+                "primary_ds_metric": problem_spec.primary_ds_metric,
+                "business_or_citizen_metric": problem_spec.business_or_citizen_metric,
+                "recommended_split_strategy": problem_spec.recommended_split_strategy,
+                "baseline_definition": problem_spec.baseline_definition.model_dump(mode="json"),
+                "explicit_non_goals": problem_spec.explicit_non_goals[:3],
+            },
+            "eda_summary": {
+                "row_count_clean": eda_report.row_count_clean,
+                "column_count": eda_report.column_count,
+                "temporal_coverage": eda_report.temporal_coverage,
+                "preliminary_findings": eda_report.preliminary_findings[:3],
+            },
+            "modeling_result": modeling_result.model_dump(mode="json"),
+            "deterministic_audit": audit.model_dump(mode="json"),
+            "code_snippets": code_snippets,
+        }
+
+        user_prompt = (
+            "Audita con rigor escéptico senior este proyecto de Data Science. "
+            "Revisa la auditoría determinista, los números reales y el código, emite tu veredicto "
+            "honesto y redacta los textos para `docs/MODEL_CARD.md` en español."
+            + (
+                " NOTA: `already_pivoted=true` (ya estamos en modo inferencia estadística/descriptiva); "
+                "si no hay data leakage y los hallazgos son honestos, emite `APPROVE_MODEL`."
+                if already_pivoted
+                else ""
+            )
+            + "\n\n"
+            f"{json.dumps(review_payload, indent=2, ensure_ascii=False)}"
+        )
+
+        narrative, _ = self.call_structured(
+            tier=CapabilityTier.REASONING,
+            system_prompt=REVIEWER_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_model=SkepticalReviewNarrative,
+            temperature=0.1,
+            max_tokens=3072,
+        )
+
+        # 3. Enforce non-negotiable deterministic guardrails over LLM output
+        final_decision, leakage_passed, all_findings, retry_instructions = (
+            _enforce_deterministic_policy(
+                llm_review=narrative,
+                audit=audit,
+                modeling_result=modeling_result,
+                modeling_attempt=modeling_attempt,
+                max_review_retries=modeling_cfg.max_review_retries,
+                already_pivoted=already_pivoted,
+            )
+        )
+
+        # 4. Render and write docs/MODEL_CARD.md
+        model_card_rel = "docs/MODEL_CARD.md"
+        model_card_path = resolved_workspace / model_card_rel
+        model_card_content = _render_model_card_md(
+            problem_spec=problem_spec,
+            eda_report=eda_report,
+            modeling_result=modeling_result,
+            audit=audit,
+            narrative=narrative,
+            final_decision=final_decision,
+            leakage_passed=leakage_passed,
+            all_findings=all_findings,
+            pivoted=already_pivoted,
+        )
+        model_card_path.write_text(model_card_content, encoding="utf-8")
+
+        card = ValidationCardArtifact(
+            project_slug=problem_spec.project_slug,
+            decision=final_decision,
+            leakage_audit_passed=leakage_passed,
+            leakage_findings=all_findings,
+            baseline_comparison_summary=narrative.baseline_comparison_summary,
+            citizen_impact_translation=narrative.citizen_impact_translation,
+            limitations=narrative.limitations,
+            model_card_path=model_card_rel,
+            retry_instructions=retry_instructions,
+        )
+
+        artifact_path = self.save_artifact("05_validation_card.json", card)
+        (resolved_workspace / "models" / "05_validation_card.json").write_text(
+            card.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        return card, artifact_path
