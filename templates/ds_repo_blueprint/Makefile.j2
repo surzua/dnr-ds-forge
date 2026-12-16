@@ -1,4 +1,4 @@
-.PHONY: setup data train test lint app clean
+.PHONY: setup data train bundle test lint app clean
 
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
@@ -15,6 +15,12 @@ data:
 
 train:
 	$(PYTHON) -m src.models.train
+{% if target_platform == "vercel" -%}
+	$(PYTHON) -m src.app.build_bundle
+
+bundle:
+	$(PYTHON) -m src.app.build_bundle
+{% endif -%}
 
 test:
 	$(PYTEST) -q

@@ -19,6 +19,7 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     ValidationCardArtifact,
 )
 from dnr_ds_forge.sandbox.code_runner import CommandResult, SandboxCodeRunner
+from dnr_ds_forge.sandbox.venv_manager import sanitize_extra_packages
 from dnr_ds_forge.tools.http_data_inspector import inspect_tabular_file
 
 LOWER_IS_BETTER_TOKENS = (
@@ -84,16 +85,27 @@ def compute_beats_baseline(
     higher_is_better: bool | None = None,
     min_relative_improvement: float = 0.0,
 ) -> bool:
-    """Deterministically check whether `best_value` improves over `baseline_value`."""
+    """Deterministically check whether `best_value` improves over `baseline_value`.
+
+    Safely handles zero/negative baselines (e.g. R² <= 0): uses absolute gain instead
+    of dividing by `1e-9` and requires R²_best > 0 so a negative R² never beats baseline.
+    """
     if not (math.isfinite(baseline_value) and math.isfinite(best_value)):
         return False
     higher = is_higher_better_metric(metric_name, explicit_flag=higher_is_better)
-    denom = max(abs(baseline_value), 1e-9)
+    norm_metric = metric_name.strip().lower().replace("-", "_").replace(" ", "_")
+    is_r2_like = any(tok in norm_metric for tok in ("r2", "r^2", "r²"))
+    if higher and is_r2_like and best_value <= 0.0:
+        return False
+
     improvement = best_value - baseline_value if higher else baseline_value - best_value
     if improvement <= 0.0:
         return False
     if min_relative_improvement > 0.0:
-        return (improvement / denom) >= min_relative_improvement
+        if abs(baseline_value) < 0.05:
+            # Avoid astronomical division-by-zero percentages; require meaningful absolute gain
+            return improvement >= max(min_relative_improvement, 0.02)
+        return (improvement / abs(baseline_value)) >= min_relative_improvement
     return True
 
 
@@ -110,7 +122,10 @@ GUARDARRAÍLES INQUEBRANTABLES:
      * `temporal`: ordena cronológicamente y usa `TimeSeriesSplit` o corte cronológico estricto (`shuffle=False`). PROHIBIDO `shift(-k)` (mirar el futuro) y PROHIBIDO `train_test_split` con `shuffle=True`.
      * `grouped`: usa `GroupKFold` o `GroupShuffleSplit` sobre la columna de entidad/estación/comuna para que ningún grupo esté a la vez en train y test.
      * `stratified`: usa `StratifiedKFold` (clasificación) o `KFold` (regresión) con `random_state=42`.
-     * `descriptive_inference`: si el problema es inferencia estadística/econométrica/clustering/anomalías o si estás en modo `pivot_to_statistical_insight=True`, construye un análisis estadístico/econométrico riguroso (`statsmodels`, `scipy.stats`, `scikit-learn` clustering/anomalías) comparado frente a un benchmark nulo/baseline honesto (p. ej. promedio global / hipótesis nula / modelo constante), con intervalos de confianza, tamaños de efecto o perfiles verificables. NO fuerces ML predictivo si la señal no existe.
+     * `descriptive_inference`: si el problema es inferencia estadística/econométrica/clustering/anomalías o si estás en modo `pivot_to_statistical_insight=True`, construye un análisis estadístico/econométrico riguroso (`statsmodels`, `scipy.stats`, `scikit-learn` clustering/anomalías) comparado frente a un benchmark nulo/baseline honesto (p. ej. promedio global / hipótesis nula / modelo constante), con intervalos de confianza, tamaños de efecto o perfiles verificables. REGLAS ESTRICTAS PARA `descriptive_inference`:
+       - PROHIBIDO evaluar medias por entidad in-sample (`y.groupby(groups).transform("mean")`) sin validación cruzada out-of-fold / Leave-One-Out ni penalización por grados de libertad (Empirical Bayes / shrinkage hacia la media global cuando un grupo tiene <5 observaciones).
+       - PROHIBIDO ejecutar pruebas degeneradas o vacuas (ej. `ttest_1samp(y, 0.0)` sobre una variable no negativa, o reportar `kruskal_wallis` con `statistic=0.0, p_value=1.0` por falta de grupos suficientes).
+       - `top_features_or_shap` debe corresponder al mismo estimador declarado en `best_model_name` (o a un modelo regularizado Ridge/OLS con VIF verificado y sin columnas colineales). NO fuerces ML predictivo si la señal no existe.
 3. **BASELINE HONESTO OBLIGATORIO:**
    - Evalúa SIEMPRE al menos 1 baseline honesto (`is_baseline: true`, p. ej. `DummyRegressor`/`DummyClassifier`, persistencia `t-1`, mediana grupal o modelo nulo) y al menos 2 modelos candidatos (p. ej. `Ridge`/`LogisticRegression` + `HistGradientBoostingRegressor`/`RandomForestRegressor` o `LightGBM` SOLO si está en `available_packages`), usando el MISMO split y la MISMA métrica primaria.
    - Fija `random_state=42` en todos los modelos, splits y `permutation_importance` para reproducibilidad determinista exacta.
@@ -181,11 +196,19 @@ def _render_deterministic_inference_py() -> str:
 from __future__ import annotations
 
 import json
+import pickle
 from pathlib import Path
 from typing import Any
 
-import joblib
-import pandas as pd
+try:
+    import joblib
+except ImportError:  # pragma: no cover - stdlib fallback for minimal environments
+    joblib = None
+
+try:
+    import pandas as pd
+except ImportError:  # pragma: no cover - stdlib fallback for minimal environments
+    pd = None
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MODEL_PATH = PROJECT_ROOT / "models" / "best_model.joblib"
@@ -193,10 +216,19 @@ METRICS_PATH = PROJECT_ROOT / "models" / "modeling_metrics.json"
 
 
 def load_model_artifact(model_path: Path = MODEL_PATH) -> Any:
-    """Load the persisted joblib model pipeline or statistical summary artifact."""
+    """Load the persisted joblib/pickle/JSON model pipeline or statistical summary artifact."""
     if not model_path.exists():
         raise FileNotFoundError(f"Model artifact not found at {model_path}")
-    return joblib.load(model_path)
+    if joblib is not None:
+        try:
+            return joblib.load(model_path)
+        except Exception:
+            pass
+    raw = model_path.read_bytes()
+    try:
+        return pickle.loads(raw)
+    except Exception:
+        return json.loads(raw.decode("utf-8"))
 
 
 def load_modeling_metrics(metrics_path: Path = METRICS_PATH) -> dict[str, Any]:
@@ -212,9 +244,25 @@ def predict_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return []
     artifact = load_model_artifact()
     if hasattr(artifact, "predict"):
-        frame = pd.DataFrame(records)
-        preds = artifact.predict(frame)
-        return [{"prediction": float(val)} for val in preds]
+        inputs: Any = pd.DataFrame(records) if pd is not None else records
+        preds = artifact.predict(inputs)
+        probas = artifact.predict_proba(inputs) if hasattr(artifact, "predict_proba") else None
+        classes = list(getattr(artifact, "classes_", []))
+        results: list[dict[str, Any]] = []
+        for idx, val in enumerate(preds):
+            item: dict[str, Any] = {}
+            try:
+                item["prediction"] = float(val) if not isinstance(val, (str, bool)) else val
+            except (TypeError, ValueError):
+                item["prediction"] = str(val)
+            if probas is not None and idx < len(probas):
+                row_p = [round(float(p), 6) for p in probas[idx]]
+                if classes and len(classes) == len(row_p):
+                    item["probabilities"] = {str(c): p for c, p in zip(classes, row_p, strict=False)}
+                else:
+                    item["probabilities"] = row_p
+            results.append(item)
+        return results
     if isinstance(artifact, dict):
         return [{"summary": artifact} for _ in records]
     raise TypeError(f"Unsupported model artifact type for inference: {type(artifact).__name__}")
@@ -665,27 +713,14 @@ class FeatureAndModelingAgent(BaseAgent):
         )
 
         if install_deps and bundle.extra_packages:
-            safe_extras = [
-                pkg for pkg in bundle.extra_packages if pkg and not pkg.startswith("-")
-            ]
+            safe_extras = sanitize_extra_packages(bundle.extra_packages)
             if safe_extras:
                 runner.venv_manager.install_packages(safe_extras)
 
-        evaluate_source = (
-            bundle.evaluate_py.strip()
-            if len(bundle.evaluate_py.strip()) >= 80
-            else _render_deterministic_evaluate_py()
-        )
-        inference_source = (
-            bundle.inference_py.strip()
-            if len(bundle.inference_py.strip()) >= 60
-            else _render_deterministic_inference_py()
-        )
-        tests_source = (
-            bundle.test_features_and_model_py.strip()
-            if len(bundle.test_features_and_model_py.strip()) >= 80
-            else _render_deterministic_model_tests_py()
-        )
+        # Immutable deterministic verifiers: never let LLM overwrite evaluate.py, inference.py, or tests
+        evaluate_source = _render_deterministic_evaluate_py()
+        inference_source = _render_deterministic_inference_py()
+        tests_source = _render_deterministic_model_tests_py()
         initial_files: dict[str, str] = {
             "src/__init__.py": "",
             "src/features/__init__.py": "",
@@ -758,17 +793,12 @@ class FeatureAndModelingAgent(BaseAgent):
                 temperature=0.1,
                 max_tokens=5120,
             )
+            # Enforce immutability of deterministic verifiers: only build_features.py and train.py are patchable
             updated: dict[str, str] = {}
             if len(patch.build_features_py.strip()) >= 60:
                 updated["src/features/build_features.py"] = patch.build_features_py
             if len(patch.train_py.strip()) >= 80:
                 updated["src/models/train.py"] = patch.train_py
-            if len(patch.test_features_and_model_py.strip()) >= 80:
-                updated["tests/test_features_and_model.py"] = patch.test_features_and_model_py
-            if len(patch.inference_py.strip()) >= 60:
-                updated["src/models/inference.py"] = patch.inference_py.strip()
-            if len(patch.evaluate_py.strip()) >= 80:
-                updated["src/models/evaluate.py"] = patch.evaluate_py.strip()
             return updated
 
         heal_result = runner.write_run_self_heal(

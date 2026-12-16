@@ -23,6 +23,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Verify reproducible data, model, and app bundle pipeline
+        run: |
+          python -m src.data.clean
+          python -m src.models.train
+{% if target_platform == "vercel" %}          python -m src.app.build_bundle
+{% endif %}
       - name: Run Ruff linter
         run: ruff check {{ ruff_targets }}
 

@@ -374,6 +374,18 @@ class OpenDataScoutAgent(BaseAgent):
                         client=http_client,
                     )
                 verified_files.append(vf)
+                # Persist OWID official column metadata sidecar so Agent 3 never hallucinates units
+                if cand.source_portal == "owid" and cand.extra.get("slug"):
+                    with contextlib.suppress(Exception):
+                        meta_cols = data_toolkit.global_conn.fetch_owid_metadata(
+                            str(cand.extra["slug"])
+                        )
+                        if meta_cols:
+                            meta_path = Path(vf.local_path).with_suffix(".metadata.json")
+                            meta_path.write_text(
+                                json.dumps(meta_cols, indent=2, ensure_ascii=False),
+                                encoding="utf-8",
+                            )
                 self.logger.info(
                     "[%s] Verified %s (%d rows, %d cols, sha256=%s...)",
                     self.name,

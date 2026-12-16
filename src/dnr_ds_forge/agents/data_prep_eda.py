@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,9 @@ GUARDARRAÍLES INQUEBRANTABLES:
 4. **DOS ARCHIVOS OBLIGATORIOS (`src/data/fetch.py` ya es generado determinísticamente):**
    - `clean_py` (`src/data/clean.py`): abre los archivos reales directamente por su ruta exacta `PROJECT_ROOT / "<relative_path>"` tomada de `raw_file_previews` usando su `encoding` y `delimiter` exactos (si hay JSON tipo World Bank `[meta, records]`, aplana `country.value` y `countryiso3code`/`date`/`value`; si hay varios datasets con distintas llaves, selecciona el dataset principal más rico o haz un merge limpio solo por llaves realmente compartidas sin producir 0 filas!). Debe:
      * Normalizar nombres de columnas a `snake_case` ASCII limpio.
+     * **FILTRAR AGREGADOS JERÁRQUICOS:** elimina filas macro-agregadas antes de exportar `dataset_clean.csv` (ej. `Entity`/`country` en `{"World", "Total", "Total Nacional", "Total País", "OECD", "High-income countries", "Low-income countries", "Upper-middle-income countries", "Lower-middle-income countries", "Sub-Saharan Africa (WB)", "European Union (27)", "Asia", "Africa", "Europe", "North America", "South America", "Oceania"}`, códigos `Code` que empiecen con `"OWID_"` o estén vacíos cuando se comparan países, o códigos CUT terminados en `"000"`).
+     * **COMPLETITUD DEL TARGET (PROHIBIDO `outer merge` INFLADO):** jamás dejes >50% de nulos en la variable objetivo principal producto de un `outer` merge; filtra al universo con cobertura válida del indicador principal (o usa `inner`/`left` merge desde la tabla objetivo).
+     * **ANTI-COLINEALIDAD EXTREMA:** elimina columnas numéricas duplicadas o con correlación `|r| > 0.995` entre sí (ej. si dos archivos exportan el mismo indicador bajo nombres distintos).
      * Parsear fechas y columnas numéricas correctamente.
      * Escribir `data/processed/dataset_clean.csv` (con al menos 15 filas reales).
      * Escribir `data/processed/eda_summary.json` con EXACTAMENTE estas claves de nivel superior:
@@ -181,6 +187,248 @@ class DataDictionaryNarrative(BaseModel):
     outlier_notes: list[str] = Field(default_factory=list)
 
 
+MACRO_AGGREGATE_NAMES: frozenset[str] = frozenset(
+    {
+        "world",
+        "total",
+        "total nacional",
+        "total pais",
+        "total país",
+        "oecd",
+        "oecd members",
+        "high-income countries",
+        "low-income countries",
+        "upper-middle-income countries",
+        "lower-middle-income countries",
+        "sub-saharan africa (wb)",
+        "european union (27)",
+        "latin america and caribbean (wb)",
+        "east asia and pacific (wb)",
+        "south asia (wb)",
+        "middle east and north africa (wb)",
+        "north america (wb)",
+        "europe and central asia (wb)",
+        "africa",
+        "asia",
+        "europe",
+        "north america",
+        "south america",
+        "oceania",
+    }
+)
+
+_ID_OR_TIME_COL_RE = re.compile(
+    r"(?:^|_)(?:year|anio|ano|fecha|date|id|code|codigo|cut|iso|lat|lon|lng|latitude|longitude|index)(?:$|_)",
+    re.IGNORECASE,
+)
+
+
+def _try_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() in {"nan", "na", "n/a", "null", "none", "inf", "-inf"}:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _pearson_corr(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 10:
+        return None
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=False))
+    den_x = math.sqrt(sum((x - mean_x) ** 2 for x in xs))
+    den_y = math.sqrt(sum((y - mean_y) ** 2 for y in ys))
+    if den_x == 0.0 or den_y == 0.0:
+        return None
+    return num / (den_x * den_y)
+
+
+def validate_clean_dataset_hygiene(
+    processed_csv: Path,
+    *,
+    max_metric_missing_ratio: float = 0.50,
+    max_feature_corr: float = 0.995,
+    min_effective_rows: int = 15,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Deterministic post-cleaning statistical hygiene gate for `dataset_clean.csv`.
+
+    Blocks:
+    1. Hierarchical macro-aggregate contamination (`World`, `Total Nacional`, `OWID_*` mixed with countries).
+    2. Inflated outer merges leaving >50% missingness in core numeric metric columns or < min_effective_rows.
+    3. Duplicate / near-collinear numeric columns (`|r| > 0.995` or exact equality on non-null rows).
+    """
+    issues: list[str] = []
+    if not processed_csv.is_file():
+        return False, ["Missing data/processed/dataset_clean.csv"], {"effective_target_rows": 0}
+
+    with processed_csv.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+        reader = csv.DictReader(handle)
+        cols = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    n_rows = len(rows)
+    if n_rows == 0 or not cols:
+        return False, ["dataset_clean.csv is empty or has no header."], {"effective_target_rows": 0}
+
+    # 1. Check hierarchical macro-aggregate contamination
+    entity_cols = [
+        c for c in cols if c.lower() in {"entity", "country", "country_name", "pais", "region", "comuna"}
+    ]
+    code_cols = [c for c in cols if c.lower() in {"code", "iso_code", "countryiso3code", "cut", "cut_comuna"}]
+    found_aggregates: set[str] = set()
+    for ec in entity_cols:
+        for row in rows:
+            val = str(row.get(ec) or "").strip()
+            if val.lower() in MACRO_AGGREGATE_NAMES:
+                found_aggregates.add(val)
+    if found_aggregates:
+        sample_aggs = ", ".join(sorted(found_aggregates)[:5])
+        issues.append(
+            f"Hierarchical macro-aggregate contamination detected ({sample_aggs}). "
+            "Filter out macro aggregates (`World`, `Total Nacional`, income/regional aggregates) before exporting dataset_clean.csv."
+        )
+
+    for cc in code_cols:
+        vals = [str(row.get(cc) or "").strip() for row in rows if str(row.get(cc) or "").strip()]
+        owid_codes = [v for v in vals if v.upper().startswith("OWID_")]
+        regular_codes = [v for v in vals if not v.upper().startswith("OWID_")]
+        if owid_codes and regular_codes:
+            issues.append(
+                f"Column `{cc}` mixes OWID macro-aggregate codes ({owid_codes[0]}) with country ISO codes. "
+                "Drop rows where code starts with 'OWID_' or is empty."
+            )
+            break
+
+    # 2. Classify numeric metric columns and compute missingness + effective_target_rows
+    numeric_cols: dict[str, list[float | None]] = {}
+    for col in cols:
+        if _ID_OR_TIME_COL_RE.search(col):
+            continue
+        parsed = [_try_float(row.get(col)) for row in rows]
+        non_null_count = sum(1 for v in parsed if v is not None)
+        non_empty_text_count = sum(
+            1
+            for row in rows
+            if str(row.get(col) or "").strip().lower() not in {"", "nan", "na", "n/a", "null", "none"}
+        )
+        # Treat as numeric metric column if >= 80% of its non-empty cells parse as finite floats
+        if non_empty_text_count > 0 and (non_null_count / non_empty_text_count) >= 0.80:
+            numeric_cols[col] = parsed
+
+    if numeric_cols:
+        missing_ratios = {
+            col: 1.0 - (sum(1 for v in vals if v is not None) / n_rows)
+            for col, vals in numeric_cols.items()
+        }
+        # Effective rows = rows where ALL core numeric metric columns with <= 50% missing are present,
+        # or if all exceed 50%, the max non-null count among numeric columns.
+        excessive_missing = [
+            (col, ratio)
+            for col, ratio in missing_ratios.items()
+            if ratio > max_metric_missing_ratio
+        ]
+        min_non_null = min(sum(1 for v in vals if v is not None) for vals in numeric_cols.values())
+        effective_target_rows = min_non_null
+        if excessive_missing:
+            worst_col, worst_ratio = max(excessive_missing, key=lambda item: item[1])
+            issues.append(
+                f"Metric column `{worst_col}` has {worst_ratio * 100:.1f}% missing values "
+                f"(> {max_metric_missing_ratio * 100:.0f}% limit, likely from an inflated outer merge). "
+                "Filter dataset_clean.csv to rows with valid target/metric coverage or use an inner/left merge."
+            )
+        if effective_target_rows < min_effective_rows:
+            issues.append(
+                f"Effective non-null target/metric rows = {effective_target_rows} (< minimum {min_effective_rows})."
+            )
+    else:
+        effective_target_rows = n_rows
+
+    # 3. Duplicate / near-collinear numeric feature detector (|r| > 0.995 or exact equality)
+    num_col_names = sorted(numeric_cols.keys())
+    collinear_pairs: list[str] = []
+    for i in range(len(num_col_names)):
+        for j in range(i + 1, len(num_col_names)):
+            c1, c2 = num_col_names[i], num_col_names[j]
+            v1, v2 = numeric_cols[c1], numeric_cols[c2]
+            paired_x: list[float] = []
+            paired_y: list[float] = []
+            for a, b in zip(v1, v2, strict=False):
+                if a is not None and b is not None:
+                    paired_x.append(a)
+                    paired_y.append(b)
+            if len(paired_x) < 10:
+                continue
+            exact_equal = all(abs(a - b) <= 1e-9 for a, b in zip(paired_x, paired_y, strict=False))
+            corr = _pearson_corr(paired_x, paired_y)
+            if exact_equal or (corr is not None and abs(corr) > max_feature_corr):
+                corr_str = "1.0000 (exact duplicate)" if exact_equal else f"{corr:.4f}"
+                collinear_pairs.append(f"`{c1}` vs `{c2}` (r={corr_str})")
+    if collinear_pairs:
+        issues.append(
+            "Duplicate or near-collinear numeric columns detected: "
+            + "; ".join(collinear_pairs[:4])
+            + ". Deduplicate identical indicators in `src/data/clean.py`."
+        )
+
+    return len(issues) == 0, issues, {"effective_target_rows": effective_target_rows}
+
+
+def _format_column_stats_human(col_name: str, raw_stats: Any) -> str:
+    """Format column stats cleanly for DATA_DICTIONARY.md (avoid raw Python dict dumps & mean of years)."""
+    if raw_stats is None or raw_stats == "":
+        return "N/A"
+    if isinstance(raw_stats, dict):
+        is_year_or_id = bool(_ID_OR_TIME_COL_RE.search(col_name))
+        if is_year_or_id:
+            lo = raw_stats.get("min")
+            hi = raw_stats.get("max")
+            if lo is not None and hi is not None:
+                try:
+                    if float(lo).is_integer() and float(hi).is_integer():
+                        return f"{int(float(lo))}-{int(float(hi))}"
+                except (TypeError, ValueError):
+                    pass
+                return f"{lo}-{hi}"
+            return "Identificador / temporal"
+        parts: list[str] = []
+        for label, key in (("mín", "min"), ("med", "median"), ("prom", "mean"), ("máx", "max")):
+            if key in raw_stats and raw_stats[key] is not None:
+                try:
+                    val = float(raw_stats[key])
+                    parts.append(f"{label}={val:,.2f}" if abs(val) >= 10 else f"{label}={val:.4f}")
+                except (TypeError, ValueError):
+                    parts.append(f"{label}={raw_stats[key]}")
+        return ", ".join(parts) if parts else "N/A"
+    return str(raw_stats).replace("|", "/")[:100]
+
+
+def _load_source_metadata_sidecars(
+    workspace_dir: Path,
+    manifest: DataManifestArtifact,
+) -> dict[str, dict[str, Any]]:
+    """Load any `.metadata.json` sidecars saved by connectors (e.g. OWID official column units)."""
+    combined: dict[str, dict[str, Any]] = {}
+    for vf in manifest.verified_files:
+        raw_p = Path(vf.local_path)
+        file_path = raw_p if raw_p.is_absolute() else (workspace_dir / raw_p)
+        meta_path = file_path.with_suffix(".metadata.json")
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    combined[file_path.name] = loaded
+            except Exception:
+                continue
+    return combined
+
+
 def _build_raw_file_previews(
     workspace_dir: Path,
     manifest: DataManifestArtifact,
@@ -285,7 +533,7 @@ def _render_data_dictionary_md(
         except (TypeError, ValueError):
             miss_pct_str = "N/A"
         n_unique = st.get("n_unique", "N/A")
-        stats_str = str(st.get("stats", "")).replace("|", "/")[:100] or "N/A"
+        stats_str = _format_column_stats_human(col_name, st.get("stats")).replace("|", "/")[:100]
         desc = (doc.description if doc else "Variable derivada del dataset oficial.").replace("|", "/")
         unit = (doc.unit_or_format if doc else "N/A").replace("|", "/")
         src = (doc.source_and_transformation if doc else "Dataset abierto verificado.").replace("|", "/")
@@ -449,6 +697,22 @@ class DataPrepEDAAgent(BaseAgent):
                     duration_seconds=clean_res.duration_seconds,
                 )
 
+            # Deterministic post-cleaning statistical hygiene gate
+            min_eff = min(15, self.ctx.settings.forge.sandbox.min_verified_rows)
+            hygiene_ok, hygiene_issues, _ = validate_clean_dataset_hygiene(
+                processed_csv,
+                min_effective_rows=min_eff,
+            )
+            if not hygiene_ok:
+                return CommandResult(
+                    command=clean_res.command,
+                    returncode=1,
+                    stdout=clean_res.stdout,
+                    stderr="[Post-cleaning statistical hygiene gate FAILED]\n- "
+                    + "\n- ".join(hygiene_issues),
+                    duration_seconds=clean_res.duration_seconds,
+                )
+
             test_res = runner.run_pytest(["tests/test_data_schema.py"])
             if not test_res.succeeded:
                 return CommandResult(
@@ -512,10 +776,15 @@ class DataPrepEDAAgent(BaseAgent):
                 f"{heal_result.last_result.combined_output(max_chars=1500)}"
             )
 
-        # 4. Read real computed EDA metrics from disk
+        # 4. Read real computed EDA metrics from disk + hygiene effective_target_rows
         eda_summary = json.loads(eda_summary_path.read_text(encoding="utf-8"))
         row_count_clean = int(eda_summary["row_count_clean"])
         column_count = int(eda_summary["column_count"])
+        _, _, hygiene_meta = validate_clean_dataset_hygiene(
+            processed_csv,
+            min_effective_rows=1,
+        )
+        effective_target_rows = int(hygiene_meta.get("effective_target_rows", row_count_clean))
         temporal_coverage = eda_summary.get("temporal_coverage")
         if temporal_coverage is not None:
             temporal_coverage = str(temporal_coverage)
@@ -529,12 +798,25 @@ class DataPrepEDAAgent(BaseAgent):
             except (TypeError, ValueError):
                 continue
 
-        # 5. Generate Spanish DATA_DICTIONARY.md grounded in deterministic EDA numbers
+        # 5. Generate Spanish DATA_DICTIONARY.md grounded in real clean.py + source metadata + EDA numbers
+        clean_py_code = (resolved_workspace / "src" / "data" / "clean.py").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        source_metadata = _load_source_metadata_sidecars(resolved_workspace, data_manifest)
         dict_prompt = (
             "Redacta la documentación de columnas y hallazgos del EDA en español basándote "
-            "EXCLUSIVAMENTE en estas métricas reales calculadas por Python:\n\n"
-            f"Problema: {problem_spec.title} — {problem_spec.executive_question}\n"
-            f"EDA Summary real:\n{json.dumps(eda_summary, indent=2, ensure_ascii=False)[:10000]}"
+            "EXCLUSIVAMENTE en el código real de `clean.py`, los metadatos oficiales de las fuentes "
+            "(si existen) y las métricas calculadas por Python. NO inventes unidades ni afirmes pasos "
+            "de limpieza que `clean.py` no ejecute literalmente:\n\n"
+            f"Problema: {problem_spec.title} — {problem_spec.executive_question}\n\n"
+            f"--- Código real de src/data/clean.py ---\n{clean_py_code[:4500]}\n\n"
+            + (
+                f"--- Metadatos oficiales de columnas (OWID/fuentes) ---\n"
+                f"{json.dumps(source_metadata, indent=2, ensure_ascii=False)[:3500]}\n\n"
+                if source_metadata
+                else ""
+            )
+            + f"--- EDA Summary real ---\n{json.dumps(eda_summary, indent=2, ensure_ascii=False)[:8000]}"
         )
         narrative, _ = self.call_structured(
             tier=CapabilityTier.REASONING,
@@ -571,6 +853,7 @@ class DataPrepEDAAgent(BaseAgent):
             processed_dataset_path="data/processed/dataset_clean.csv",
             data_dictionary_path="docs/DATA_DICTIONARY.md",
             row_count_clean=row_count_clean,
+            effective_target_rows=effective_target_rows,
             column_count=column_count,
             temporal_coverage=temporal_coverage,
             missingness_summary=missingness_summary,

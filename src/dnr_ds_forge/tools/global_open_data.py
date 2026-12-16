@@ -21,6 +21,9 @@ OWID_SEARCH_URL = "https://ourworldindata.org/api/search"
 OWID_GRAPHER_CSV_TEMPLATE = (
     "https://ourworldindata.org/grapher/{slug}.csv?v=1&csvType=full&useColumnShortNames=true"
 )
+OWID_GRAPHER_METADATA_TEMPLATE = (
+    "https://ourworldindata.org/grapher/{slug}.metadata.json?v=1&csvType=full&useColumnShortNames=true"
+)
 HF_API_BASE = "https://huggingface.co/api"
 
 # Curated high-reliability World Bank indicator index for rapid keyword matching
@@ -92,7 +95,8 @@ CURATED_WORLD_BANK_INDICATORS: list[dict[str, str]] = [
     },
 ]
 
-DEFAULT_LATAM_OECD_COUNTRIES = "CHL;ARG;PER;COL;BRA;MEX;URY;OED;WLD"
+# Pure countries only (OED/WLD macro aggregates intentionally excluded to prevent hierarchical contamination)
+DEFAULT_LATAM_OECD_COUNTRIES = "CHL;ARG;PER;COL;BRA;MEX;URY"
 
 
 class OpenDataCandidate(BaseModel):
@@ -245,12 +249,55 @@ class GlobalOpenDataConnector:
                     format_hint="CSV",
                     organization="Our World in Data",
                     license="CC BY 4.0 (Our World in Data)",
-                    extra={"slug": slug},
+                    extra={
+                        "slug": slug,
+                        "metadata_url": OWID_GRAPHER_METADATA_TEMPLATE.format(slug=slug),
+                    },
                 )
             )
             if len(candidates) >= limit:
                 break
         return candidates
+
+    def fetch_owid_metadata(self, slug: str) -> dict[str, dict[str, str]]:
+        """Download `{slug}.metadata.json` from OWID to ground units & column definitions."""
+        clean_slug = slug.strip()
+        if not clean_slug:
+            return {}
+        url = OWID_GRAPHER_METADATA_TEMPLATE.format(slug=clean_slug)
+        owns_client = self._external_client is None
+        http_client = self._external_client or httpx.Client(
+            timeout=self.timeout_seconds,
+            follow_redirects=True,
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+        )
+        try:
+            resp = http_client.get(url)
+            if resp.status_code != 200:
+                return {}
+            payload = resp.json()
+            raw_cols = payload.get("columns") if isinstance(payload, dict) else None
+            if not isinstance(raw_cols, dict):
+                return {}
+            extracted: dict[str, dict[str, str]] = {}
+            for col_key, col_meta in raw_cols.items():
+                if not isinstance(col_meta, dict):
+                    continue
+                extracted[str(col_key)] = {
+                    "title": str(col_meta.get("titleShort") or col_meta.get("titleLong") or col_key),
+                    "unit": str(col_meta.get("unit") or col_meta.get("shortUnit") or ""),
+                    "description": str(
+                        col_meta.get("descriptionShort") or col_meta.get("descriptionKey") or ""
+                    )[:300],
+                    "source": str(col_meta.get("citationShort") or "Our World in Data")[:200],
+                }
+            return extracted
+        except Exception as exc:
+            logger.debug("Could not fetch OWID metadata for %s: %s", clean_slug, exc)
+            return {}
+        finally:
+            if owns_client:
+                http_client.close()
 
     def search_hf_datasets(self, query: str, *, limit: int = 5) -> list[OpenDataCandidate]:
         """Search Hugging Face Datasets Hub and resolve direct downloadable tabular files."""

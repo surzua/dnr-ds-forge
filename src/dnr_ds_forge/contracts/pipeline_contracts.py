@@ -243,6 +243,7 @@ class EDAReportArtifact(BaseModel):
     processed_dataset_path: str
     data_dictionary_path: str
     row_count_clean: int = Field(ge=1)
+    effective_target_rows: int | None = Field(default=None, ge=0)
     column_count: int = Field(ge=1)
     temporal_coverage: str | None = None
     missingness_summary: dict[str, float] = Field(default_factory=dict)

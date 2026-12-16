@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import csv
 import json
 import math
 from pathlib import Path
@@ -49,7 +50,24 @@ PREPROCESSOR_CLASSES = {
     "PCA",
     "SelectKBest",
     "PolynomialFeatures",
+    "ColumnTransformer",
+    "make_column_transformer",
+    "FeatureUnion",
+    "FunctionTransformer",
+    "Binarizer",
+    "KBinsDiscretizer",
+    "LabelEncoder",
+    "MultiLabelBinarizer",
 }
+
+PREPROCESSOR_FACTORY_HINTS = (
+    "preproc",
+    "scaler",
+    "encoder",
+    "imputer",
+    "transformer",
+    "vectorizer",
+)
 
 SPLIT_SYMBOLS = {
     "train_test_split",
@@ -73,8 +91,28 @@ GROUP_SPLIT_SYMBOLS = {
     "LeavePGroupsOut",
 }
 
-FULL_DATA_VAR_NAMES = {"x", "x_all", "x_full", "df", "data", "features", "x_df"}
-TRAIN_DATA_VAR_HINTS = ("train", "_tr", "tr_")
+FULL_DATA_VAR_NAMES = {
+    "x",
+    "x_all",
+    "x_full",
+    "df",
+    "data",
+    "features",
+    "x_df",
+    "feature_df",
+    "features_df",
+    "df_clean",
+    "df_features",
+    "df_all",
+    "full_df",
+    "raw_df",
+    "dataset",
+    "frame",
+    "matrix",
+    "x_matrix",
+    "x_raw",
+}
+TRAIN_DATA_VAR_HINTS = ("train", "_tr", "tr_", "fit_", "fold_tr")
 
 
 class AuditFinding(BaseModel):
@@ -133,6 +171,86 @@ def _extract_negative_numeric_literal(expr: ast.expr | None) -> float | None:
     return None
 
 
+def _is_inside_cv_loop(node: ast.AST, parent_map: dict[ast.AST, ast.AST]) -> bool:
+    """Return True if AST node sits inside a `for ... in ...split(...)` CV loop."""
+    cur = parent_map.get(node)
+    while cur is not None:
+        if isinstance(cur, ast.For) and isinstance(cur.iter, ast.Call):
+            iter_name = _get_call_name(cur.iter)
+            if iter_name == "split" or iter_name in SPLIT_SYMBOLS:
+                return True
+        cur = parent_map.get(cur)
+    return False
+
+
+def _chain_contains_groupby(expr: ast.expr) -> bool:
+    cur: ast.AST | None = expr
+    while cur is not None:
+        if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+            if cur.func.attr == "groupby":
+                return True
+            cur = cur.func.value
+        elif isinstance(cur, (ast.Subscript, ast.Attribute)):
+            cur = cur.value
+        else:
+            break
+    return False
+
+
+def _compute_proxy_feature_correlations(
+    dataset_csv: Path,
+    target_col: str,
+    *,
+    threshold: float = 0.985,
+) -> list[tuple[str, float]]:
+    """Detect univariate feature proxies with |r(x_j, y)| > threshold on dataset_clean.csv."""
+    if not dataset_csv.is_file() or not target_col:
+        return []
+    try:
+        with dataset_csv.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+            reader = csv.DictReader(handle)
+            cols = list(reader.fieldnames or [])
+            rows = list(reader)
+    except OSError:
+        return []
+
+    target_actual = next((c for c in cols if c.lower() == target_col.lower()), None)
+    if target_actual is None or len(rows) < 15:
+        return []
+
+    def _f(v: Any) -> float | None:
+        try:
+            x = float(str(v).strip())
+            return x if math.isfinite(x) else None
+        except (TypeError, ValueError):
+            return None
+
+    y_vals = [_f(r.get(target_actual)) for r in rows]
+    flagged: list[tuple[str, float]] = []
+    for col in cols:
+        if col == target_actual:
+            continue
+        xs: list[float] = []
+        ys: list[float] = []
+        for r, yv in zip(rows, y_vals, strict=False):
+            if yv is None:
+                continue
+            xv = _f(r.get(col))
+            if xv is not None:
+                xs.append(xv)
+                ys.append(yv)
+        if len(xs) < 15:
+            continue
+        mx = sum(xs) / len(xs)
+        my = sum(ys) / len(ys)
+        den_x = math.sqrt(sum((x - mx) ** 2 for x in xs))
+        den_y = math.sqrt(sum((y - my) ** 2 for y in ys))
+        if den_x == 0.0 or den_y == 0.0:
+            continue
+        r_val = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=False)) / (den_x * den_y)
+        if abs(r_val) > threshold:
+            flagged.append((col, r_val))
+    return flagged
 def _is_inside_pipeline_call(node: ast.AST, parent_map: dict[ast.AST, ast.AST]) -> bool:
     cur = parent_map.get(node)
     while cur is not None:
@@ -247,6 +365,86 @@ def _audit_single_python_file(
                         )
                     )
 
+            # 2b. Temporal look-ahead via `.bfill()`, `fillna(method='bfill'|'backfill')`, or `.rolling(center=True)`
+            if is_temporal_task and isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr in {"bfill", "backfill"}:
+                    findings.append(
+                        AuditFinding(
+                            code="TEMPORAL_BACKFILL_LEAK",
+                            severity="critical",
+                            location=f"{rel_path}:{node.lineno}",
+                            message="Look-ahead leakage in temporal task: `.bfill()` propagates future values backwards.",
+                        )
+                    )
+                elif attr == "fillna":
+                    method_kw = _get_keyword_value(node, "method")
+                    if isinstance(method_kw, ast.Constant) and str(method_kw.value).lower() in {
+                        "bfill",
+                        "backfill",
+                    }:
+                        findings.append(
+                            AuditFinding(
+                                code="TEMPORAL_BACKFILL_LEAK",
+                                severity="critical",
+                                location=f"{rel_path}:{node.lineno}",
+                                message="Look-ahead leakage in temporal task: `fillna(method='bfill')` uses future observations.",
+                            )
+                        )
+                elif attr == "rolling":
+                    center_kw = _get_keyword_value(node, "center")
+                    if isinstance(center_kw, ast.Constant) and center_kw.value is True:
+                        findings.append(
+                            AuditFinding(
+                                code="TEMPORAL_CENTERED_ROLLING_LEAK",
+                                severity="critical",
+                                location=f"{rel_path}:{node.lineno}",
+                                message="Look-ahead leakage in temporal task: `.rolling(..., center=True)` uses future timestamps.",
+                            )
+                        )
+
+            # 2c. In-sample target memorization via `groupby(...).transform("mean"|"median")` outside CV loop
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "transform"
+                and _chain_contains_groupby(node.func.value)
+                and not _is_inside_cv_loop(node, parent_map)
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and str(node.args[0].value).strip().lower() in {"mean", "median"}
+            ):
+                findings.append(
+                    AuditFinding(
+                        code="IN_SAMPLE_GROUP_MEAN_LEAKAGE",
+                        severity="critical",
+                        location=f"{rel_path}:{node.lineno}",
+                        message=(
+                            "In-sample group-mean memorization detected: `.groupby(...).transform('mean'|'median')` "
+                            "computed outside a CV/LOO fold causes zero-error overfitting on small groups."
+                        ),
+                    )
+                )
+
+            # 2d. Degenerate `ttest_1samp(y, 0.0)` check on descriptive inference
+            if cname == "ttest_1samp" and len(node.args) >= 2:
+                popmean_arg = node.args[1]
+                if (
+                    isinstance(popmean_arg, ast.Constant)
+                    and isinstance(popmean_arg.value, (int, float))
+                    and float(popmean_arg.value) == 0.0
+                ):
+                    findings.append(
+                        AuditFinding(
+                            code="DEGENERATE_STATISTICAL_TEST",
+                            severity="warning",
+                            location=f"{rel_path}:{node.lineno}",
+                            message=(
+                                "Vacuous `ttest_1samp(..., 0.0)` detected; testing whether a non-negative metric "
+                                "differs from zero is uninformative."
+                            ),
+                        )
+                    )
+
             # 3. Temporal split violations
             if is_temporal_task:
                 if cname == "train_test_split":
@@ -283,10 +481,11 @@ def _audit_single_python_file(
                             )
                         )
 
-        # Record assignments binding a preprocessor instance to a variable
+        # Record assignments binding a preprocessor/ColumnTransformer or factory helper to a variable
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
             rhs_name = _get_call_name(node.value)
-            if rhs_name in PREPROCESSOR_CLASSES and not _is_inside_pipeline_call(
+            is_preproc_factory = any(h in rhs_name.lower() for h in PREPROCESSOR_FACTORY_HINTS)
+            if (rhs_name in PREPROCESSOR_CLASSES or is_preproc_factory) and not _is_inside_pipeline_call(
                 node.value, parent_map
             ):
                 for target in node.targets:
@@ -295,13 +494,13 @@ def _audit_single_python_file(
 
     earliest_split_line = min(split_lines) if split_lines else None
 
-    # 4. Preprocessing fit_transform before split (or directly on full X/df)
+    # 4. Preprocessing fit() / fit_transform() before split (or directly on full X/df/feature_df)
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
-        if node.func.attr != "fit_transform":
+        if node.func.attr not in {"fit_transform", "fit"}:
             continue
-        if _is_inside_pipeline_call(node, parent_map):
+        if _is_inside_pipeline_call(node, parent_map) or _is_inside_cv_loop(node, parent_map):
             continue
 
         # Identify whether receiver is a known preprocessor instance or inline Preprocessor().fit_transform(...)
@@ -333,8 +532,8 @@ def _audit_single_python_file(
                     severity="critical",
                     location=f"{rel_path}:{node.lineno}",
                     message=(
-                        f"Data leakage: `{preproc_name}.fit_transform({first_arg_name or '...'})` "
-                        "invoked outside a Pipeline before train/test split or on full feature matrix."
+                        f"Data leakage: `{preproc_name}.{node.func.attr}({first_arg_name or '...'})` "
+                        "invoked outside a Pipeline/CV loop before train/test split or on full feature matrix."
                     ),
                 )
             )
@@ -463,71 +662,122 @@ def audit_modeling_workspace(
                     )
                 )
 
-    # Numerical Check 3: Suspicious near-perfect metrics (leakage red flag)
-    if not is_descriptive:
-        for row in candidate_rows:
-            all_metrics: list[tuple[str, float]] = [
-                (row.primary_metric_name, row.primary_metric_value),
-                *list(row.secondary_metrics.items()),
-            ]
-            for m_name, m_val in all_metrics:
-                norm = m_name.strip().lower().replace("-", "_").replace(" ", "_")
-                if any(tok in norm for tok in ("r2", "r^2", "r²")) and m_val > suspicious_r2_threshold:
-                    findings.append(
-                        AuditFinding(
-                            code="SUSPICIOUS_PERFECT_METRIC",
-                            severity="critical",
-                            location="04_modeling_result.json",
-                            message=(
-                                f"Suspiciously near-perfect R²={m_val:.5f} (> {suspicious_r2_threshold}) "
-                                f"for `{row.model_name}` strongly suggests target leakage."
-                            ),
-                        )
+    # Numerical Check 3: Suspicious near-perfect metrics (applies to predictive AND descriptive modes)
+    for row in candidate_rows:
+        all_metrics: list[tuple[str, float]] = [
+            (row.primary_metric_name, row.primary_metric_value),
+            *list(row.secondary_metrics.items()),
+        ]
+        for m_name, m_val in all_metrics:
+            norm = m_name.strip().lower().replace("-", "_").replace(" ", "_")
+            if any(tok in norm for tok in ("r2", "r^2", "r²")) and m_val > suspicious_r2_threshold:
+                findings.append(
+                    AuditFinding(
+                        code="SUSPICIOUS_PERFECT_METRIC",
+                        severity="critical",
+                        location="04_modeling_result.json",
+                        message=(
+                            f"Suspiciously near-perfect R²={m_val:.5f} (> {suspicious_r2_threshold}) "
+                            f"for `{row.model_name}` strongly suggests target leakage."
+                        ),
                     )
-                elif (
-                    any(tok in norm for tok in ("auc", "roc_auc", "accuracy", "f1"))
-                    and m_val > suspicious_auc_threshold
-                ):
-                    findings.append(
-                        AuditFinding(
-                            code="SUSPICIOUS_PERFECT_METRIC",
-                            severity="critical",
-                            location="04_modeling_result.json",
-                            message=(
-                                f"Suspiciously near-perfect {m_name}={m_val:.5f} (> {suspicious_auc_threshold}) "
-                                f"for `{row.model_name}` strongly suggests target leakage."
-                            ),
-                        )
+                )
+            elif (
+                not is_descriptive
+                and any(tok in norm for tok in ("auc", "roc_auc", "accuracy", "f1"))
+                and m_val > suspicious_auc_threshold
+            ):
+                findings.append(
+                    AuditFinding(
+                        code="SUSPICIOUS_PERFECT_METRIC",
+                        severity="critical",
+                        location="04_modeling_result.json",
+                        message=(
+                            f"Suspiciously near-perfect {m_name}={m_val:.5f} (> {suspicious_auc_threshold}) "
+                            f"for `{row.model_name}` strongly suggests target leakage."
+                        ),
                     )
-                elif (
-                    any(tok in norm for tok in ("mae", "rmse", "mse", "mape"))
-                    and abs(m_val) <= 1e-9
-                ):
-                    findings.append(
-                        AuditFinding(
-                            code="SUSPICIOUS_PERFECT_METRIC",
-                            severity="critical",
-                            location="04_modeling_result.json",
-                            message=(
-                                f"Exact-zero error ({m_name}={m_val:.6f}) for `{row.model_name}` "
-                                "on real-world data strongly suggests target leakage."
-                            ),
-                        )
+                )
+            elif (
+                any(tok in norm for tok in ("mae", "rmse", "mse", "mape"))
+                and abs(m_val) <= 1e-9
+            ):
+                findings.append(
+                    AuditFinding(
+                        code="SUSPICIOUS_PERFECT_METRIC",
+                        severity="critical",
+                        location="04_modeling_result.json",
+                        message=(
+                            f"Exact-zero error ({m_name}={m_val:.6f}) for `{row.model_name}` "
+                            "on real-world data strongly suggests target leakage or zero-DoF overfitting."
+                        ),
                     )
+                )
 
-    # Numerical Check 4: Target name leaking into top_features_or_shap
+    # Numerical Check 3b: Degenerate statistical tests in `modeling_metrics.json` (e.g. Kruskal 0.0 / p=1.0)
+    stat_tests = metrics_raw.get("statistical_tests")
+    if isinstance(stat_tests, dict):
+        for test_name, test_val in stat_tests.items():
+            if not isinstance(test_val, dict):
+                continue
+            stat_num = test_val.get("statistic")
+            p_num = test_val.get("p_value")
+            if (
+                isinstance(stat_num, (int, float))
+                and isinstance(p_num, (int, float))
+                and abs(float(stat_num)) <= 1e-12
+                and abs(float(p_num) - 1.0) <= 1e-12
+            ):
+                findings.append(
+                    AuditFinding(
+                        code="DEGENERATE_STATISTICAL_TEST",
+                        severity="critical",
+                        location="models/modeling_metrics.json",
+                        message=(
+                            f"Degenerate statistical test `{test_name}` (statistic=0.0, p_value=1.0) "
+                            "indicates insufficient group sample sizes."
+                        ),
+                    )
+                )
+
+    # Numerical Check 4: Target name leaking into top_features_or_shap (including ColumnTransformer `num__target` prefixes)
     target_col = str(metrics_raw.get("target_column") or "").strip().lower()
     if target_col:
         for feat_item in modeling_result.top_features_or_shap:
-            feat_name = str(feat_item.get("feature") or feat_item.get("name") or "").strip().lower()
-            if feat_name and feat_name == target_col:
+            raw_feat = str(feat_item.get("feature") or feat_item.get("name") or "").strip().lower()
+            stripped_feat = raw_feat.split("__")[-1] if "__" in raw_feat else raw_feat
+            if stripped_feat and stripped_feat == target_col:
                 findings.append(
                     AuditFinding(
                         code="TARGET_IN_TOP_FEATURES",
                         severity="critical",
                         location="04_modeling_result.json",
                         message=(
-                            f"Target column `{target_col}` appears directly inside `top_features_or_shap`."
+                            f"Target column `{target_col}` appears inside `top_features_or_shap` as `{raw_feat}`."
+                        ),
+                    )
+                )
+
+        # Numerical Check 4b: Univariate proxy features with |r(x_j, y)| > 0.985 in dataset_clean.csv
+        top_feat_stripped = {
+            str(item.get("feature") or item.get("name") or "").strip().lower().split("__")[-1]
+            for item in modeling_result.top_features_or_shap
+        }
+        proxy_hits = _compute_proxy_feature_correlations(
+            workspace_dir / "data" / "processed" / "dataset_clean.csv",
+            target_col,
+            threshold=0.985,
+        )
+        for col_name, r_val in proxy_hits:
+            if not top_feat_stripped or col_name.lower() in top_feat_stripped:
+                findings.append(
+                    AuditFinding(
+                        code="NEAR_PERFECT_PROXY_FEATURE",
+                        severity="critical",
+                        location="data/processed/dataset_clean.csv",
+                        message=(
+                            f"Feature `{col_name}` has near-perfect univariate correlation (|r|={abs(r_val):.4f} > 0.985) "
+                            f"with target `{target_col}`, strongly suggesting proxy leakage."
                         ),
                     )
                 )
@@ -551,9 +801,11 @@ def audit_modeling_workspace(
 
     baseline_val = modeling_result.baseline_metric_value
     best_val = modeling_result.best_model_metric_value
-    denom = max(abs(baseline_val), 1e-9)
     raw_improvement = (best_val - baseline_val) if higher_is_better else (baseline_val - best_val)
-    rel_improvement_pct = round((raw_improvement / denom) * 100.0, 2)
+    if abs(baseline_val) < 0.05:
+        rel_improvement_pct = round(raw_improvement * 100.0, 2)
+    else:
+        rel_improvement_pct = round((raw_improvement / abs(baseline_val)) * 100.0, 2)
 
     deterministic_beats = compute_beats_baseline(
         baseline_value=baseline_val,
@@ -885,12 +1137,12 @@ class SkepticalSeniorReviewerAgent(BaseAgent):
             min_relative_improvement=modeling_cfg.min_relative_improvement,
         )
 
-        # 2. Gather compact code excerpts for skeptical LLM review (AST already scanned full files)
+        # 2. Pass FULL build_features.py and train.py code to skeptical LLM review (no 2400-char truncation)
         code_snippets: dict[str, str] = {}
         for rel in ("src/features/build_features.py", "src/models/train.py"):
             fp = resolved_workspace / rel
             if fp.exists():
-                code_snippets[rel] = fp.read_text(encoding="utf-8")[:2400]
+                code_snippets[rel] = fp.read_text(encoding="utf-8")[:16000]
 
         review_payload = {
             "modeling_attempt": modeling_attempt,

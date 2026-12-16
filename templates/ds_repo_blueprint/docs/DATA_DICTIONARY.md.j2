@@ -16,7 +16,7 @@
 | Columna | % Faltante |
 |---|---:|
 {% for col, pct in missingness_summary.items() -%}
-| `{{ col }}` | {{ "%.2f"|format(pct) }}% |
+| `{{ col }}` | {{ "%.2f"|format(pct * 100 if pct <= 1.0 else pct) }}% |
 {% endfor %}
 
 ## Notas de Outliers y Calidad
