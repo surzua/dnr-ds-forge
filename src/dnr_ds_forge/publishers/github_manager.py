@@ -55,13 +55,25 @@ def normalize_github_topics(topics: list[str]) -> list[str]:
     return cleaned
 
 
-def _copy_clean_workspace(workspace_dir: Path, staging_dir: Path) -> int:
+def _copy_clean_workspace(
+    workspace_dir: Path,
+    staging_dir: Path,
+    *,
+    exclude_workflows: bool = False,
+) -> int:
     """Copy only tracked-eligible workspace files into a clean temporary staging directory."""
     root = workspace_dir.resolve()
     copied = 0
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root)
         if any(part in IGNORED_DIR_NAMES or part.endswith(".egg-info") for part in rel.parts):
+            continue
+        if (
+            exclude_workflows
+            and len(rel.parts) >= 2
+            and rel.parts[0] == ".github"
+            and rel.parts[1] == "workflows"
+        ):
             continue
         if not path.is_file():
             continue
@@ -272,9 +284,55 @@ class GitHubRepoManager:
         basic_token = base64.b64encode(f"x-access-token:{self._token}".encode()).decode("ascii")
         auth_header = f"AUTHORIZATION: basic {basic_token}"
 
+        try:
+            return self._stage_and_push(
+                ws=ws,
+                repo_info=repo_info,
+                commit_message=commit_message,
+                branch=branch,
+                author_name=author_name,
+                author_email=author_email,
+                auth_header=auth_header,
+                timeout_seconds=timeout_seconds,
+                exclude_workflows=False,
+            )
+        except GitHubPublishError as exc:
+            msg_lower = str(exc).lower()
+            if "workflow" in msg_lower and "scope" in msg_lower:
+                logger.warning(
+                    "GITHUB_PAT lacks `workflow` scope; retrying push to %s without "
+                    "`.github/workflows/`. Add the `workflow` scope to your PAT to push CI files.",
+                    repo_info.full_name,
+                )
+                return self._stage_and_push(
+                    ws=ws,
+                    repo_info=repo_info,
+                    commit_message=commit_message,
+                    branch=branch,
+                    author_name=author_name,
+                    author_email=author_email,
+                    auth_header=auth_header,
+                    timeout_seconds=timeout_seconds,
+                    exclude_workflows=True,
+                )
+            raise
+
+    def _stage_and_push(
+        self,
+        *,
+        ws: Path,
+        repo_info: GitHubRepoInfo,
+        commit_message: str,
+        branch: str,
+        author_name: str,
+        author_email: str,
+        auth_header: str,
+        timeout_seconds: int,
+        exclude_workflows: bool,
+    ) -> str:
         with tempfile.TemporaryDirectory(prefix="dnr_forge_git_") as tmp:
             staging = Path(tmp)
-            copied = _copy_clean_workspace(ws, staging)
+            copied = _copy_clean_workspace(ws, staging, exclude_workflows=exclude_workflows)
             if copied == 0:
                 raise GitHubPublishError(f"No publishable files found in workspace: {ws}")
 
