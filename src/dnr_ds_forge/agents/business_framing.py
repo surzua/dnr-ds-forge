@@ -9,6 +9,8 @@ from dnr_ds_forge.agents.base import BaseAgent
 from dnr_ds_forge.config import CapabilityTier
 from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
 from dnr_ds_forge.contracts.pipeline_contracts import (
+    DataAlignmentReport,
+    DataManifestArtifact,
     ProblemSpecArtifact,
     TriagedCandidate,
 )
@@ -35,6 +37,18 @@ GUARDARRAÍLES NO NEGOCIABLES:
    - `hf_spaces` si la app requiere Python vivo / Streamlit / inferencia o simulación interactiva.
    - `vercel` si los datos y predicciones son precomputables y conviene una web ligera ultrarrápida (<1s en móvil).
 8. Escribe todo el contenido descriptivo en español claro y profesional.
+"""
+
+
+REFRAME_SYSTEM_PROMPT = """\
+Eres un Principal Data Scientist re-encuadrando honestamente la especificación del proyecto (`01_problem_spec.json`) DESPUÉS de inspeccionar los datasets reales verificados por Gate 2.5.
+
+REGLAS INQUEBRANTABLES DE HONESTIDAD EPISTEMOLÓGICA:
+1. Adapta `title`, `executive_question`, `community_value_proposition`, `hypotheses`, `baseline_definition`, `business_or_citizen_metric` y `recommended_split_strategy` EXCLUSIVAMENTE al grano real verificado (`detected_grain`) y a las columnas/fuentes reales descargadas.
+2. Si `detected_grain` es `pais_anio` o `serie_macro_nacional`, está ESTRICTAMENTE PROHIBIDO afirmar en `title`, `executive_question`, `hypotheses` o `business_or_citizen_metric` que el proyecto mide o predice "por comuna", "por distribuidora" o "por barrio". Encuadra honestamente como benchmark internacional o análisis macro nacional.
+3. Si `detected_grain` es `region`, encuadra estrictamente a nivel regional (sin prometer grano comunal).
+4. Mantén `dnr_id` y `project_slug` exactamente iguales a los originales para preservar continuidad del workspace y checkpoint.
+5. Incluye explícitamente en `explicit_non_goals` la limitación de granularidad descubierta en los datos abiertos reales.
 """
 
 
@@ -73,3 +87,48 @@ class BusinessFramingAgent(BaseAgent):
         grounded_spec = spec.model_copy(update={"dnr_id": entry.id})
         artifact_path = self.save_artifact("01_problem_spec.json", grounded_spec)
         return grounded_spec, artifact_path
+
+    def reframe_from_verified_data(
+        self,
+        *,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        alignment_report: DataAlignmentReport,
+    ) -> tuple[ProblemSpecArtifact, Path]:
+        """Agent 1B: Ground 01_problem_spec.json strictly in the verified grain/columns after Gate 2.5."""
+        payload = {
+            "original_problem_spec": problem_spec.model_dump(mode="json"),
+            "alignment_report": alignment_report.model_dump(mode="json"),
+            "verified_files": [
+                {
+                    "source_name": vf.source_name,
+                    "source_url": vf.source_url,
+                    "row_count": vf.row_count,
+                    "column_names": vf.column_names[:25],
+                }
+                for vf in data_manifest.verified_files
+            ],
+        }
+        user_prompt = (
+            "Gate 2.5 detectó una discrepancia de grano entre el spec inicial y los datos abiertos reales.\n"
+            "Re-encuadra honestamente `01_problem_spec.json` al grano real verificado (`detected_grain`):\n\n"
+            f"{json.dumps(payload, indent=2, ensure_ascii=False)}\n\n"
+            f"IMPORTANTE: conserva exactamente `dnr_id='{problem_spec.dnr_id}'` y "
+            f"`project_slug='{problem_spec.project_slug}'`."
+        )
+        reframed, _ = self.call_structured(
+            tier=CapabilityTier.REASONING,
+            system_prompt=REFRAME_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_model=ProblemSpecArtifact,
+            temperature=0.1,
+            max_tokens=8192,
+        )
+        grounded = reframed.model_copy(
+            update={
+                "dnr_id": problem_spec.dnr_id,
+                "project_slug": problem_spec.project_slug,
+            }
+        )
+        artifact_path = self.save_artifact("01_problem_spec.json", grounded)
+        return grounded, artifact_path

@@ -17,6 +17,7 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     ProblemSpecArtifact,
 )
 from dnr_ds_forge.sandbox.code_runner import CommandResult, SandboxCodeRunner
+from dnr_ds_forge.sandbox.venv_manager import sanitize_extra_packages
 from dnr_ds_forge.tools.http_data_inspector import inspect_tabular_file
 
 CODEGEN_SYSTEM_PROMPT = """\
@@ -376,9 +377,10 @@ class DataPrepEDAAgent(BaseAgent):
             max_tokens=8192,
         )
 
-        # 3. Provision isolated workspace .venv
+        # 3. Provision isolated workspace .venv (strict allowlist for LLM extra_packages)
         if install_deps:
-            runner.venv_manager.ensure_base_ds_packages(extra_packages=bundle.extra_packages)
+            safe_extra = sanitize_extra_packages(bundle.extra_packages)
+            runner.venv_manager.ensure_base_ds_packages(extra_packages=safe_extra)
         else:
             runner.venv_manager.ensure_venv()
 

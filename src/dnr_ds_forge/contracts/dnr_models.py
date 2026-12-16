@@ -111,6 +111,7 @@ class DNRHistoryEntry(BaseModel):
             "id": self.id,
             "timestamp": self.timestamp.isoformat(),
             "topic": self.topic,
+            "market_scope": self.market_scope,
             "category": self.category,
             "analytical_angle": self.analytical_angle,
             "recommended_deliverable": self.recommended_deliverable,
@@ -130,6 +131,8 @@ class DNRHistoryEntry(BaseModel):
                     "name": ds.name,
                     "type": ds.type,
                     "url": ds.potential_url_or_query,
+                    "verification_url": ds.verification_url,
+                    "verification_http_status": ds.verification_http_status,
                     "friction": ds.friction_level,
                     "verification_status": ds.verification_status,
                 }

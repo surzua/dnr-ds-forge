@@ -13,6 +13,7 @@ import functools
 import http.server
 import json
 import logging
+import os
 import re
 import shutil
 import socket
@@ -52,7 +53,8 @@ ALLOWED_ENV_FILENAMES: frozenset[str] = frozenset(
     {".env.example", ".env.sample", ".env.template"}
 )
 
-TEXT_SCAN_MAX_BYTES = 2 * 1024 * 1024  # 2 MB per text file for secret regex scan
+TEXT_SCAN_CHUNK_BYTES = 512 * 1024  # 512 KB streaming chunks for secret scan
+TEXT_SCAN_OVERLAP_BYTES = 256  # Overlap across chunks so secrets spanning boundaries are caught
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google/Gemini API Key", re.compile(r"AIza[0-9A-Za-z\-_]{20,}")),
@@ -63,9 +65,92 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Hugging Face Token", re.compile(r"hf_[0-9A-Za-z]{16,}")),
     ("GitHub Classic PAT", re.compile(r"ghp_[0-9A-Za-z]{20,}")),
     ("GitHub Fine-Grained PAT", re.compile(r"github_pat_[0-9A-Za-z_]{20,}")),
+    ("Telegram Bot Token", re.compile(r"\b\d{8,11}:[A-Za-z0-9_-]{35}\b")),
+    ("Vercel API Token", re.compile(r"\b(?:vcp_|vercel_)[A-Za-z0-9_-]{16,}\b")),
     ("OpenAI-style Secret Key", re.compile(r"sk-(?:proj-)?[0-9A-Za-z\-_]{24,}")),
     ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 )
+
+_SENSITIVE_HOST_ENV_NAMES: tuple[str, ...] = (
+    "GITHUB_PAT",
+    "FORGE_GH_PAT",
+    "VERCEL_TOKEN",
+    "HF_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "GEMINI_API_KEYS",
+    "NVIDIA_API_KEYS",
+    "GROQ_API_KEYS",
+    "CEREBRAS_API_KEYS",
+    "OPENROUTER_API_KEYS",
+)
+
+HOST_PATH_LEAK_RE = re.compile(
+    r"(?:/Users/[A-Za-z0-9._-]+/|/home/(?!user/|runner/)[A-Za-z0-9._-]+/|C:\\\\Users\\\\)"
+)
+
+
+def _collect_active_host_secrets() -> list[tuple[str, str]]:
+    """Collect active host secret values (len >= 12) for exact-match leak detection."""
+    secrets: list[tuple[str, str]] = []
+    for var_name in _SENSITIVE_HOST_ENV_NAMES:
+        raw = os.environ.get(var_name, "")
+        if not raw:
+            continue
+        for token in raw.split(","):
+            cleaned = token.strip().strip('"').strip("'")
+            if len(cleaned) >= 12:
+                secrets.append((var_name, cleaned))
+    return secrets
+
+
+def _scan_file_streaming(
+    path: Path,
+    *,
+    rel: str,
+    check_host_paths: bool,
+    host_secrets: list[tuple[str, str]],
+) -> list[str]:
+    """Stream-scan a text file (up to max_single_file_mb) for secrets and host-path leaks."""
+    found: list[str] = []
+    secret_hit = False
+    path_hit = False
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(2048)
+            if not head or b"\x00" in head:
+                return []  # binary file (e.g. joblib, png)
+            handle.seek(0)
+            tail = ""
+            while True:
+                chunk_bytes = handle.read(TEXT_SCAN_CHUNK_BYTES)
+                if not chunk_bytes:
+                    break
+                chunk_text = tail + chunk_bytes.decode("utf-8", errors="ignore")
+                if not secret_hit:
+                    for label, pattern in SECRET_PATTERNS:
+                        if pattern.search(chunk_text):
+                            found.append(f"Potential secret detected ({label}) in `{rel}`.")
+                            secret_hit = True
+                            break
+                if not secret_hit and host_secrets:
+                    for env_name, secret_val in host_secrets:
+                        if secret_val in chunk_text:
+                            found.append(
+                                f"Active host secret ({env_name}) leaked in `{rel}`."
+                            )
+                            secret_hit = True
+                            break
+                if check_host_paths and not path_hit and HOST_PATH_LEAK_RE.search(chunk_text):
+                    found.append(
+                        f"Non-portable host absolute path detected in `{rel}` (breaks GitHub Actions CI & leaks host path)."
+                    )
+                    path_hit = True
+                if secret_hit and (not check_host_paths or path_hit):
+                    break
+                tail = chunk_text[-TEXT_SCAN_OVERLAP_BYTES:]
+    except OSError:
+        return []
+    return found
 
 TRACEBACK_RED_FLAGS: tuple[str, ...] = (
     "Traceback (most recent call last):",
@@ -328,6 +413,7 @@ def run_gate_security_and_size(
     total_bytes = 0
     max_single_bytes = int(max_single_file_mb * 1024 * 1024)
     max_repo_bytes = int(max_repo_size_mb * 1024 * 1024)
+    host_secrets = _collect_active_host_secrets()
 
     for path in tracked_files:
         rel = str(path.relative_to(ws))
@@ -347,31 +433,19 @@ def run_gate_security_and_size(
                 f"File `{rel}` is {size / (1024 * 1024):.2f} MB (limit {max_single_file_mb:.0f} MB)."
             )
 
-        # 3. Secret regex scan on reasonably sized text-like files
-        if size <= TEXT_SCAN_MAX_BYTES:
-            try:
-                raw_bytes = path.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in raw_bytes[:2048]:
-                continue  # binary file (e.g. joblib, png)
-            text = raw_bytes.decode("utf-8", errors="ignore")
-            for label, pattern in SECRET_PATTERNS:
-                if pattern.search(text):
-                    violations.append(f"Potential secret detected ({label}) in `{rel}`.")
-                    break
-
-            # 4. Non-portable host absolute path check in code/tests/manifests (skip Dockerfiles)
-            if (
-                rel == "data/02_data_manifest.json"
-                or (rel.startswith(("src/", "tests/", "app/")) and path.name != "Dockerfile")
-            ) and re.search(
-                r"(?:/Users/[A-Za-z0-9._-]+/|/home/(?!user/|runner/)[A-Za-z0-9._-]+/|C:\\\\Users\\\\)",
-                text,
-            ):
-                violations.append(
-                    f"Non-portable host absolute path detected in `{rel}` (breaks GitHub Actions CI & leaks host path)."
+        # 3 & 4. Streaming secret scan + non-portable host absolute path check up to max_single_bytes
+        if size <= max_single_bytes:
+            check_host_paths = rel == "data/02_data_manifest.json" or (
+                rel.startswith(("src/", "tests/", "app/")) and path.name != "Dockerfile"
+            )
+            violations.extend(
+                _scan_file_streaming(
+                    path,
+                    rel=rel,
+                    check_host_paths=check_host_paths,
+                    host_secrets=host_secrets,
                 )
+            )
 
     if total_bytes >= max_repo_bytes:
         violations.append(

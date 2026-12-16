@@ -17,12 +17,14 @@ logger = logging.getLogger(__name__)
 
 HF_API_BASE = "https://huggingface.co"
 
-# Binary extensions typically forced to git-lfs on HF Hub; excluded from plain NDJSON commits
-# unless strictly needed (our Streamlit blueprint reads CSV/JSON/MD/PY directly).
+# Binary extensions typically forced to git-lfs on HF Hub; excluded from plain NDJSON commits.
+# Exception: trained models under `models/*.joblib` <= MAX_HF_MODEL_JOBLIB_BYTES are included
+# so Streamlit Docker Spaces can load `models/best_model.joblib` without FileNotFoundError.
 HF_NON_TEXT_LFS_EXTENSIONS: frozenset[str] = frozenset(
-    {".joblib", ".pkl", ".pickle", ".bin", ".pt", ".pth", ".onnx", ".h5", ".parquet", ".zip", ".gz"}
+    {".pkl", ".pickle", ".bin", ".pt", ".pth", ".onnx", ".h5", ".parquet", ".zip", ".gz"}
 )
 MAX_HF_INLINE_FILE_BYTES = 5 * 1024 * 1024  # 5 MB safety limit per NDJSON commit entry
+MAX_HF_MODEL_JOBLIB_BYTES = 10 * 1024 * 1024  # 10 MB limit for serialized models/*.joblib
 
 
 class HFSpacePublishError(RuntimeError):
@@ -104,12 +106,20 @@ def _collect_space_files(workspace_dir: Path, *, title: str) -> dict[str, bytes]
             lower_name == ".env" or lower_name.startswith(".env.")
         ) and lower_name not in ALLOWED_ENV_FILENAMES:
             continue
-        if path.suffix.lower() in HF_NON_TEXT_LFS_EXTENSIONS:
+        suffix_lower = path.suffix.lower()
+        if suffix_lower in HF_NON_TEXT_LFS_EXTENSIONS:
             continue
         # Skip raw source files if processed data exists to keep Space lean and fast
         if len(rel.parts) >= 2 and rel.parts[0] == "data" and rel.parts[1] == "raw":
             continue
-        if path.stat().st_size > MAX_HF_INLINE_FILE_BYTES:
+        file_size = path.stat().st_size
+        if suffix_lower == ".joblib":
+            if not (len(rel.parts) >= 2 and rel.parts[0] == "models"):
+                continue
+            if file_size > MAX_HF_MODEL_JOBLIB_BYTES:
+                logger.warning("Skipping oversized model joblib for HF Space commit: %s", rel)
+                continue
+        elif file_size > MAX_HF_INLINE_FILE_BYTES:
             logger.warning("Skipping oversized file for HF Space commit: %s", rel)
             continue
 
@@ -336,3 +346,18 @@ class HFSpacesDeployer:
             sdk="docker",
             runtime_stage=self.get_runtime_stage(repo_id),
         )
+
+    def delete_space(self, slug: str) -> None:
+        """Delete a Hugging Face Space (used on `/discard` cleanup)."""
+        owner = self.resolve_username()
+        resp = self._request(
+            "DELETE",
+            "/api/repos/delete",
+            json_body={"type": "space", "name": slug, "organization": owner},
+        )
+        if resp.status_code not in {200, 204, 404}:
+            raise HFSpacePublishError(
+                f"HF Space delete for '{owner}/{slug}' failed (HTTP {resp.status_code}): "
+                f"{self._redact(resp.text[:400])}",
+                status_code=resp.status_code,
+            )

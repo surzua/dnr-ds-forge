@@ -156,6 +156,39 @@ class DataManifestStatus(StrEnum):
     UNVIABLE = "unviable"
 
 
+class DataAlignmentDecision(StrEnum):
+    """Gate 2.5 decision after inspecting actual verified dataset coverage and grain."""
+
+    ALIGNED = "ALIGNED"
+    REFRAME_AS_BENCHMARK = "REFRAME_AS_BENCHMARK"
+    UNVIABLE_DOMAIN_MISMATCH = "UNVIABLE_DOMAIN_MISMATCH"
+
+
+class DataGrain(StrEnum):
+    """Actual empirical unit of analysis detected in verified raw datasets."""
+
+    COMUNA = "comuna"
+    REGION = "region"
+    EMPRESA_O_ESTACION = "empresa_o_estacion"
+    PAIS_ANIO = "pais_anio"
+    SERIE_MACRO_NACIONAL = "serie_macro_nacional"
+    OTRO = "otro"
+
+
+class DataAlignmentReport(BaseModel):
+    """Deterministic Gate 2.5 audit comparing 01_problem_spec.json against real downloaded data."""
+
+    decision: DataAlignmentDecision
+    detected_grain: DataGrain = DataGrain.OTRO
+    is_chile_scoped_request: bool = True
+    chile_row_count: int = Field(default=0, ge=0)
+    total_effective_rows: int = Field(default=0, ge=0)
+    chile_latest_year: int | None = None
+    domain_overlap_terms: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    reframed: bool = False
+
+
 class VerifiedDataFile(BaseModel):
     """Provenance record for a real downloaded open-data file."""
 
@@ -192,6 +225,7 @@ class DataManifestArtifact(BaseModel):
     verified_files: list[VerifiedDataFile] = Field(default_factory=list)
     failed_sources: list[str] = Field(default_factory=list)
     human_input_request: HumanInputRequest | None = None
+    alignment_report: DataAlignmentReport | None = None
     notes: str = ""
 
 
@@ -294,6 +328,7 @@ class DeploymentCardArtifact(BaseModel):
     target_platform: Literal["hf_spaces", "vercel"]
     private_github_url: str | None = None
     preview_app_url: str | None = None
+    preview_vercel_project: str | None = None
     public_github_url: str | None = None
     public_app_url: str | None = None
     quality_gates: list[QualityGateResult] = Field(default_factory=list)

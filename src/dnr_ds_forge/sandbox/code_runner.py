@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
 import subprocess
 import time
 from collections.abc import Callable, Sequence
@@ -136,44 +138,51 @@ class SandboxCodeRunner:
         env = self.venv_manager.build_env(extra_env=extra_env)
 
         start = time.monotonic()
+        popen_kwargs: dict[str, object] = {
+            "cwd": str(run_cwd),
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(run_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-                check=False,
-            )
+            stdout, stderr = proc.communicate(timeout=effective_timeout)
             duration = round(time.monotonic() - start, 3)
             return CommandResult(
                 command=cmd,
                 returncode=proc.returncode,
-                stdout=truncate_output(proc.stdout or "", max_chars=self.max_log_chars),
-                stderr=truncate_output(proc.stderr or "", max_chars=self.max_log_chars),
+                stdout=truncate_output(stdout or "", max_chars=self.max_log_chars),
+                stderr=truncate_output(stderr or "", max_chars=self.max_log_chars),
                 timed_out=False,
                 duration_seconds=duration,
             )
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
+            # Kill the entire process group so joblib/lightgbm worker children don't linger
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            try:
+                stdout_part, stderr_part = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stdout_part, stderr_part = "", ""
             duration = round(time.monotonic() - start, 3)
-            stdout = (
-                exc.stdout.decode("utf-8", errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else (exc.stdout or "")
-            )
-            stderr = (
-                exc.stderr.decode("utf-8", errors="replace")
-                if isinstance(exc.stderr, bytes)
-                else (exc.stderr or "")
-            )
             logger.warning("Sandbox command timed out after %.1fs: %s", duration, " ".join(cmd))
             return CommandResult(
                 command=cmd,
                 returncode=124,
-                stdout=truncate_output(stdout, max_chars=self.max_log_chars),
+                stdout=truncate_output(stdout_part or "", max_chars=self.max_log_chars),
                 stderr=truncate_output(
-                    f"{stderr}\nProcess timed out after {effective_timeout}s.".strip(),
+                    f"{stderr_part or ''}\nProcess timed out after {effective_timeout}s.".strip(),
                     max_chars=self.max_log_chars,
                 ),
                 timed_out=True,

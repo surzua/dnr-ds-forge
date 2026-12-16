@@ -162,6 +162,60 @@ class GitHubRepoManager:
     def _redact(self, text: str) -> str:
         return text.replace(self._token, "***REDACTED***")
 
+    def repo_exists(self, slug: str) -> bool:
+        """Return True if `{owner}/{slug}` already exists on GitHub."""
+        resp = self._request("GET", f"/repos/{self.owner}/{slug}")
+        if resp.status_code == 200:
+            return True
+        if resp.status_code == 404:
+            return False
+        raise GitHubPublishError(
+            f"GitHub GET /repos/{self.owner}/{slug} failed "
+            f"(HTTP {resp.status_code}): {self._redact(resp.text[:400])}"
+        )
+
+    def resolve_unique_slug(
+        self,
+        slug: str,
+        *,
+        owned_slug: str | None = None,
+        run_id: str | None = None,
+    ) -> str:
+        """Prevent destructive `git push --force` over an unrelated pre-existing GitHub repo.
+
+        If `slug == owned_slug` (e.g. `/revise` updating a repo already created by this run),
+        reuses `slug`. Otherwise checks GitHub and disambiguates with ISO week/run suffix if taken.
+        """
+        if owned_slug and slug == owned_slug:
+            return slug
+        if not self.repo_exists(slug):
+            return slug
+
+        now_iso = time.gmtime()
+        week_suffix = time.strftime("%Y-w%W", now_iso)
+        candidates = [f"{slug[:48]}-{week_suffix}"]
+        if run_id:
+            short_id = re.sub(r"[^a-z0-9]+", "", run_id.lower())[-6:]
+            if short_id:
+                candidates.append(f"{slug[:44]}-{week_suffix}-{short_id}")
+        for idx in range(2, 6):
+            candidates.append(f"{slug[:48]}-{week_suffix}-{idx}")
+
+        for cand in candidates:
+            clean_cand = cand.strip("-")
+            if not self.repo_exists(clean_cand):
+                logger.warning(
+                    "GitHub repo %s/%s already exists and is not owned by this run; "
+                    "disambiguating slug to '%s' to protect existing history.",
+                    self.owner,
+                    slug,
+                    clean_cand,
+                )
+                return clean_cand
+        raise GitHubPublishError(
+            f"Could not find a free GitHub repository slug for '{slug}' under '{self.owner}'."
+        )
+
     def create_or_get_repo(
         self,
         slug: str,

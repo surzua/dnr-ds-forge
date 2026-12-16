@@ -17,6 +17,7 @@ from dnr_ds_forge.agents.base import AgentContext
 from dnr_ds_forge.agents.business_framing import BusinessFramingAgent
 from dnr_ds_forge.agents.ci_guardian import CIGuardianAgent
 from dnr_ds_forge.agents.craft_publisher import SoftwareCraftAndPublisherAgent
+from dnr_ds_forge.agents.data_alignment import evaluate_data_question_alignment
 from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
 from dnr_ds_forge.agents.data_scout import OpenDataScoutAgent
 from dnr_ds_forge.agents.feature_modeler import FeatureAndModelingAgent
@@ -26,6 +27,7 @@ from dnr_ds_forge.config import ForgeSettings
 from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
 from dnr_ds_forge.contracts.pipeline_contracts import (
     CIGuardianArtifact,
+    DataAlignmentDecision,
     DataManifestArtifact,
     DataManifestStatus,
     DeploymentCardArtifact,
@@ -160,6 +162,24 @@ class ForgeEngine:
         self.telegram_gateway = telegram_gateway
         self.notify_telegram = notify_telegram or (telegram_gateway is not None)
 
+    def _allocate_workspace_dir(self, run_id: str, project_slug: str) -> Path:
+        """Allocate an isolated per-run workspace directory `workspaces/<run_id>/<project_slug>`."""
+        return (self.settings.workspaces_dir / run_id / project_slug).resolve()
+
+    def _resolve_workspace_dir(self, checkpoint: RunCheckpoint, project_slug: str) -> Path:
+        """Resolve workspace directory from checkpoint (with backward-compatible legacy fallback)."""
+        if checkpoint.workspace_dir:
+            candidate = Path(checkpoint.workspace_dir).resolve()
+            if candidate.exists():
+                return candidate
+        isolated = self._allocate_workspace_dir(checkpoint.run_id, project_slug)
+        if isolated.exists():
+            return isolated
+        legacy = (self.settings.workspaces_dir / project_slug).resolve()
+        if legacy.exists():
+            return legacy
+        return isolated
+
     def run(
         self,
         *,
@@ -245,6 +265,7 @@ class ForgeEngine:
                 candidates=candidates,
                 window_start_utc=window_start,
                 window_end_utc=window_end,
+                enable_source_probe=(not dry_run and self.open_data_toolkit is None),
             )
 
             min_score = self.settings.forge.triage.min_composite_score
@@ -298,7 +319,10 @@ class ForgeEngine:
                 )
 
                 checkpoint.project_slug = problem_spec.project_slug
-                workspace_dir = (self.settings.workspaces_dir / problem_spec.project_slug).resolve()
+                workspace_dir = self._allocate_workspace_dir(
+                    checkpoint.run_id, problem_spec.project_slug
+                )
+                checkpoint.workspace_dir = str(workspace_dir)
                 checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
                 checkpoint.current_phase = PipelinePhase.DATA_SCOUT
                 checkpoint.save_atomic(checkpoint_path)
@@ -324,6 +348,20 @@ class ForgeEngine:
                 )
 
                 if data_manifest.status == DataManifestStatus.READY:
+                    problem_spec, data_manifest, framing_path, manifest_path = (
+                        self._apply_gate_25_alignment(
+                            ctx=ctx,
+                            workspace_dir=workspace_dir,
+                            problem_spec=problem_spec,
+                            data_manifest=data_manifest,
+                            framing_path=framing_path,
+                            manifest_path=manifest_path,
+                            dnr_entry=selected_entry,
+                        )
+                    )
+
+                if data_manifest.status == DataManifestStatus.READY:
+                    checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
                     checkpoint.mark_phase_completed(
                         PipelinePhase.DATA_SCOUT, artifact_path=manifest_path
                     )
@@ -561,7 +599,10 @@ class ForgeEngine:
         framing_agent = BusinessFramingAgent(ctx)
         problem_spec, framing_path = framing_agent.run(entry=next_entry, triaged=next_triaged)
         checkpoint.project_slug = problem_spec.project_slug
-        workspace_dir = (self.settings.workspaces_dir / problem_spec.project_slug).resolve()
+        workspace_dir = self._allocate_workspace_dir(
+            checkpoint.run_id, problem_spec.project_slug
+        )
+        checkpoint.workspace_dir = str(workspace_dir)
         checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
         checkpoint.current_phase = PipelinePhase.DATA_SCOUT
         checkpoint.save_atomic(checkpoint_path)
@@ -585,6 +626,19 @@ class ForgeEngine:
             workspace_dir=workspace_dir,
             toolkit=self.open_data_toolkit,
         )
+        if data_manifest.status == DataManifestStatus.READY:
+            problem_spec, data_manifest, framing_path, manifest_path = (
+                self._apply_gate_25_alignment(
+                    ctx=ctx,
+                    workspace_dir=workspace_dir,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    framing_path=framing_path,
+                    manifest_path=manifest_path,
+                    dnr_entry=next_entry,
+                )
+            )
+            checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
         if data_manifest.status != DataManifestStatus.READY:
             checkpoint.status = (
                 RunStatus.WAITING_HUMAN_INPUT
@@ -711,6 +765,64 @@ class ForgeEngine:
             validation_card=validation_card,
             deployment_card=deployment_card,
         )
+
+    def _apply_gate_25_alignment(
+        self,
+        *,
+        ctx: AgentContext,
+        workspace_dir: Path,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        framing_path: Path,
+        manifest_path: Path,
+        dnr_entry: DNRHistoryEntry | None = None,
+    ) -> tuple[ProblemSpecArtifact, DataManifestArtifact, Path, Path]:
+        """Gate 2.5: Audit data-to-question alignment; reframe spec or mark UNVIABLE if mismatched."""
+        alignment = evaluate_data_question_alignment(
+            workspace_dir=workspace_dir,
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            dnr_entry=dnr_entry,
+        )
+        logger.info(
+            "Gate 2.5 alignment for '%s': decision=%s grain=%s chile_rows=%d latest_year=%s",
+            problem_spec.project_slug,
+            alignment.decision.value,
+            alignment.detected_grain.value,
+            alignment.chile_row_count,
+            alignment.chile_latest_year,
+        )
+
+        updated_spec = problem_spec
+        updated_framing_path = framing_path
+        updated_manifest = data_manifest.model_copy(update={"alignment_report": alignment})
+
+        if alignment.decision == DataAlignmentDecision.UNVIABLE_DOMAIN_MISMATCH:
+            reason_text = "; ".join(alignment.reasons)
+            updated_manifest = updated_manifest.model_copy(
+                update={
+                    "status": DataManifestStatus.UNVIABLE,
+                    "notes": f"[Gate 2.5 UNVIABLE_DOMAIN_MISMATCH] {reason_text} | {data_manifest.notes}".strip(),
+                }
+            )
+        elif alignment.decision == DataAlignmentDecision.REFRAME_AS_BENCHMARK:
+            framing_agent = BusinessFramingAgent(ctx)
+            updated_spec, updated_framing_path = framing_agent.reframe_from_verified_data(
+                problem_spec=problem_spec,
+                data_manifest=updated_manifest,
+                alignment_report=alignment,
+            )
+            alignment = alignment.model_copy(update={"reframed": True})
+            updated_manifest = updated_manifest.model_copy(update={"alignment_report": alignment})
+
+        # Persist updated manifest in both run artifacts and workspace
+        manifest_json = updated_manifest.model_dump_json(indent=2)
+        manifest_path.write_text(manifest_json, encoding="utf-8")
+        ws_manifest = workspace_dir / "data" / "02_data_manifest.json"
+        if ws_manifest.parent.exists():
+            ws_manifest.write_text(manifest_json, encoding="utf-8")
+
+        return updated_spec, updated_manifest, updated_framing_path, manifest_path
 
     def _run_modeling_and_validation(
         self,
@@ -917,7 +1029,8 @@ class ForgeEngine:
                 f"Cannot resume run '{checkpoint.run_id}': missing 01_problem_spec.json."
             )
 
-        workspace_dir = (self.settings.workspaces_dir / problem_spec.project_slug).resolve()
+        workspace_dir = self._resolve_workspace_dir(checkpoint, problem_spec.project_slug)
+        checkpoint.workspace_dir = str(workspace_dir)
         checkpoint.status = RunStatus.RUNNING
         checkpoint.last_error = None
         checkpoint.save_atomic(checkpoint_path)
@@ -1317,7 +1430,7 @@ class ForgeEngine:
             )
 
         slug = deployment_card.project_slug
-        workspace_dir = (self.settings.workspaces_dir / slug).resolve()
+        workspace_dir = self._resolve_workspace_dir(checkpoint, slug)
 
         # Idempotent fast-path if already completed
         if checkpoint.status == RunStatus.COMPLETED:
@@ -1359,6 +1472,19 @@ class ForgeEngine:
             if app_dir.is_dir():
                 prod_info = vc.promote_to_production(app_dir, project_name=slug)
                 public_app_url = prod_info.url
+                # Remove ephemeral preview project once canonical production is live
+                if (
+                    deployment_card.preview_vercel_project
+                    and deployment_card.preview_vercel_project != slug
+                ):
+                    try:
+                        vc.delete_project(deployment_card.preview_vercel_project)
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-fatal: failed to delete ephemeral Vercel preview '%s': %s",
+                            deployment_card.preview_vercel_project,
+                            exc,
+                        )
             else:
                 public_app_url = deployment_card.preview_app_url
 
@@ -1480,6 +1606,40 @@ class ForgeEngine:
             gh = self.github_manager or self._build_github_manager()
             gh.delete_repo(checkpoint.project_slug)
 
+        # Clean up any preview deployments (Vercel ephemeral project / HF Space) so discarded runs stay private
+        _, _, _, _, _, _, deployment_card = self._load_run_artifacts(run_dir / "artifacts")
+        if deployment_card is not None:
+            if deployment_card.target_platform == "vercel":
+                vercel_target = deployment_card.preview_vercel_project or (
+                    deployment_card.project_slug if deployment_card.preview_app_url else None
+                )
+                if vercel_target and (
+                    self.vercel_deployer is not None or self.settings.vercel_token
+                ):
+                    try:
+                        vc = self.vercel_deployer or self._build_vercel_deployer()
+                        vc.delete_project(vercel_target)
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-fatal: failed to delete Vercel preview '%s' on discard: %s",
+                            vercel_target,
+                            exc,
+                        )
+            elif (
+                deployment_card.target_platform == "hf_spaces"
+                and deployment_card.preview_app_url
+                and (self.hf_deployer is not None or self.settings.hf_token)
+            ):
+                try:
+                    hf = self.hf_deployer or self._build_hf_deployer()
+                    hf.delete_space(deployment_card.project_slug)
+                except Exception as exc:
+                    logger.warning(
+                        "Non-fatal: failed to delete HF Space '%s' on discard: %s",
+                        deployment_card.project_slug,
+                        exc,
+                    )
+
         checkpoint.status = RunStatus.DISCARDED
         checkpoint.pending_human_prompt = None
         checkpoint.save_atomic(checkpoint_path)
@@ -1503,7 +1663,7 @@ class ForgeEngine:
             )
 
         slug = deployment_card.project_slug
-        workspace_dir = (self.settings.workspaces_dir / slug).resolve()
+        workspace_dir = self._resolve_workspace_dir(checkpoint, slug)
         if not workspace_dir.is_dir():
             raise FileNotFoundError(f"Workspace directory not found: {workspace_dir}")
 

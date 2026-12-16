@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import json
 import math
+import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,6 +40,123 @@ from dnr_ds_forge.sandbox.quality_gates import (
     _find_ruff_executable,
     run_all_quality_gates,
 )
+
+IMPORT_TO_PYPI_SPEC: dict[str, str] = {
+    "altair": "altair>=5.4.0",
+    "bs4": "beautifulsoup4>=4.12.0",
+    "catboost": "catboost>=1.2.5",
+    "chardet": "chardet>=5.2.0",
+    "dateutil": "python-dateutil>=2.9.0",
+    "duckdb": "duckdb>=1.1.0",
+    "fastparquet": "fastparquet>=2024.5.0",
+    "geopandas": "geopandas>=1.0.0",
+    "holidays": "holidays>=0.58",
+    "httpx": "httpx>=0.27.0",
+    "joblib": "joblib>=1.4.0",
+    "lightgbm": "lightgbm>=4.5.0",
+    "lxml": "lxml>=5.3.0",
+    "matplotlib": "matplotlib>=3.9.0",
+    "networkx": "networkx>=3.3",
+    "numpy": "numpy>=1.26.0",
+    "openpyxl": "openpyxl>=3.1.0",
+    "optuna": "optuna>=4.0.0",
+    "pandas": "pandas>=2.2.0",
+    "plotly": "plotly>=5.24.0",
+    "pmdarima": "pmdarima>=2.0.4",
+    "polars": "polars>=1.7.0",
+    "prophet": "prophet>=1.1.6",
+    "pyarrow": "pyarrow>=17.0.0",
+    "pycountry": "pycountry>=24.6.1",
+    "pydantic": "pydantic>=2.9.0",
+    "pytz": "pytz>=2024.1",
+    "requests": "requests>=2.32.0",
+    "scipy": "scipy>=1.13.0",
+    "seaborn": "seaborn>=0.13.0",
+    "shap": "shap>=0.46.0",
+    "shapely": "shapely>=2.0.6",
+    "sklearn": "scikit-learn>=1.5.0",
+    "skopt": "scikit-optimize>=0.10.2",
+    "statsmodels": "statsmodels>=0.14.0",
+    "streamlit": "streamlit>=1.39.0",
+    "tabulate": "tabulate>=0.9.0",
+    "tqdm": "tqdm>=4.66.0",
+    "unidecode": "Unidecode>=1.3.8",
+    "xgboost": "xgboost>=2.1.0",
+    "xlrd": "xlrd>=2.0.1",
+    "yaml": "pyyaml>=6.0.0",
+}
+
+
+def _detect_third_party_dependencies(
+    workspace_dir: Path | None,
+    *,
+    target_platform: Literal["hf_spaces", "vercel"],
+) -> list[str]:
+    """Scan `src/` and `app/` AST imports so generated `pyproject.toml` never misses LightGBM/SHAP/etc."""
+    base_deps: list[str] = [
+        "pandas>=2.2.0",
+        "numpy>=1.26.0",
+        "openpyxl>=3.1.0",
+        "httpx>=0.27.0",
+        "scikit-learn>=1.5.0",
+        "scipy>=1.13.0",
+        "statsmodels>=0.14.0",
+        "joblib>=1.4.0",
+    ]
+    if target_platform == "hf_spaces":
+        base_deps.append("streamlit>=1.39.0")
+
+    if workspace_dir is None or not workspace_dir.exists():
+        return base_deps
+
+    existing_pkg_names = {re.split(r"[<>=!~]", d)[0].strip().lower() for d in base_deps}
+    stdlib_names = set(sys.stdlib_module_names) | {"src", "app", "tests", "__future__"}
+    detected_imports: set[str] = set()
+
+    for subdir in ("src", "app"):
+        folder = workspace_dir / subdir
+        if not folder.is_dir():
+            continue
+        for py_file in sorted(folder.rglob("*.py")):
+            try:
+                tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0].strip()
+                        if top and top not in stdlib_names:
+                            detected_imports.add(top)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".")[0].strip()
+                    if top and top not in stdlib_names:
+                        detected_imports.add(top)
+
+    for mod in sorted(detected_imports):
+        spec = IMPORT_TO_PYPI_SPEC.get(mod) or IMPORT_TO_PYPI_SPEC.get(mod.lower())
+        if not spec:
+            continue
+        pkg_name = re.split(r"[<>=!~]", spec)[0].strip().lower()
+        if pkg_name not in existing_pkg_names:
+            base_deps.append(spec)
+            existing_pkg_names.add(pkg_name)
+
+    return base_deps
+
+
+def _sanitize_toml_single_line(text: str, *, max_len: int = 180) -> str:
+    """Collapse newlines/tabs and escape quotes/backslashes for safe TOML double-quoted strings."""
+    one_line = " ".join((text or "").split())
+    safe = one_line.replace("\\", "\\\\").replace('"', "'")
+    return safe[:max_len].strip()
+
+
+def _ephemeral_vercel_preview_name(project_slug: str, run_id: str) -> str:
+    """Create a non-canonical Vercel preview project name so `<slug>.vercel.app` is reserved for /approve."""
+    clean_slug = re.sub(r"[^a-z0-9-]+", "-", project_slug.lower()).strip("-")[:36].rstrip("-")
+    short_run = re.sub(r"[^a-z0-9]+", "", run_id.lower())[-6:] or "prv"
+    return f"prv-{clean_slug}-{short_run}"
 
 
 class QualityGateFailureError(RuntimeError):
@@ -574,19 +694,42 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                 browser_audit_override=ux_browser_audit_override,
             )
 
-        # 5. Private-first publishing (GitHub private repo + HF Spaces / Vercel preview)
+        # 5. Private-first publishing (GitHub private repo + HF Spaces / ephemeral noindex Vercel preview)
         private_github_url: str | None = None
         preview_app_url: str | None = None
+        preview_vercel_project: str | None = None
         ci_report: CIGuardianArtifact | None = None
 
         if not dry_run:
             gh_mgr = github_manager or self._build_github_manager()
+            unique_slug = gh_mgr.resolve_unique_slug(
+                problem_spec.project_slug,
+                owned_slug=self.ctx.checkpoint.owned_github_slug,
+                run_id=self.ctx.run_id,
+            )
+            if unique_slug != problem_spec.project_slug:
+                problem_spec = problem_spec.model_copy(update={"project_slug": unique_slug})
+                self.ctx.checkpoint.project_slug = unique_slug
+                self._render_repository_blueprint(
+                    workspace_dir=ws,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    eda_report=eda_report,
+                    modeling_result=modeling_result,
+                    validation_card=validation_card,
+                    editorial=editorial,
+                    target_platform=target_platform,
+                    github_url=None,
+                    app_url=None,
+                )
+
             repo_info = gh_mgr.create_or_get_repo(
                 problem_spec.project_slug,
                 description=editorial.executive_tagline,
                 private=True,
                 topics=editorial.github_topics,
             )
+            self.ctx.checkpoint.owned_github_slug = problem_spec.project_slug
             private_github_url = repo_info.html_url
 
             if target_platform == "hf_spaces":
@@ -630,17 +773,23 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                     if not report.all_passed:
                         raise QualityGateFailureError(report) from exc
                     vc = vercel_deployer or self._build_vercel_deployer()
+                    preview_vercel_project = _ephemeral_vercel_preview_name(
+                        problem_spec.project_slug, self.ctx.run_id
+                    )
                     deploy_info = vc.deploy_directory(
                         ws / "app",
-                        project_name=problem_spec.project_slug,
+                        project_name=preview_vercel_project,
                         target="preview",
                     )
                     preview_app_url = deploy_info.url
             else:
                 vc = vercel_deployer or self._build_vercel_deployer()
+                preview_vercel_project = _ephemeral_vercel_preview_name(
+                    problem_spec.project_slug, self.ctx.run_id
+                )
                 deploy_info = vc.deploy_directory(
                     ws / "app",
-                    project_name=problem_spec.project_slug,
+                    project_name=preview_vercel_project,
                     target="preview",
                 )
                 preview_app_url = deploy_info.url
@@ -711,6 +860,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             target_platform=target_platform,
             private_github_url=private_github_url,
             preview_app_url=preview_app_url,
+            preview_vercel_project=preview_vercel_project,
             quality_gates=report.gates,
             ux_review_passed=(
                 ux_review.decision == UXReviewDecision.APPROVE_UX if ux_review else None
@@ -895,6 +1045,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         target_platform: Literal["hf_spaces", "vercel"],
         github_url: str | None,
         app_url: str | None,
+        workspace_dir: Path | None = None,
     ) -> dict[str, Any]:
         primary_metric_name = (
             modeling_result.comparisons[0].primary_metric_name
@@ -927,18 +1078,10 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             }
             for vf in data_manifest.verified_files
         ]
-        runtime_deps = [
-            "pandas>=2.2.0",
-            "numpy>=1.26.0",
-            "openpyxl>=3.1.0",
-            "httpx>=0.27.0",
-            "scikit-learn>=1.5.0",
-            "scipy>=1.13.0",
-            "statsmodels>=0.14.0",
-            "joblib>=1.4.0",
-        ]
-        if target_platform == "hf_spaces":
-            runtime_deps.append("streamlit>=1.39.0")
+        runtime_deps = _detect_third_party_dependencies(
+            workspace_dir,
+            target_platform=target_platform,
+        )
 
         ruff_targets = "src app tests" if target_platform == "hf_spaces" else "src tests"
         ruff_src_list = (
@@ -948,7 +1091,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         return {
             "project_slug": problem_spec.project_slug,
             "title": problem_spec.title,
-            "short_description": editorial.executive_tagline.replace('"', "'")[:180],
+            "short_description": _sanitize_toml_single_line(editorial.executive_tagline, max_len=180),
             "executive_tagline": editorial.executive_tagline,
             "executive_question": problem_spec.executive_question,
             "community_value_proposition": problem_spec.community_value_proposition,
@@ -1024,6 +1167,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             target_platform=target_platform,
             github_url=github_url,
             app_url=app_url,
+            workspace_dir=workspace_dir,
         )
 
         # Always normalize data/02_data_manifest.json to portable relative POSIX paths
@@ -1172,6 +1316,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             target_platform=target_platform,
             github_url=github_url,
             app_url=app_url,
+            workspace_dir=workspace_dir,
         )
         (workspace_dir / "README.md").write_text(
             env.get_template("README.md.j2").render(**tpl_ctx), encoding="utf-8"

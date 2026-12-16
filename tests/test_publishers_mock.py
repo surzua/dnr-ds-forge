@@ -524,8 +524,10 @@ def test_hf_spaces_deployer_creates_private_space_commits_ndjson_and_publishes(t
     (ws / "app" / "Dockerfile").write_text("FROM python:3.11-slim\n", encoding="utf-8")
     (ws / "README.md").write_text("# My Space\nBody text.\n", encoding="utf-8")
     (ws / "data" / "processed" / "dataset_clean.csv").write_text("a,b\n1,2\n", encoding="utf-8")
-    # These must be excluded from HF NDJSON commit:
+    # Small models/*.joblib (<= 10 MB) MUST be included so HF Docker Spaces can load best_model.joblib,
+    # whereas arbitrary .pkl / data/raw / .env MUST be excluded from HF NDJSON commit:
     (ws / "models" / "best_model.joblib").write_bytes(b"\x80binary")
+    (ws / "models" / "scratch.pkl").write_bytes(b"\x80pickle")
     (ws / "data" / "raw" / "raw.csv").write_text("a,b\n1,2\n", encoding="utf-8")
     (ws / ".env").write_text("HF_TOKEN=hf_shouldneverupload\n", encoding="utf-8")
 
@@ -557,7 +559,7 @@ def test_hf_spaces_deployer_creates_private_space_commits_ndjson_and_publishes(t
     assert create_route.called
     assert commit_route.called
 
-    # Inspect NDJSON payload: Dockerfile + README.md with YAML frontmatter included; .joblib/.env/raw excluded
+    # Inspect NDJSON payload: Dockerfile + README.md + models/*.joblib included; .pkl/.env/raw excluded
     ndjson_lines = commit_route.calls[0].request.content.decode("utf-8").splitlines()
     file_entries = {
         json.loads(line)["value"]["path"]: json.loads(line)["value"]["content"]
@@ -566,7 +568,8 @@ def test_hf_spaces_deployer_creates_private_space_commits_ndjson_and_publishes(t
     assert "Dockerfile" in file_entries
     assert "app/main.py" in file_entries
     assert "README.md" in file_entries
-    assert "models/best_model.joblib" not in file_entries
+    assert "models/best_model.joblib" in file_entries
+    assert "models/scratch.pkl" not in file_entries
     assert "data/raw/raw.csv" not in file_entries
     assert ".env" not in file_entries
     decoded_readme = base64.b64decode(file_entries["README.md"]).decode("utf-8")

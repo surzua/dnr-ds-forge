@@ -65,6 +65,8 @@ class RunCheckpoint(BaseModel):
 
     active_dnr_id: str | None = None
     project_slug: str | None = None
+    workspace_dir: str | None = None
+    owned_github_slug: str | None = None
     fallback_dnr_ids: list[str] = Field(default_factory=list)
     skipped_dnr_ids: list[str] = Field(default_factory=list)
 

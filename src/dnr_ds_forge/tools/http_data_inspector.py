@@ -5,9 +5,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import re
+import socket
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import UTC, datetime
@@ -68,6 +70,79 @@ AUTH_WALL_SIGNATURES = (
 )
 
 TABULAR_EXTENSIONS = {".csv", ".tsv", ".txt", ".json", ".geojson", ".xlsx", ".parquet"}
+MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB cap to mitigate zip bombs
+
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata",
+        "169.254.169.254",
+        "0.0.0.0",
+    }
+)
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_public_url(url: str, *, resolve_dns: bool = True) -> None:
+    """Reject non-HTTP(S) schemes, loopback/RFC1918/link-local/metadata SSRF targets."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise DataDownloadError(
+            f"Refusing non-HTTP(S) URL scheme '{parsed.scheme}': {url}",
+            url=url,
+        )
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise DataDownloadError(f"URL has no valid hostname: {url}", url=url)
+    if (
+        hostname in _BLOCKED_HOSTNAMES
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
+        raise DataDownloadError(
+            f"Refusing private/internal SSRF target hostname '{hostname}': {url}",
+            url=url,
+        )
+    try:
+        ip_literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if _is_forbidden_ip(ip_literal):
+            raise DataDownloadError(
+                f"Refusing private/loopback/link-local IP address '{hostname}': {url}",
+                url=url,
+            )
+        return
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+        except OSError:
+            return
+        for info in infos:
+            addr_str = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            if _is_forbidden_ip(resolved_ip):
+                raise DataDownloadError(
+                    f"Refusing URL whose DNS resolves to private/internal IP ({addr_str}): {url}",
+                    url=url,
+                )
 
 
 class DataDownloadError(RuntimeError):
@@ -523,8 +598,13 @@ def _infer_filename(url: str, content_type: str | None, filename_hint: str | Non
     return base
 
 
-def _maybe_extract_tabular_from_zip(zip_path: Path, dest_dir: Path) -> Path:
-    """If a downloaded zip contains a tabular dataset, extract the largest one and return it."""
+def _maybe_extract_tabular_from_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    max_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
+) -> Path:
+    """Extract tabular files from a ZIP archive with zip-bomb protection and return the primary one."""
     with zipfile.ZipFile(zip_path, "r") as zf:
         candidates = [
             info
@@ -536,10 +616,27 @@ def _maybe_extract_tabular_from_zip(zip_path: Path, dest_dir: Path) -> Path:
         if not candidates:
             raise ValueError("ZIP archive contains no supported tabular files (csv/tsv/json/xlsx)")
         best = max(candidates, key=lambda item: item.file_size)
+        if best.file_size > max_uncompressed_bytes:
+            raise ValueError(
+                f"ZIP member '{best.filename}' declares {best.file_size} uncompressed bytes "
+                f"(exceeds limit {max_uncompressed_bytes})"
+            )
         safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(best.filename).name)
         extracted_path = dest_dir / safe_name
+        written = 0
         with zf.open(best, "r") as src, extracted_path.open("wb") as dst:
-            dst.write(src.read())
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_uncompressed_bytes:
+                    dst.close()
+                    extracted_path.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"ZIP member '{best.filename}' exceeded uncompressed cap ({max_uncompressed_bytes} bytes)"
+                    )
+                dst.write(chunk)
         return extracted_path
 
 
@@ -557,6 +654,8 @@ def download_and_verify_dataset(
     client: httpx.Client | None = None,
 ) -> VerifiedDataFile:
     """Download a real open-data file, reject HTML/WAF/auth walls, verify schema and SHA-256."""
+    # SSRF guard: block private/loopback/link-local/metadata targets (skip DNS lookup when a test client is injected)
+    validate_public_url(url, resolve_dns=(client is None))
     dest_dir.mkdir(parents=True, exist_ok=True)
     req_headers = {"User-Agent": DEFAULT_USER_AGENT}
     if headers:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,111 @@ from collections.abc import Sequence
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# Strict allowlist of host environment variables passed into workspace subprocesses.
+# Prevents `.env` secrets (GITHUB_PAT, VERCEL_TOKEN, HF_TOKEN, TELEGRAM_BOT_TOKEN,
+# *_API_KEYS) from leaking to LLM-generated scripts.
+SANDBOX_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "MPLCONFIGDIR",
+    "PYTHONIOENCODING",
+    "UV_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+)
+
+# Curated allowlist of safe PyPI DS package names accepted from LLM `extra_packages`.
+ALLOWED_EXTRA_DS_PACKAGES: frozenset[str] = frozenset(
+    {
+        "altair",
+        "beautifulsoup4",
+        "catboost",
+        "chardet",
+        "charset-normalizer",
+        "duckdb",
+        "fastparquet",
+        "geopandas",
+        "holidays",
+        "httpx",
+        "joblib",
+        "lightgbm",
+        "lxml",
+        "matplotlib",
+        "networkx",
+        "numpy",
+        "openpyxl",
+        "optuna",
+        "pandas",
+        "plotly",
+        "pmdarima",
+        "polars",
+        "prophet",
+        "pyarrow",
+        "pycountry",
+        "pydantic",
+        "python-dateutil",
+        "pytz",
+        "pyyaml",
+        "requests",
+        "scikit-learn",
+        "scikit-optimize",
+        "scipy",
+        "seaborn",
+        "shap",
+        "shapely",
+        "statsmodels",
+        "streamlit",
+        "tabulate",
+        "tqdm",
+        "unidecode",
+        "xgboost",
+        "xlrd",
+    }
+)
+
+_SAFE_PKG_SPEC_RE = re.compile(
+    r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?P<spec>(?:[<>=!~]=?)[0-9][A-Za-z0-9.*,-]*)?$"
+)
+
+
+def sanitize_extra_packages(packages: Sequence[str] | None) -> list[str]:
+    """Filter LLM-requested pip specs against `ALLOWED_EXTRA_DS_PACKAGES` (blocks URLs/flags)."""
+    if not packages:
+        return []
+    safe: list[str] = []
+    seen: set[str] = set()
+    for raw in packages:
+        item = (raw or "").strip()
+        if not item or item.startswith("-") or "@" in item or "://" in item or "/" in item:
+            logger.warning("Rejected unsafe extra_package spec from LLM: %r", raw)
+            continue
+        match = _SAFE_PKG_SPEC_RE.match(item)
+        if not match:
+            logger.warning("Rejected malformed extra_package spec from LLM: %r", raw)
+            continue
+        normalized_name = match.group("name").lower().replace("_", "-")
+        if normalized_name not in ALLOWED_EXTRA_DS_PACKAGES:
+            logger.warning("Rejected non-allowlisted extra_package from LLM: %r", raw)
+            continue
+        if normalized_name not in seen:
+            seen.add(normalized_name)
+            safe.append(item)
+    return safe
 
 DEFAULT_BASE_DS_PACKAGES: tuple[str, ...] = (
     "pandas>=2.2.0",
@@ -310,18 +416,25 @@ class WorkspaceVenvManager:
         return proc.returncode == 0
 
     def build_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
-        """Build an isolated subprocess environment pinned to this workspace `.venv`."""
-        env = dict(os.environ)
+        """Build an isolated subprocess environment pinned to this workspace `.venv`.
+
+        Only allowlisted system variables are inherited from `os.environ`, ensuring
+        host secrets (GitHub/Vercel/HF/Telegram/LLM keys) are never exposed to
+        LLM-generated scripts or tests running inside the workspace.
+        """
+        env: dict[str, str] = {}
+        for key in SANDBOX_ENV_ALLOWLIST:
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
         env["VIRTUAL_ENV"] = str(self.venv_dir)
         existing_path = env.get("PATH", "")
-        env["PATH"] = f"{self.bin_dir}{os.pathsep}{existing_path}" if existing_path else str(self.bin_dir)
-        existing_py = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = (
-            f"{self.workspace_dir}{os.pathsep}{existing_py}"
-            if existing_py
-            else str(self.workspace_dir)
+        env["PATH"] = (
+            f"{self.bin_dir}{os.pathsep}{existing_path}" if existing_path else str(self.bin_dir)
         )
+        env["PYTHONPATH"] = str(self.workspace_dir)
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         env["MPLBACKEND"] = "Agg"
         env.pop("PYTHONHOME", None)
         if extra_env:

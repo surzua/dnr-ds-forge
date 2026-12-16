@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field
 
 from dnr_ds_forge.agents.base import BaseAgent
@@ -15,6 +17,65 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     TriagedCandidate,
     WeeklyTriageArtifact,
 )
+from dnr_ds_forge.tools.http_data_inspector import DataDownloadError, validate_public_url
+
+
+def probe_candidate_sources(
+    candidates: list[DNRHistoryEntry],
+    *,
+    http_client: httpx.Client | None = None,
+    timeout_seconds: float = 4.0,
+    max_urls_per_candidate: int = 2,
+) -> dict[str, list[dict[str, Any]]]:
+    """Lightweight HTTP HEAD/GET pre-probe of candidate `verification_url`s for Agent 0 triage."""
+    results: dict[str, list[dict[str, Any]]] = {}
+    owns_client = http_client is None
+    client = http_client or httpx.Client(
+        timeout=timeout_seconds,
+        follow_redirects=True,
+        headers={"User-Agent": "dnr-ds-forge/0.1 (Triage Pre-Probe)"},
+    )
+    try:
+        for entry in candidates:
+            probes: list[dict[str, Any]] = []
+            probed_urls: set[str] = set()
+            for ds in entry.data_sources:
+                url = (ds.verification_url or ds.potential_url_or_query or "").strip()
+                if not url.startswith(("http://", "https://")) or url in probed_urls:
+                    continue
+                probed_urls.add(url)
+                try:
+                    validate_public_url(url, resolve_dns=(http_client is None))
+                    resp = client.head(url)
+                    if resp.status_code in {405, 501}:
+                        resp = client.get(url, headers={"Range": "bytes=0-1023"})
+                    probes.append(
+                        {
+                            "source": ds.name,
+                            "url": url,
+                            "http_status": resp.status_code,
+                            "content_type": (resp.headers.get("content-type") or "").split(";")[0].strip(),
+                            "reachable": 200 <= resp.status_code < 400,
+                        }
+                    )
+                except (httpx.HTTPError, DataDownloadError) as exc:
+                    probes.append(
+                        {
+                            "source": ds.name,
+                            "url": url,
+                            "http_status": None,
+                            "reachable": False,
+                            "error": str(exc)[:120],
+                        }
+                    )
+                if len(probes) >= max_urls_per_candidate:
+                    break
+            if probes:
+                results[entry.id] = probes
+    finally:
+        if owns_client:
+            client.close()
+    return results
 
 
 class _LLMTriageResponse(BaseModel):
@@ -60,12 +121,24 @@ class ChiefDSEditor(BaseAgent):
         candidates: list[DNRHistoryEntry],
         window_start_utc: datetime,
         window_end_utc: datetime,
+        enable_source_probe: bool = False,
+        http_client: httpx.Client | None = None,
     ) -> tuple[WeeklyTriageArtifact, Path]:
         if not candidates:
             raise ValueError("ChiefDSEditor received zero candidates to evaluate.")
 
         by_id = {entry.id: entry for entry in candidates}
-        compact_payload = [entry.compact_summary() for entry in candidates]
+        probe_map = (
+            probe_candidate_sources(candidates, http_client=http_client)
+            if enable_source_probe
+            else {}
+        )
+        compact_payload = []
+        for entry in candidates:
+            summary = entry.compact_summary()
+            if entry.id in probe_map:
+                summary["live_source_probes"] = probe_map[entry.id]
+            compact_payload.append(summary)
 
         user_prompt = (
             f"Ventana analizada (UTC): {window_start_utc.isoformat()} a {window_end_utc.isoformat()}.\n"

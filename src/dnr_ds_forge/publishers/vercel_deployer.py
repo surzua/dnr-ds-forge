@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -32,8 +33,32 @@ class VercelDeploymentInfo:
     target: Literal["preview", "production"] = "preview"
 
 
-def _collect_vercel_files(app_dir: Path) -> list[dict[str, str]]:
-    """Collect and base64-encode all static files inside `app/` for Vercel v13 API."""
+def _select_canonical_alias(aliases: list[str], project_name: str) -> str | None:
+    """Pick the cleanest canonical production domain (prefer `<project_name>.vercel.app`)."""
+    cleaned = [str(a).strip() for a in aliases if str(a).strip()]
+    if not cleaned:
+        return None
+    exact_host = f"{project_name.lower()}.vercel.app"
+    for alias in cleaned:
+        host = alias.removeprefix("https://").removeprefix("http://").rstrip("/").lower()
+        if host == exact_host:
+            return alias
+    # Otherwise prefer shortest non-hash alias (avoids user/team-scoped `-surzuab.vercel.app`)
+    cleaned.sort(key=len)
+    return cleaned[0]
+
+
+def _collect_vercel_files(
+    app_dir: Path,
+    *,
+    noindex: bool = False,
+) -> list[dict[str, str]]:
+    """Collect and base64-encode all static files inside `app/` for Vercel v13 API.
+
+    When `noindex=True` (ephemeral pre-approval previews), injects
+    `X-Robots-Tag: noindex, nofollow` into `vercel.json` in memory so crawlers
+    cannot index unapproved previews without mutating the workspace file.
+    """
     root = app_dir.resolve()
     if not root.exists():
         raise VercelPublishError(f"Vercel app directory does not exist: {root}")
@@ -45,10 +70,28 @@ def _collect_vercel_files(app_dir: Path) -> list[dict[str, str]]:
         if path.name.startswith(".") or "__pycache__" in path.parts:
             continue
         rel = path.relative_to(root).as_posix()
+        raw_bytes = path.read_bytes()
+        if noindex and rel == "vercel.json":
+            try:
+                cfg = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(cfg, dict):
+                    headers_list = list(cfg.get("headers") or [])
+                    headers_list.append(
+                        {
+                            "source": "/(.*)",
+                            "headers": [
+                                {"key": "X-Robots-Tag", "value": "noindex, nofollow"}
+                            ],
+                        }
+                    )
+                    cfg["headers"] = headers_list
+                    raw_bytes = json.dumps(cfg, indent=2).encode("utf-8")
+            except Exception:
+                pass
         entries.append(
             {
                 "file": rel,
-                "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                "data": base64.b64encode(raw_bytes).decode("ascii"),
                 "encoding": "base64",
             }
         )
@@ -113,7 +156,7 @@ class VercelDeployer:
         poll_interval_seconds: float = 2.0,
     ) -> VercelDeploymentInfo:
         """Upload `app_dir` via Vercel v13 deployments API and wait until READY."""
-        files = _collect_vercel_files(app_dir)
+        files = _collect_vercel_files(app_dir, noindex=(target == "preview"))
         payload: dict[str, object] = {
             "name": project_name,
             "files": files,
@@ -148,9 +191,9 @@ class VercelDeployer:
                 aliases = polled_aliases
 
         if target == "production" and isinstance(aliases, list) and aliases:
-            first_alias = str(aliases[0]).strip()
-            if first_alias:
-                full_url = first_alias if first_alias.startswith("http") else f"https://{first_alias}"
+            canonical = _select_canonical_alias([str(a) for a in aliases], project_name)
+            if canonical:
+                full_url = canonical if canonical.startswith("http") else f"https://{canonical}"
 
         if ready_state in {"ERROR", "CANCELED"}:
             raise VercelPublishError(
@@ -188,6 +231,18 @@ class VercelDeployer:
             target="production",
             poll_timeout_seconds=poll_timeout_seconds,
         )
+
+    def delete_project(self, project_name_or_id: str) -> None:
+        """Delete a Vercel project (used to remove ephemeral previews on `/approve` or `/discard`)."""
+        clean_id = project_name_or_id.strip()
+        if not clean_id:
+            return
+        resp = self._request("DELETE", f"/v9/projects/{clean_id}")
+        if resp.status_code not in {200, 204, 404}:
+            raise VercelPublishError(
+                f"Vercel DELETE /v9/projects/{clean_id} failed (HTTP {resp.status_code}): "
+                f"{self._redact(resp.text[:400])}"
+            )
 
     def _poll_until_ready(
         self,

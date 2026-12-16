@@ -46,12 +46,13 @@ GUARDARRAÍLES:
 
 SELECT_SYSTEM_PROMPT = """\
 Eres un Senior Data Engineer auditando un catálogo de recursos reales descubiertos por los conectores de datos abiertos.
-Selecciona entre 1 y 4 `candidate_id` EXACTAMENTE del catálogo entregado, ordenados del más relevante y confiable al secundario.
+Selecciona entre 0 y 4 `candidate_id` EXACTAMENTE del catálogo entregado, ordenados del más relevante y confiable al secundario.
 
 REGLAS ESTRICTAS:
 1. Solo puedes elegir `candidate_id` que existan literalmente en `discovered_candidates`. Jamás inventes IDs.
-2. Prioriza recursos tabulares limpios (`CSV`, `JSON`, `XLSX`) con alta relevancia a `executive_question` y `data_requirements`.
-3. Evita recursos redundantes; idealmente selecciona 1 a 3 datasets complementarios que puedan analizarse o cruzarse honestamente.
+2. Prioriza recursos tabulares limpios (`CSV`, `JSON`, `XLSX`) que midan DIRECTAMENTE el fenómeno y la geografía pedidos en `executive_question` y `data_requirements`.
+3. PROHIBIDA LA SUSTITUCIÓN SILENCIOSA DE DOMINIO: si ninguno de los candidatos descubiertos corresponde al fenómeno o geografía real del problema (por ejemplo, residuos o barrios cuando se buscan cortes eléctricos, o datos sin cobertura real de Chile cuando la pregunta es local chilena), devuelve `selected_candidate_ids: []` y explica la desalineación en `selection_notes`. Es mucho mejor declarar un candidato inviable y pasar al siguiente tema de la semana que fabricar un análisis desconectado.
+4. Evita recursos redundantes que exporten exactamente el mismo indicador; idealmente selecciona 1 a 3 datasets complementarios que puedan cruzarse honestamente.
 """
 
 
@@ -72,6 +73,51 @@ class CandidateSelectionPlan(BaseModel):
 
     selected_candidate_ids: list[str] = Field(default_factory=list, max_length=6)
     selection_notes: str = Field(min_length=5)
+
+
+PORTAL_CATALOG_QUOTAS: tuple[tuple[str, int], ...] = (
+    ("dnr_direct_source", 4),
+    ("datos_gob_cl", 6),
+    ("open_meteo_chile", 3),
+    ("sinim_ine_chile", 3),
+    ("cne_chile", 3),
+    ("sinca_chile", 2),
+    ("mindicador_cl", 3),
+    ("owid", 3),
+    ("world_bank", 3),
+    ("hf_datasets", 2),
+)
+
+
+def _build_stratified_catalog(
+    discovered: list[OpenDataCandidate],
+    *,
+    max_items: int = 20,
+) -> list[OpenDataCandidate]:
+    """Sample discovered candidates across portals so CKAN cannot crowd out other connectors."""
+    if len(discovered) <= max_items:
+        return list(discovered)
+
+    by_portal: dict[str, list[OpenDataCandidate]] = {}
+    for cand in discovered:
+        by_portal.setdefault(cand.source_portal, []).append(cand)
+
+    selected: list[OpenDataCandidate] = []
+    seen: set[str] = set()
+    for portal, quota in PORTAL_CATALOG_QUOTAS:
+        for cand in by_portal.get(portal, [])[:quota]:
+            if cand.candidate_id not in seen and len(selected) < max_items:
+                selected.append(cand)
+                seen.add(cand.candidate_id)
+
+    # Fill any remaining slots up to max_items preserving original discovery order
+    for cand in discovered:
+        if len(selected) >= max_items:
+            break
+        if cand.candidate_id not in seen:
+            selected.append(cand)
+            seen.add(cand.candidate_id)
+    return selected
 
 
 def _extract_dnr_direct_urls(entry: DNRHistoryEntry | None) -> list[dict[str, str]]:
@@ -245,11 +291,12 @@ class OpenDataScoutAgent(BaseAgent):
                 direct_urls=direct_urls,
             )
 
-        # 3. Rank and select candidates grounded in discovered catalog
+        # 3. Rank and select candidates grounded in stratified discovered catalog
         ordered_candidates: list[OpenDataCandidate] = []
         selection_notes = search_plan.search_rationale
         if discovered:
             by_id = {c.candidate_id: c for c in discovered}
+            stratified = _build_stratified_catalog(discovered, max_items=20)
             compact_catalog = [
                 {
                     "candidate_id": c.candidate_id,
@@ -259,13 +306,14 @@ class OpenDataScoutAgent(BaseAgent):
                     "organization": c.organization[:80],
                     "description": c.description[:180],
                 }
-                for c in discovered[:20]
+                for c in stratified
             ]
             select_prompt = (
                 "Selecciona los mejores datasets reales del catálogo descubierto para responder a:\n"
                 f"Pregunta ejecutiva: {problem_spec.executive_question}\n"
                 f"Requerimientos: {json.dumps(problem_spec.data_requirements[:5], ensure_ascii=False)}\n\n"
-                f"Catálogo descubierto:\n{json.dumps(compact_catalog, indent=2, ensure_ascii=False)}"
+                f"Catálogo descubierto (estratificado por portal):\n"
+                f"{json.dumps(compact_catalog, indent=2, ensure_ascii=False)}"
             )
             selection, _ = self.call_structured(
                 tier=CapabilityTier.REASONING,
@@ -281,11 +329,8 @@ class OpenDataScoutAgent(BaseAgent):
                 if cid in by_id and cid not in seen_ids:
                     seen_ids.add(cid)
                     ordered_candidates.append(by_id[cid])
-            # Keep remaining discovered candidates as backup if top picks fail download
-            for cand in discovered:
-                if cand.candidate_id not in seen_ids:
-                    seen_ids.add(cand.candidate_id)
-                    ordered_candidates.append(cand)
+            # Deliberately do NOT append unselected backup candidates ("backup roulette" removed):
+            # downloading datasets the LLM rejected produces domain-mismatched "Frankenstein" projects.
 
         # 4. Real download & SHA-256 verification (ZERO synthetic data!)
         verified_files: list[VerifiedDataFile] = []
