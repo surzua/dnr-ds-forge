@@ -310,12 +310,14 @@ class OpenDataScoutAgent(BaseAgent):
                         min_rows=min_rows,
                     )
                 else:
-                    slug_base = re.sub(r"[^a-zA-Z0-9]+", "_", cand.candidate_id).strip("_")[:40]
-                    url_hash = hashlib.sha256(cand.download_url.encode("utf-8")).hexdigest()[:6]
-                    slug_hint = f"{slug_base}_{url_hash}" if slug_base else f"dataset_{url_hash}"
+                    slug_base = re.sub(r"[^a-zA-Z0-9]+", "_", cand.candidate_id).strip("_")[:48]
                     ext = f".{cand.format_hint.lower()}" if cand.format_hint else ".csv"
                     if ext not in {".csv", ".tsv", ".json", ".geojson", ".xlsx", ".zip", ".parquet"}:
                         ext = ".csv"
+                    candidate_filename = f"{slug_base}{ext}" if slug_base else f"dataset_{idx}{ext}"
+                    if (raw_dir / candidate_filename).exists():
+                        url_hash = hashlib.sha256(cand.download_url.encode("utf-8")).hexdigest()[:6]
+                        candidate_filename = f"{slug_base[:40]}_{url_hash}{ext}"
                     vf = download_and_verify_dataset(
                         url=cand.download_url,
                         dest_dir=raw_dir,
@@ -323,7 +325,7 @@ class OpenDataScoutAgent(BaseAgent):
                         license_name=cand.license,
                         min_rows=min_rows,
                         max_size_mb=max_size_mb,
-                        filename_hint=f"{slug_hint}{ext}",
+                        filename_hint=candidate_filename,
                         client=http_client,
                     )
                 verified_files.append(vf)
