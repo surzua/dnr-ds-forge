@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from dnr_ds_forge.agents.ux_reviewer import _serve_local_app, audit_url_with_browser
 from dnr_ds_forge.config import CapabilityTier, load_settings
 from dnr_ds_forge.contracts.run_state import PipelinePhase
 from dnr_ds_forge.llm.discovery import ModelDiscoveryService
@@ -323,6 +324,83 @@ def check_gates_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("audit-ux")
+def audit_ux_cmd(
+    workspace: Path | None = typer.Option(
+        None,
+        "--workspace",
+        help="Path to a local generated workspace to serve and audit in headless Chrome.",
+    ),
+    url: str | None = typer.Option(
+        None,
+        "--url",
+        help="Live deployed URL to audit directly in headless Chrome (Desktop 1440px + Mobile 390px).",
+    ),
+    platform: str = typer.Option(
+        "vercel",
+        "--platform",
+        help="Local workspace platform when using --workspace (`vercel` or `hf_spaces`).",
+    ),
+    screenshots_dir: Path | None = typer.Option(
+        None,
+        "--screenshots-dir",
+        help="Optional directory to save Desktop & Mobile PNG screenshots.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run Agent 7's deterministic headless-Chrome UX audit on a local workspace or live URL."""
+    _configure_logging(verbose)
+    if not workspace and not url:
+        console.print("[red]Provide either --workspace <path> or --url <https://...>.[/red]")
+        raise typer.Exit(code=2)
+    if platform not in {"hf_spaces", "vercel"}:
+        console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
+        raise typer.Exit(code=2)
+
+    if url:
+        audit = audit_url_with_browser(url, screenshots_dir=screenshots_dir)
+    else:
+        assert workspace is not None
+        with _serve_local_app(workspace, platform) as local_url:  # type: ignore[arg-type]
+            audit = audit_url_with_browser(local_url, screenshots_dir=screenshots_dir)
+
+    table = Table(title=f"Agent 7 — Deterministic UX Audit ({audit.audited_url})")
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Value")
+    table.add_row(
+        "Deterministic UX Gate",
+        "[green]PASS[/green]" if audit.deterministic_passed else "[red]FAIL[/red]",
+    )
+    table.add_row("JS Console Errors", str(audit.console_error_count))
+    table.add_row("Failed Network Requests", str(audit.failed_request_count))
+    table.add_row("Layout / Text Overlaps", str(audit.overlap_count))
+    table.add_row(
+        "Horizontal Overflow",
+        ", ".join(audit.horizontal_overflow_viewports) or "None",
+    )
+    table.add_row(
+        "Raw snake_case Leaks",
+        ", ".join(audit.raw_identifier_leaks) or "None",
+    )
+    if audit.screenshot_paths:
+        table.add_row("Screenshots", "\n".join(str(p) for p in audit.screenshot_paths))
+    console.print(table)
+
+    if audit.findings:
+        ft = Table(title="UX Findings")
+        ft.add_column("Severity")
+        ft.add_column("Viewport")
+        ft.add_column("Code", style="bold")
+        ft.add_column("Message")
+        for f in audit.findings:
+            sev = "[red]CRITICAL[/red]" if f.severity == "critical" else "[yellow]WARNING[/yellow]"
+            ft.add_row(sev, f.viewport, f.code, f.message)
+        console.print(ft)
+
+    if not audit.deterministic_passed:
+        raise typer.Exit(code=1)
+
+
 def _render_data_manifest(manifest) -> None:
     table = Table(title=f"Phase 2 — Open Data Scout (status={manifest.status.value})")
     table.add_column("File", style="bold cyan")
@@ -452,6 +530,12 @@ def _render_deployment_card(card, workspace_dir: Path | None) -> None:
         f"[bold]Target Platform:[/bold] {card.target_platform}",
         f"[bold]Private GitHub Repo:[/bold] {card.private_github_url or '(dry-run — not pushed)'}",
         f"[bold]Preview App URL:[/bold] {card.preview_app_url or '(dry-run — not deployed)'}",
+        "[bold]UX Visual Review (Agent 7):[/bold] "
+        + (
+            f"{'PASS' if card.ux_review_passed else 'REVISE'} (score={card.ux_score}/10)"
+            if card.ux_review_passed is not None
+            else "(skipped)"
+        ),
         f"[bold]Launch Kit:[/bold] {(workspace_dir / card.launch_kit_path) if workspace_dir else card.launch_kit_path}",
     ]
     console.print(

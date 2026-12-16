@@ -13,6 +13,7 @@ from jinja2 import Environment, FileSystemLoader
 from pydantic import BaseModel, Field
 
 from dnr_ds_forge.agents.base import BaseAgent
+from dnr_ds_forge.agents.ux_reviewer import BrowserUXAuditResult, UXVisualReviewerAgent
 from dnr_ds_forge.config import CapabilityTier
 from dnr_ds_forge.contracts.pipeline_contracts import (
     DataManifestArtifact,
@@ -21,6 +22,8 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     ModelingResultArtifact,
     ProblemSpecArtifact,
     ReviewerDecision,
+    UXReviewArtifact,
+    UXReviewDecision,
     ValidationCardArtifact,
 )
 from dnr_ds_forge.publishers.github_manager import GitHubRepoManager
@@ -51,7 +54,8 @@ Eres un Staff Data Scientist & Developer Advocate preparando un proyecto real de
 TU MISIÓN:
 1. Redactar un tagline ejecutivo conciso (`executive_tagline`) y un hallazgo principal (`headline_finding`) en español basados ÚNICAMENTE en los números reales entregados.
 2. Proponer entre 5 y 8 topics limpios de GitHub en inglés/minúsculas (`github_topics`, formato slug `[a-z0-9-]`, p. ej. `data-science`, `open-data`, `chile`, `python`, `reproducible-research`).
-3. Escribir 3 borradores listos para publicar en `LAUNCH_KIT.md`:
+3. Mapear CADA nombre técnico de columna o variable de `raw_columns_and_features` a una etiqueta legible y concisa en español natural en `column_labels` (ej. `entity` -> `País / Región`, `year` -> `Año`, `ic_elc_outg` -> `Interrupciones eléctricas en empresas (mes)`, `eg_elc_accs_zs_without_number_region` -> `Población sin acceso eléctrico (región)`). Jamás dejes nombres `snake_case` crudos en los valores de `column_labels`.
+4. Escribir 3 borradores listos para publicar en `LAUNCH_KIT.md`:
    - `linkedin_draft`: post en español con gancho claro, pregunta ciudadana, hallazgo cuantificado real, honestidad metodológica (baseline vs. modelo y limitaciones) y placeholders literales `{APP_URL}` y `{GITHUB_URL}`.
    - `reddit_draft`: post transparente y no promocional para `r/chile` y `r/datascience` detallando fuentes abiertas, hallazgos y limitaciones, incluyendo `{APP_URL}` y `{GITHUB_URL}`.
    - `x_draft`: hilo breve de 3 tweets numerados (1/3, 2/3, 3/3) con los números reales y `{APP_URL}` / `{GITHUB_URL}`.
@@ -74,14 +78,88 @@ REGLAS:
 
 
 class EditorialCraftOutput(BaseModel):
-    """Structured LLM copywriting for README, GitHub metadata, and LAUNCH_KIT.md."""
+    """Structured LLM copywriting for README, GitHub metadata, UI labels, and LAUNCH_KIT.md."""
 
     executive_tagline: str = Field(min_length=15, max_length=220)
     headline_finding: str = Field(min_length=20, max_length=700)
     github_topics: list[str] = Field(min_length=3, max_length=10)
+    column_labels: dict[str, str] = Field(default_factory=dict)
     linkedin_draft: str = Field(min_length=60)
     reddit_draft: str = Field(min_length=60)
     x_draft: str = Field(min_length=40)
+
+
+SPLIT_STRATEGY_LABELS: dict[str, str] = {
+    "temporal": "Validación Temporal",
+    "grouped": "Validación Agrupada por Entidad",
+    "stratified": "Validación Estratificada",
+    "descriptive_inference": "Inferencia Estadística / Benchmark Agrupado",
+}
+
+COMMON_COLUMN_LABELS: dict[str, str] = {
+    "entity": "Entidad / País",
+    "country": "País",
+    "region": "Región",
+    "comuna": "Comuna",
+    "code": "Código",
+    "year": "Año",
+    "anio": "Año",
+    "fecha": "Fecha",
+    "date": "Fecha",
+    "month": "Mes",
+    "mes": "Mes",
+}
+
+
+def _humanize_column_fallback(raw_name: str) -> str:
+    """Deterministically convert a raw snake_case identifier into a clean readable label."""
+    low = raw_name.strip().lower()
+    if low in COMMON_COLUMN_LABELS:
+        return COMMON_COLUMN_LABELS[low]
+    # Strip common World Bank / OWID coded prefixes when building a readable fallback
+    tokens = [tok for tok in low.replace("-", "_").split("_") if tok]
+    while len(tokens) > 2 and tokens[0] in {"ic", "eg", "sp", "ny", "sh", "se", "zs", "elc"}:
+        tokens.pop(0)
+    cleaned = " ".join(tokens).strip()
+    return cleaned.capitalize() if cleaned else "Variable"
+
+
+def _build_complete_column_labels(
+    *,
+    raw_names: list[str],
+    llm_labels: dict[str, str],
+) -> dict[str, str]:
+    """Ensure every raw column/feature has a clean human-readable Spanish label (zero snake_case leaks)."""
+    resolved: dict[str, str] = {}
+    for name in raw_names:
+        candidate = (llm_labels.get(name) or "").strip()
+        if candidate and "_" not in candidate:
+            resolved[name] = candidate
+        else:
+            resolved[name] = _humanize_column_fallback(name)
+    return resolved
+
+
+def _collect_raw_column_and_feature_names(
+    workspace_dir: Path, modeling_result: ModelingResultArtifact
+) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    clean_csv = workspace_dir / "data" / "processed" / "dataset_clean.csv"
+    if clean_csv.exists():
+        with clean_csv.open("r", encoding="utf-8", errors="replace") as fh:
+            reader = csv.reader(fh)
+            header = next(reader, [])
+            for col in header:
+                if col and col not in seen:
+                    seen.add(col)
+                    names.append(col)
+    for item in modeling_result.top_features_or_shap:
+        feat = str(item.get("feature") or item.get("name") or "").strip()
+        if feat and feat not in seen:
+            seen.add(feat)
+            names.append(feat)
+    return names
 
 
 class QualityGatePatchResponse(BaseModel):
@@ -99,6 +177,7 @@ def _build_precomputed_vercel_bundle(
     eda_report: EDAReportArtifact,
     modeling_result: ModelingResultArtifact,
     validation_card: ValidationCardArtifact,
+    column_labels: dict[str, str] | None = None,
     max_records: int = 400,
 ) -> dict[str, Any]:
     """Export real processed data + verified model metrics to a compact JSON bundle for Vercel."""
@@ -158,6 +237,20 @@ def _build_precomputed_vercel_bundle(
             for vf in data_manifest.verified_files
         ],
         "columns": columns,
+        "column_labels": _build_complete_column_labels(
+            raw_names=list(
+                dict.fromkeys(
+                    [
+                        *columns,
+                        *(
+                            str(item.get("feature") or item.get("name") or "")
+                            for item in modeling_result.top_features_or_shap
+                        ),
+                    ]
+                )
+            ),
+            llm_labels=column_labels or {},
+        ),
         "category_column": category_column,
         "records": records,
     }
@@ -287,6 +380,9 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         hf_deployer: HFSpacesDeployer | None = None,
         vercel_deployer: VercelDeployer | None = None,
         revision_instruction: str | None = None,
+        run_ux_review: bool = True,
+        ux_browser_audit_override: BrowserUXAuditResult | None = None,
+        max_ux_revisions: int = 2,
     ) -> tuple[DeploymentCardArtifact, Path]:
         if (
             validation_card.decision != ReviewerDecision.APPROVE_MODEL
@@ -304,7 +400,8 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             platform_override or problem_spec.preferred_deployment_platform
         )
 
-        # 1. Generate editorial README tagline, headline finding, GitHub topics, and LAUNCH_KIT drafts
+        # 1. Generate editorial README tagline, headline finding, UI labels, GitHub topics, and LAUNCH_KIT drafts
+        raw_columns = _collect_raw_column_and_feature_names(ws, modeling_result)
         editorial = self._generate_editorial_craft(
             problem_spec=problem_spec,
             data_manifest=data_manifest,
@@ -312,7 +409,12 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             modeling_result=modeling_result,
             validation_card=validation_card,
             target_platform=target_platform,
+            raw_columns_and_features=raw_columns,
             revision_instruction=revision_instruction,
+        )
+        editorial.column_labels = _build_complete_column_labels(
+            raw_names=raw_columns,
+            llm_labels=editorial.column_labels,
         )
 
         # 2. Render full portfolio repository blueprint + app + app tests
@@ -345,6 +447,19 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         )
         if not report.all_passed:
             raise QualityGateFailureError(report)
+
+        # 4b. Agent 7: Visual & UX Audit (headless Chrome Desktop + Mobile + multimodal review)
+        ux_review: UXReviewArtifact | None = None
+        if run_ux_review:
+            ux_review, report = self._run_ux_review_loop(
+                workspace_dir=ws,
+                problem_spec=problem_spec,
+                target_platform=target_platform,
+                runner=runner,
+                quality_report=report,
+                max_ux_revisions=max_ux_revisions,
+                browser_audit_override=ux_browser_audit_override,
+            )
 
         # 5. Private-first publishing (GitHub private repo + HF Spaces / Vercel preview)
         private_github_url: str | None = None
@@ -469,6 +584,11 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             private_github_url=private_github_url,
             preview_app_url=preview_app_url,
             quality_gates=report.gates,
+            ux_review_passed=(
+                ux_review.decision == UXReviewDecision.APPROVE_UX if ux_review else None
+            ),
+            ux_score=ux_review.ux_score if ux_review else None,
+            ux_screenshot_paths=ux_review.screenshot_paths if ux_review else [],
             launch_kit_path="docs/LAUNCH_KIT.md",
             linkedin_draft=linkedin_final,
             reddit_draft=reddit_final,
@@ -476,6 +596,92 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         )
         artifact_path = self.save_artifact("06_deployment_card.json", card)
         return card, artifact_path
+
+    def _run_ux_review_loop(
+        self,
+        *,
+        workspace_dir: Path,
+        problem_spec: ProblemSpecArtifact,
+        target_platform: Literal["hf_spaces", "vercel"],
+        runner: SandboxCodeRunner,
+        quality_report: QualityGatesReport,
+        max_ux_revisions: int = 2,
+        browser_audit_override: BrowserUXAuditResult | None = None,
+    ) -> tuple[UXReviewArtifact, QualityGatesReport]:
+        """Run Agent 7 (UXVisualReviewerAgent) and iteratively patch UI until APPROVE_UX."""
+        reviewer = UXVisualReviewerAgent(self.ctx)
+        current_report = quality_report
+        last_review: UXReviewArtifact | None = None
+
+        for attempt in range(1, max(1, max_ux_revisions) + 2):
+            override = browser_audit_override if attempt == 1 else None
+            review, _ = reviewer.run(
+                problem_spec=problem_spec,
+                target_platform=target_platform,
+                workspace_dir=workspace_dir,
+                code_runner=runner,
+                browser_audit_override=override,
+            )
+            last_review = review
+            self.logger.info(
+                "UX Visual Review (attempt %d): decision=%s score=%.2f deterministic_ok=%s",
+                attempt,
+                review.decision.value,
+                review.ux_score,
+                review.deterministic_ux_passed,
+            )
+            if review.decision == UXReviewDecision.APPROVE_UX:
+                return review, current_report
+            if attempt > max_ux_revisions:
+                break
+
+            # Ask coding LLM to fix the visual/UX issues identified by Agent 7
+            ui_files = self._collect_ui_files_for_ux_patch(workspace_dir, target_platform)
+            patch_prompt = (
+                f"Revisión UX fallida (intento {attempt}/{max_ux_revisions}, score={review.ux_score}/10).\n"
+                f"Instrucciones de corrección de Agent 7:\n{review.fix_instructions}\n\n"
+                f"Hallazgos detectados:\n{json.dumps([f.model_dump(mode='json') for f in review.findings], ensure_ascii=False, indent=2)}\n\n"
+                f"Archivos UI actuales:\n{json.dumps(ui_files, ensure_ascii=False, indent=2)}\n\n"
+                "Devuelve `files_to_patch` con el contenido completo corregido para eliminar todos los "
+                "solapamientos, errores de consola, overflow horizontal y nombres técnicos `snake_case`."
+            )
+            patch, _ = self.call_structured(
+                tier=CapabilityTier.CODING,
+                system_prompt=GATE_HEAL_SYSTEM_PROMPT,
+                user_prompt=patch_prompt,
+                response_model=QualityGatePatchResponse,
+                temperature=0.1,
+                max_tokens=4096,
+            )
+            if not patch.files_to_patch:
+                break
+            runner.write_files(patch.files_to_patch)
+            current_report = self._enforce_quality_gates_with_self_heal(
+                workspace_dir=workspace_dir,
+                target_platform=target_platform,
+                runner=runner,
+            )
+            if not current_report.all_passed:
+                raise QualityGateFailureError(current_report)
+
+        assert last_review is not None
+        return last_review, current_report
+
+    @staticmethod
+    def _collect_ui_files_for_ux_patch(
+        workspace_dir: Path, target_platform: Literal["hf_spaces", "vercel"]
+    ) -> dict[str, str]:
+        paths = (
+            ["app/index.html", "app/app.js"]
+            if target_platform == "vercel"
+            else ["app/main.py"]
+        )
+        snapshot: dict[str, str] = {}
+        for rel in paths:
+            p = workspace_dir / rel
+            if p.is_file() and p.stat().st_size <= 40_000:
+                snapshot[rel] = p.read_text(encoding="utf-8", errors="replace")
+        return snapshot
 
     def _generate_editorial_craft(
         self,
@@ -486,7 +692,8 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         modeling_result: ModelingResultArtifact,
         validation_card: ValidationCardArtifact,
         target_platform: Literal["hf_spaces", "vercel"],
-        revision_instruction: str | None,
+        raw_columns_and_features: list[str] | None = None,
+        revision_instruction: str | None = None,
     ) -> EditorialCraftOutput:
         context = {
             "project_slug": problem_spec.project_slug,
@@ -495,6 +702,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             "community_value_proposition": problem_spec.community_value_proposition,
             "ds_task_family": problem_spec.ds_task_family.value,
             "target_platform": target_platform,
+            "raw_columns_and_features": raw_columns_and_features or [],
             "row_count_clean": eda_report.row_count_clean,
             "temporal_coverage": eda_report.temporal_coverage,
             "sources": [
@@ -615,6 +823,10 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             "headline_finding": editorial.headline_finding,
             "ds_task_family": problem_spec.ds_task_family.value,
             "split_strategy": modeling_result.split_strategy,
+            "split_strategy_label": SPLIT_STRATEGY_LABELS.get(
+                modeling_result.split_strategy, modeling_result.split_strategy
+            ),
+            "column_labels": editorial.column_labels,
             "primary_metric_name": primary_metric_name,
             "baseline_metric_value": modeling_result.baseline_metric_value,
             "best_model_name": modeling_result.best_model_name,
@@ -754,6 +966,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                 eda_report=eda_report,
                 modeling_result=modeling_result,
                 validation_card=validation_card,
+                column_labels=editorial.column_labels,
             )
             bundle_path = app_dir / "data" / "bundle.json"
             bundle_path.parent.mkdir(parents=True, exist_ok=True)

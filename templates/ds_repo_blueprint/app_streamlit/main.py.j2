@@ -22,8 +22,17 @@ BASELINE_METRIC_VALUE = {{ baseline_metric_value }}
 BEST_MODEL_NAME = {{ best_model_name | tojson }}
 BEST_MODEL_METRIC_VALUE = {{ best_model_metric_value }}
 LIMITATIONS = {{ limitations | tojson }}
+COLUMN_LABELS: dict[str, str] = {{ column_labels | tojson }}
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+
+
+def humanize_column(col: str) -> str:
+    """Return a clean human-readable Spanish label for any raw column identifier."""
+    if col in COLUMN_LABELS:
+        return COLUMN_LABELS[col]
+    cleaned = str(col).replace("_", " ").replace("-", " ").strip()
+    return cleaned.capitalize() if cleaned else "Variable"
 
 
 def load_json_if_exists(path: Path) -> dict[str, Any]:
@@ -227,6 +236,7 @@ def main() -> None:
             category_col = st.selectbox(
                 "Dimensión categórica",
                 options=roles["categorical"],
+                format_func=humanize_column,
                 index=0,
             )
             unique_vals = sorted(
@@ -237,7 +247,7 @@ def main() -> None:
                 }
             )
             selected_categories = st.multiselect(
-                f"Filtrar `{category_col}`",
+                f"Filtrar {humanize_column(category_col)}",
                 options=unique_vals,
                 default=unique_vals[: min(10, len(unique_vals))] if len(unique_vals) <= 10 else [],
             )
@@ -248,6 +258,7 @@ def main() -> None:
             numeric_col = st.selectbox(
                 "Variable numérica principal",
                 options=roles["numeric"],
+                format_func=humanize_column,
                 index=0,
             )
             nums = [
@@ -258,7 +269,7 @@ def main() -> None:
             if nums and min(nums) < max(nums):
                 min_v, max_v = min(nums), max(nums)
                 numeric_range = st.slider(
-                    f"Rango de `{numeric_col}`",
+                    f"Rango de {humanize_column(numeric_col)}",
                     min_value=min_v,
                     max_value=max_v,
                     value=(min_v, max_v),
@@ -333,10 +344,11 @@ def main() -> None:
             st.subheader("Variables / Factores más Influyentes")
             feat_df = pd.DataFrame(top_features)
             if "feature" in feat_df.columns and "importance" in feat_df.columns:
+                feat_df["variable"] = feat_df["feature"].astype(str).map(humanize_column)
                 feat_df["abs_importance"] = pd.to_numeric(
                     feat_df["importance"], errors="coerce"
                 ).abs()
-                st.bar_chart(feat_df.set_index("feature")["abs_importance"])
+                st.bar_chart(feat_df.set_index("variable")["abs_importance"])
             st.dataframe(feat_df, use_container_width=True)
 
         preds = bundle["predictions"]

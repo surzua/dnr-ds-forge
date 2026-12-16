@@ -86,6 +86,7 @@ class ForgeEngine:
         github_manager: GitHubRepoManager | None = None,
         hf_deployer: HFSpacesDeployer | None = None,
         vercel_deployer: VercelDeployer | None = None,
+        enable_ux_review: bool = True,
     ) -> None:
         self.settings = settings
         self.router = router or FreeLLMRouter(settings)
@@ -96,6 +97,7 @@ class ForgeEngine:
         self.github_manager = github_manager
         self.hf_deployer = hf_deployer
         self.vercel_deployer = vercel_deployer
+        self.enable_ux_review = enable_ux_review
 
     def run(
         self,
@@ -785,6 +787,7 @@ class ForgeEngine:
             hf_deployer=self.hf_deployer,
             vercel_deployer=self.vercel_deployer,
             revision_instruction=revision_instruction,
+            run_ux_review=self.enable_ux_review,
         )
 
         checkpoint.mark_phase_completed(PipelinePhase.PACKAGING, artifact_path=deployment_path)

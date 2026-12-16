@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import Path
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -146,6 +147,7 @@ class FreeLLMRouter:
         temperature: float = 0.2,
         max_tokens: int = 4096,
         json_mode: bool = False,
+        image_paths: list[Path] | None = None,
     ) -> LLMResponse:
         """Execute a completion across the multi-provider pool with key rotation & failover."""
         self.budget_guard.check_can_call(phase)
@@ -178,6 +180,7 @@ class FreeLLMRouter:
                         temperature=temperature,
                         max_tokens=max_tokens,
                         json_mode=json_mode,
+                        image_paths=image_paths,
                     )
                     self.health_tracker.mark_success(provider_name, key_index)
                     self.budget_guard.record_usage(
@@ -251,6 +254,7 @@ class FreeLLMRouter:
         phase: str,
         temperature: float = 0.15,
         max_tokens: int = 8192,
+        image_paths: list[Path] | None = None,
     ) -> tuple[TModel, LLMResponse]:
         """Request JSON conforming to a Pydantic model with automatic schema repair retries."""
         schema_json = json.dumps(response_model.model_json_schema(), indent=2, ensure_ascii=False)
@@ -270,6 +274,7 @@ class FreeLLMRouter:
             temperature=temperature,
             max_tokens=max_tokens,
             json_mode=True,
+            image_paths=image_paths,
         )
 
         max_repairs = self.settings.forge.budget.max_json_repair_attempts
@@ -331,6 +336,7 @@ class FreeLLMRouter:
         temperature: float,
         max_tokens: int,
         json_mode: bool,
+        image_paths: list[Path] | None = None,
     ) -> LLMResponse:
         if spec.kind == "google_genai":
             return self.google_client.generate(
@@ -342,6 +348,7 @@ class FreeLLMRouter:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 json_mode=json_mode,
+                image_paths=image_paths,
             )
         return self.openai_client.generate(
             spec=spec,
@@ -353,4 +360,5 @@ class FreeLLMRouter:
             temperature=temperature,
             max_tokens=max_tokens,
             json_mode=json_mode,
+            image_paths=image_paths,
         )

@@ -297,7 +297,51 @@ class DeploymentCardArtifact(BaseModel):
     public_github_url: str | None = None
     public_app_url: str | None = None
     quality_gates: list[QualityGateResult] = Field(default_factory=list)
+    ux_review_passed: bool | None = None
+    ux_score: float | None = Field(default=None, ge=0.0, le=10.0)
+    ux_screenshot_paths: list[str] = Field(default_factory=list)
     launch_kit_path: str
     linkedin_draft: str = ""
     reddit_draft: str = ""
     x_draft: str = ""
+
+
+# =============================================================================
+# Phase 6b / Agent 7: 07_ux_review.json
+# =============================================================================
+
+
+class UXReviewDecision(StrEnum):
+    APPROVE_UX = "APPROVE_UX"
+    REVISE_UX = "REVISE_UX"
+
+
+class UXFinding(BaseModel):
+    """Single deterministic DOM/layout/console or visual UX finding."""
+
+    code: str
+    severity: Literal["critical", "warning"]
+    viewport: Literal["desktop", "mobile", "both"] = "both"
+    location: str
+    message: str
+
+
+class UXReviewArtifact(BaseModel):
+    """Output contract of Agent 7 (UXVisualReviewerAgent)."""
+
+    project_slug: str
+    target_platform: Literal["hf_spaces", "vercel"]
+    audited_url: str
+    decision: UXReviewDecision
+    ux_score: float = Field(ge=0.0, le=10.0)
+    deterministic_ux_passed: bool
+    console_error_count: int = Field(default=0, ge=0)
+    failed_request_count: int = Field(default=0, ge=0)
+    overlap_count: int = Field(default=0, ge=0)
+    horizontal_overflow_viewports: list[str] = Field(default_factory=list)
+    raw_identifier_leaks: list[str] = Field(default_factory=list)
+    findings: list[UXFinding] = Field(default_factory=list)
+    visual_strengths: list[str] = Field(default_factory=list)
+    fix_instructions: str | None = None
+    screenshot_paths: list[str] = Field(default_factory=list)
+    used_vision_model: bool = False

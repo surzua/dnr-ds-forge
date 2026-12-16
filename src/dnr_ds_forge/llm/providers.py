@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import mimetypes
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -100,6 +103,7 @@ class GoogleGenAIProviderClient:
         temperature: float = 0.2,
         max_tokens: int = 4096,
         json_mode: bool = False,
+        image_paths: list[Path] | None = None,
     ) -> LLMResponse:
         start = time.perf_counter()
         client = genai.Client(
@@ -117,10 +121,24 @@ class GoogleGenAIProviderClient:
         if json_mode:
             config_kwargs["response_mime_type"] = "application/json"
 
+        contents: Any = user_prompt
+        valid_images = [p for p in (image_paths or []) if p.is_file()]
+        if valid_images:
+            parts: list[Any] = [user_prompt]
+            for img_path in valid_images:
+                mime = mimetypes.guess_type(str(img_path))[0] or "image/png"
+                parts.append(
+                    genai_types.Part.from_bytes(
+                        data=img_path.read_bytes(),
+                        mime_type=mime,
+                    )
+                )
+            contents = parts
+
         try:
             response = client.models.generate_content(
                 model=model,
-                contents=user_prompt,
+                contents=contents,
                 config=genai_types.GenerateContentConfig(**config_kwargs),
             )
         except Exception as exc:
@@ -186,6 +204,7 @@ class OpenAICompatibleProviderClient:
         temperature: float = 0.2,
         max_tokens: int = 4096,
         json_mode: bool = False,
+        image_paths: list[Path] | None = None,
     ) -> LLMResponse:
         if not spec.base_url:
             raise LLMProviderError(f"Provider {spec.name} is missing base_url.")
@@ -199,11 +218,26 @@ class OpenAICompatibleProviderClient:
             headers["HTTP-Referer"] = "https://github.com/surzua/dnr-ds-forge"
             headers["X-Title"] = "dnr-ds-forge"
 
+        valid_images = [p for p in (image_paths or []) if p.is_file()]
+        user_content: Any = user_prompt
+        if valid_images:
+            blocks: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+            for img_path in valid_images:
+                mime = mimetypes.guess_type(str(img_path))[0] or "image/png"
+                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                blocks.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    }
+                )
+            user_content = blocks
+
         body: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": user_content},
             ],
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -217,10 +251,21 @@ class OpenAICompatibleProviderClient:
         start = time.perf_counter()
         response = self._post(url, headers=headers, json_body=body)
 
-        # Some free endpoints reject response_format or chat_template_kwargs with HTTP 400; retry cleanly without them.
-        if response.status_code == 400 and (json_mode or "chat_template_kwargs" in body):
+        # Some free endpoints reject multimodal content, response_format, or chat_template_kwargs with HTTP 400/422; retry cleanly.
+        if response.status_code in {400, 422} and (
+            valid_images or json_mode or "chat_template_kwargs" in body
+        ):
             err_text = _extract_error_message(response).lower()
             retry_clean = False
+            if valid_images and (
+                "image" in err_text
+                or "vision" in err_text
+                or "multimodal" in err_text
+                or "content" in err_text
+                or "string" in err_text
+            ):
+                body["messages"][1]["content"] = user_prompt
+                retry_clean = True
             if "chat_template_kwargs" in body and ("chat_template" in err_text or "thinking" in err_text or "extra" in err_text):
                 body.pop("chat_template_kwargs", None)
                 retry_clean = True

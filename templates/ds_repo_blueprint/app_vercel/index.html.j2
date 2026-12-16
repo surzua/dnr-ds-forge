@@ -5,27 +5,96 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{{ title }}</title>
   <meta name="description" content="{{ executive_tagline }}" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230b1120'/><rect x='6' y='18' width='5' height='8' rx='1.5' fill='%2338bdf8'/><rect x='13.5' y='12' width='5' height='14' rx='1.5' fill='%2310b981'/><rect x='21' y='6' width='5' height='20' rx='1.5' fill='%2334d399'/></svg>" />
   <style>
     :root {
-      --bg: #0f172a;
-      --surface: #1e293b;
-      --surface-alt: #162032;
-      --border: #334155;
-      --text: #f8fafc;
+      --bg: #0b1120;
+      --surface: #111c33;
+      --surface-alt: #0f172a;
+      --surface-hover: #172542;
+      --border: #24324d;
+      --border-strong: #33476b;
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
       --muted: #94a3b8;
       --accent: #10b981;
       --accent-soft: rgba(16, 185, 129, 0.14);
-      --warn: #f59e0b;
+      --neg: #f43f5e;
+      --neg-soft: rgba(244, 63, 94, 0.14);
+      --info: #38bdf8;
+      --info-soft: rgba(56, 189, 248, 0.12);
       --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; overflow-x: clip; }
     body {
       margin: 0;
       font-family: var(--font-sans);
-      background: var(--bg);
+      background:
+        radial-gradient(ellipse 80% 45% at 50% -10%, rgba(16, 185, 129, 0.10), transparent 70%),
+        var(--bg);
       color: var(--text);
-      line-height: 1.55;
+      line-height: 1.6;
+      overflow-x: clip;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(12px);
+      background: rgba(11, 17, 32, 0.86);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0.7rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .brand {
+      font-weight: 700;
+      font-size: 0.92rem;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      text-decoration: none;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px rgba(16, 185, 129, 0.65);
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .nav-links a {
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-size: 0.84rem;
+      padding: 0.3rem 0.65rem;
+      border-radius: 0.45rem;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .nav-links a:hover {
+      background: var(--surface);
+      color: var(--text);
+    }
+    .nav-links a.cta-repo {
+      color: var(--accent);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      background: var(--accent-soft);
+      font-weight: 500;
     }
     .container {
       max-width: 1120px;
@@ -33,91 +102,267 @@
       padding: 2rem 1.25rem 4rem;
     }
     header.hero {
+      padding-bottom: 1.75rem;
+      margin-bottom: 1.75rem;
       border-bottom: 1px solid var(--border);
-      padding-bottom: 1.5rem;
-      margin-bottom: 2rem;
     }
     .badge-row {
       display: flex;
       flex-wrap: wrap;
       gap: 0.5rem;
-      margin-bottom: 0.85rem;
+      margin-bottom: 0.9rem;
     }
     .badge {
-      display: inline-block;
-      padding: 0.25rem 0.65rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.25rem 0.7rem;
       border-radius: 999px;
-      font-size: 0.78rem;
-      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      font-weight: 500;
       background: var(--accent-soft);
-      color: var(--accent);
-      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+    .badge.info {
+      background: var(--info-soft);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.28);
     }
     h1 {
-      margin: 0 0 0.5rem;
-      font-size: clamp(1.6rem, 3vw, 2.35rem);
-      letter-spacing: -0.02em;
+      margin: 0 0 0.65rem;
+      font-size: clamp(1.55rem, 3.2vw, 2.3rem);
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      max-width: 900px;
     }
-    .subtitle { color: var(--muted); margin: 0 0 1rem; font-size: 1.02rem; }
+    .subtitle {
+      color: var(--text-secondary);
+      margin: 0 0 1.2rem;
+      font-size: 1.02rem;
+      max-width: 820px;
+    }
     .question-box {
       background: var(--surface);
+      border: 1px solid var(--border);
       border-left: 4px solid var(--accent);
-      padding: 0.9rem 1.15rem;
-      border-radius: 0.5rem;
-      font-size: 0.98rem;
+      padding: 1rem 1.2rem;
+      border-radius: 0.65rem;
+      font-size: 0.96rem;
+      color: var(--text-secondary);
     }
+    .question-box strong { color: var(--text); }
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
       gap: 1rem;
-      margin-bottom: 2rem;
+      margin-bottom: 1.75rem;
     }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 0.75rem;
-      padding: 1.2rem;
+      border-radius: 0.85rem;
+      padding: 1.35rem 1.4rem;
       margin-bottom: 1.5rem;
+      box-shadow: 0 10px 30px -15px rgba(0, 0, 0, 0.45);
     }
-    .kpi-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .kpi-value { font-size: 1.65rem; font-weight: 700; margin-top: 0.25rem; font-family: var(--font-mono); }
-    .kpi-sub { font-size: 0.82rem; color: var(--accent); margin-top: 0.2rem; }
-    h2 { margin-top: 0; font-size: 1.2rem; }
-    .controls {
+    .kpi-card {
+      margin-bottom: 0;
+      padding: 1.15rem 1.25rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .kpi-label {
+      font-size: 0.76rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      font-weight: 600;
+    }
+    .kpi-value {
+      font-size: 1.75rem;
+      font-weight: 700;
+      margin-top: 0.35rem;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+    .kpi-sub {
+      font-size: 0.82rem;
+      color: #6ee7b7;
+      margin-top: 0.25rem;
+    }
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 1rem;
+    }
+    h2 {
+      margin: 0;
+      font-size: 1.18rem;
+      letter-spacing: -0.015em;
+    }
+    .section-desc {
+      margin: 0.3rem 0 0;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    .legend {
       display: flex;
       flex-wrap: wrap;
       gap: 0.75rem;
-      margin-bottom: 1rem;
+      font-size: 0.8rem;
+      color: var(--text-secondary);
     }
-    .controls input, .controls select {
-      background: var(--surface-alt);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 0.45rem;
-      padding: 0.5rem 0.75rem;
-      font-size: 0.92rem;
-      min-width: 190px;
-    }
-    .bar-row {
-      display: grid;
-      grid-template-columns: minmax(120px, 220px) 1fr 78px;
-      gap: 0.75rem;
+    .legend-item {
+      display: inline-flex;
       align-items: center;
-      margin-bottom: 0.55rem;
-      font-size: 0.88rem;
+      gap: 0.4rem;
+    }
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      display: inline-block;
+    }
+    .swatch.pos { background: var(--accent); }
+    .swatch.neg { background: var(--neg); }
+
+    /* Zero-overlap stacked bar rows */
+    .bar-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.95rem;
+    }
+    .bar-item {
+      display: flex;
+      flex-direction: column;
+      gap: 0.38rem;
+      padding: 0.75rem 0.9rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 0.6rem;
+    }
+    .bar-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+    .bar-label-wrap {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .bar-label {
+      font-weight: 600;
+      font-size: 0.92rem;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+    .dir-pill {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.12rem 0.5rem;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .dir-pill.pos {
+      background: var(--accent-soft);
+      color: #6ee7b7;
+    }
+    .dir-pill.neg {
+      background: var(--neg-soft);
+      color: #fda4af;
+    }
+    .bar-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
     }
     .bar-track {
-      background: var(--surface-alt);
+      width: 100%;
+      background: rgba(148, 163, 184, 0.12);
       border-radius: 999px;
-      height: 12px;
+      height: 10px;
       overflow: hidden;
     }
     .bar-fill {
       height: 100%;
-      background: linear-gradient(90deg, #059669, #34d399);
       border-radius: 999px;
+      transition: width 0.3s ease;
     }
-    .table-wrap { overflow-x: auto; }
+    .bar-fill.pos {
+      background: linear-gradient(90deg, #059669, #34d399);
+    }
+    .bar-fill.neg {
+      background: linear-gradient(90deg, #e11d48, #fb7185);
+    }
+    .bar-fill.rank {
+      background: linear-gradient(90deg, #0284c7, #38bdf8);
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      align-items: center;
+      margin-bottom: 1rem;
+    }
+    .controls input,
+    .controls select {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 0.5rem;
+      padding: 0.55rem 0.85rem;
+      font-size: 0.9rem;
+      min-width: 195px;
+      flex: 1 1 200px;
+      max-width: 320px;
+    }
+    .controls input:focus,
+    .controls select:focus {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    .btn {
+      background: var(--accent-soft);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      border-radius: 0.5rem;
+      padding: 0.55rem 0.95rem;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s ease;
+    }
+    .btn:hover {
+      background: rgba(16, 185, 129, 0.24);
+    }
+    .meta-count {
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-left: auto;
+    }
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 0.65rem;
+      background: var(--surface-alt);
+    }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -125,75 +370,155 @@
     }
     th, td {
       text-align: left;
-      padding: 0.6rem 0.75rem;
+      padding: 0.7rem 0.85rem;
       border-bottom: 1px solid var(--border);
+      white-space: nowrap;
     }
-    th { color: var(--muted); font-weight: 600; background: var(--surface-alt); }
-    .mono { font-family: var(--font-mono); }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--surface-hover); }
+    th {
+      color: var(--text-secondary);
+      font-weight: 600;
+      background: rgba(30, 41, 59, 0.65);
+      font-size: 0.8rem;
+      letter-spacing: 0.02em;
+    }
+    .num {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .muted-cell { color: var(--muted); }
+    .role-badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 600;
+    }
+    .role-badge.baseline {
+      background: rgba(148, 163, 184, 0.18);
+      color: var(--text-secondary);
+    }
+    .role-badge.candidate {
+      background: var(--accent-soft);
+      color: #6ee7b7;
+    }
+    .limits-list {
+      margin: 0 0 1.25rem;
+      padding-left: 1.25rem;
+      color: var(--text-secondary);
+    }
+    .limits-list li { margin-bottom: 0.45rem; }
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
     footer {
       color: var(--muted);
-      font-size: 0.84rem;
+      font-size: 0.85rem;
       border-top: 1px solid var(--border);
-      padding-top: 1.25rem;
+      padding-top: 1.5rem;
       margin-top: 2rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
     }
-    a { color: #38bdf8; }
+    a { color: var(--info); }
+
+    @media (max-width: 640px) {
+      .container { padding: 1.25rem 0.9rem 3rem; }
+      .card { padding: 1.05rem; }
+      .controls input, .controls select { max-width: none; }
+      .meta-count { margin-left: 0; width: 100%; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header class="hero">
+  <nav class="topbar" aria-label="Navegación principal">
+    <div class="topbar-inner">
+      <a href="#resumen" class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>{{ project_slug }}</span>
+      </a>
+      <div class="nav-links">
+        <a href="#resumen">Resumen</a>
+        <a href="#modelo">Modelo</a>
+        <a href="#factores">Factores</a>
+        <a href="#ranking">Ranking</a>
+        <a href="#explorador">Datos</a>
+        <a href="#fuentes">Fuentes</a>
+        {% if github_url -%}
+        <a href="{{ github_url }}" target="_blank" rel="noopener" class="cta-repo">Ver Código en GitHub</a>
+        {% endif %}
+      </div>
+    </div>
+  </nav>
+
+  <main class="container">
+    <header class="hero" id="resumen">
       <div class="badge-row">
-        <span class="badge">{{ ds_task_family }}</span>
-        <span class="badge">split: {{ split_strategy }}</span>
-        <span class="badge">anti-leakage: PASS</span>
+        <span class="badge">Auditoría Anti-Leakage: Aprobada</span>
+        <span class="badge info">Datos Abiertos Verificados (SHA-256)</span>
+        <span class="badge info">Enfoque: {{ split_strategy_label }}</span>
       </div>
       <h1 id="app-title">{{ title }}</h1>
       <p class="subtitle" id="app-subtitle">{{ executive_tagline }}</p>
       <div class="question-box">
-        <strong>Pregunta ejecutiva:</strong> <span id="exec-question">{{ executive_question }}</span>
+        <strong>Pregunta analítica:</strong> <span id="exec-question">{{ executive_question }}</span>
       </div>
     </header>
 
-    <section class="kpi-grid" id="kpi-grid">
-      <div class="card">
-        <div class="kpi-label">Registros Verificados</div>
-        <div class="kpi-value" id="kpi-rows">{{ row_count_clean }}</div>
-        <div class="kpi-sub">Datos abiertos reales</div>
+    <section class="kpi-grid" id="kpi-grid" aria-label="Indicadores clave">
+      <div class="card kpi-card">
+        <div class="kpi-label">Observaciones Verificadas</div>
+        <div class="kpi-value" id="kpi-rows">{{ "{:,}".format(row_count_clean).replace(",", ".") }}</div>
+        <div class="kpi-sub">{{ temporal_coverage or "Datos abiertos reproducibles" }}</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Baseline ({{ primary_metric_name }})</div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Baseline Honesto ({{ primary_metric_name }})</div>
         <div class="kpi-value" id="kpi-baseline">{{ "%.4f"|format(baseline_metric_value) }}</div>
-        <div class="kpi-sub">Benchmark honesto</div>
+        <div class="kpi-sub">Referencia sin complejidad adicional</div>
       </div>
-      <div class="card">
+      <div class="card kpi-card">
         <div class="kpi-label">Mejor Enfoque ({{ primary_metric_name }})</div>
         <div class="kpi-value" id="kpi-best">{{ "%.4f"|format(best_model_metric_value) }}</div>
         <div class="kpi-sub" id="kpi-best-name">{{ best_model_name }}</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Fuentes SHA-256</div>
+      <div class="card kpi-card">
+        <div class="kpi-label">Fuentes con Hash SHA-256</div>
         <div class="kpi-value" id="kpi-sources">{{ verified_files|length }}</div>
-        <div class="kpi-sub">Trazabilidad completa</div>
+        <div class="kpi-sub">Cero datos sintéticos</div>
       </div>
     </section>
 
     <section class="card">
-      <h2>Impacto Ciudadano y Resumen Metodológico</h2>
-      <p id="citizen-impact">{{ citizen_impact_translation }}</p>
-      <p class="subtitle" id="baseline-summary">{{ baseline_comparison_summary }}</p>
+      <div class="section-head">
+        <div>
+          <h2>Hallazgo Principal e Impacto</h2>
+          <p class="section-desc">Resumen basado exclusivamente en métricas verificadas y auditadas.</p>
+        </div>
+      </div>
+      <p id="headline-finding">{{ headline_finding }}</p>
+      <p id="citizen-impact" style="color: var(--text-secondary); margin-bottom: 0;">{{ citizen_impact_translation }}</p>
     </section>
 
-    <section class="card">
-      <h2>Comparación Honesta: Baseline vs. Candidatos</h2>
+    <section class="card" id="modelo">
+      <div class="section-head">
+        <div>
+          <h2>Comparación Honesta: Baseline vs. Modelos Evaluados</h2>
+          <p class="section-desc" id="baseline-summary">{{ baseline_comparison_summary }}</p>
+        </div>
+      </div>
       <div class="table-wrap">
         <table id="comparisons-table">
           <thead>
             <tr>
-              <th>Modelo</th>
+              <th>Modelo / Enfoque</th>
               <th>Rol</th>
-              <th>Métrica</th>
-              <th>Valor</th>
+              <th>Métrica Primaria</th>
+              <th class="num">Valor</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -201,18 +526,45 @@
       </div>
     </section>
 
-    <section class="card">
-      <h2>Principales Variables / Factores</h2>
-      <div id="features-chart"></div>
+    <section class="card" id="factores">
+      <div class="section-head">
+        <div>
+          <h2>Principales Variables y Factores Explicativos</h2>
+          <p class="section-desc">Magnitud relativa y dirección del efecto sobre el indicador objetivo (pasa el cursor para ver el identificador técnico).</p>
+        </div>
+        <div class="legend" aria-label="Leyenda de dirección del efecto">
+          <span class="legend-item"><span class="swatch pos"></span>Efecto positivo (+)</span>
+          <span class="legend-item"><span class="swatch neg"></span>Efecto negativo (−)</span>
+        </div>
+      </div>
+      <div id="features-chart" class="bar-list"></div>
     </section>
 
-    <section class="card">
-      <h2>Explorador Interactivo de Datos</h2>
+    <section class="card" id="ranking">
+      <div class="section-head">
+        <div>
+          <h2>Ranking Comparativo Interactivo</h2>
+          <p class="section-desc">Top 10 entidades/categorías según el indicador seleccionado en los datos abiertos procesados.</p>
+        </div>
+        <select id="ranking-metric-select" aria-label="Indicador para ranking" style="background: var(--surface-alt); color: var(--text); border: 1px solid var(--border-strong); border-radius: 0.5rem; padding: 0.45rem 0.75rem; font-size: 0.88rem;"></select>
+      </div>
+      <div id="ranking-chart" class="bar-list"></div>
+    </section>
+
+    <section class="card" id="explorador">
+      <div class="section-head">
+        <div>
+          <h2>Explorador Interactivo de Datos Abiertos</h2>
+          <p class="section-desc">Filtra por entidad o texto libre y descarga tu selección en formato CSV.</p>
+        </div>
+      </div>
       <div class="controls">
-        <input type="search" id="search-input" placeholder="Buscar por entidad, categoría o valor..." />
-        <select id="category-filter">
+        <input type="search" id="search-input" aria-label="Buscar registros" placeholder="Buscar por país, entidad, código o valor..." />
+        <select id="category-filter" aria-label="Filtrar por categoría">
           <option value="">Todas las categorías</option>
         </select>
+        <button type="button" id="download-csv-btn" class="btn">Descargar CSV</button>
+        <span id="records-count" class="meta-count"></span>
       </div>
       <div class="table-wrap">
         <table id="records-table">
@@ -222,17 +574,22 @@
       </div>
     </section>
 
-    <section class="card">
-      <h2>Limitaciones y Procedencia de Datos Abiertos</h2>
-      <ul id="limitations-list"></ul>
+    <section class="card" id="fuentes">
+      <div class="section-head">
+        <div>
+          <h2>Limitaciones Honestamente Reportadas y Procedencia</h2>
+          <p class="section-desc">Trazabilidad completa de fuentes abiertas con verificación criptográfica SHA-256.</p>
+        </div>
+      </div>
+      <ul id="limitations-list" class="limits-list"></ul>
       <div class="table-wrap">
         <table id="sources-table">
           <thead>
             <tr>
-              <th>Fuente</th>
-              <th>Filas</th>
+              <th>Fuente Oficial</th>
+              <th class="num">Filas</th>
               <th>Licencia</th>
-              <th>SHA-256</th>
+              <th>SHA-256 (prefijo)</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -241,9 +598,12 @@
     </section>
 
     <footer>
-      Publicado con datos abiertos verificados (cero datos sintéticos) por {{ author_name }}.
+      <span>Publicado con datos abiertos verificados (cero datos sintéticos) por {{ author_name }}.</span>
+      {% if github_url -%}
+      <span>Código y metodología completa en <a href="{{ github_url }}" target="_blank" rel="noopener">{{ github_url }}</a></span>
+      {% endif %}
     </footer>
-  </div>
+  </main>
 
   <script type="module" src="./app.js"></script>
 </body>

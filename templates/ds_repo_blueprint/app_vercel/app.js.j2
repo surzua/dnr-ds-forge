@@ -1,9 +1,11 @@
 /**
- * Interactive data explorer for {{ project_slug }}.
+ * Interactive publication-grade data explorer for {{ project_slug }}.
  * Consumes precomputed open-data bundle at ./data/bundle.json.
  */
 
 const BUNDLE_URL = "./data/bundle.json";
+const NUMBER_FMT = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 2 });
+const INT_FMT = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 });
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -13,46 +15,176 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
+function humanizeColumn(col, labelMap) {
+  if (labelMap && labelMap[col]) {
+    return labelMap[col];
+  }
+  const cleaned = String(col || "")
+    .replaceAll("_", " ")
+    .replaceAll("-", " ")
+    .trim();
+  if (!cleaned) return "Variable";
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function isYearColumn(col) {
+  const low = String(col || "").toLowerCase();
+  return low === "year" || low === "anio" || low === "año";
+}
+
+function formatCellValue(col, val) {
+  if (val === null || val === undefined || val === "") {
+    return '<span class="muted-cell">—</span>';
+  }
+  if (typeof val === "number" && Number.isFinite(val)) {
+    if (isYearColumn(col)) {
+      return String(Math.round(val));
+    }
+    return Number.isInteger(val) ? INT_FMT.format(val) : NUMBER_FMT.format(val);
+  }
+  return escapeHtml(val);
+}
+
+function formatNumber(val, digits = 2) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  return new Intl.NumberFormat("es-CL", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(val);
+}
+
 function renderComparisons(comparisons) {
   const tbody = document.querySelector("#comparisons-table tbody");
   if (!tbody) return;
   tbody.innerHTML = comparisons
-    .map(
-      (row) => `
-      <tr>
-        <td class="mono">${escapeHtml(row.model_name)}</td>
-        <td>${row.is_baseline ? "Baseline Honesto" : "Candidato"}</td>
-        <td class="mono">${escapeHtml(row.primary_metric_name)}</td>
-        <td class="mono">${Number(row.primary_metric_value).toFixed(4)}</td>
-      </tr>`
-    )
+    .map((row) => {
+      const roleCls = row.is_baseline ? "baseline" : "candidate";
+      const roleLabel = row.is_baseline ? "Baseline Honesto" : "Candidato Evaluado";
+      return `
+        <tr>
+          <td><strong>${escapeHtml(row.model_name)}</strong></td>
+          <td><span class="role-badge ${roleCls}">${roleLabel}</span></td>
+          <td class="mono">${escapeHtml(row.primary_metric_name)}</td>
+          <td class="num">${formatNumber(Number(row.primary_metric_value), 4)}</td>
+        </tr>`;
+    })
     .join("");
 }
 
-function renderFeatures(features) {
+function renderFeatures(features, labelMap) {
   const container = document.getElementById("features-chart");
   if (!container) return;
   if (!features || features.length === 0) {
-    container.innerHTML = '<p class="subtitle">Sin importancias adicionales exportadas.</p>';
+    container.innerHTML = '<p class="section-desc">Sin factores adicionales exportados.</p>';
     return;
   }
-  const parsed = features.map((item) => ({
-    name: item.feature || item.name || "variable",
-    value: Number(item.importance ?? 0),
-  }));
-  const maxAbs = Math.max(...parsed.map((p) => Math.abs(p.value)), 1e-9);
-  container.innerHTML = parsed
-    .slice(0, 10)
+
+  const parsed = features
     .map((item) => {
-      const pct = Math.max(4, Math.round((Math.abs(item.value) / maxAbs) * 100));
+      const rawName = String(item.feature || item.name || "variable");
+      const val = Number(item.importance ?? 0);
+      return {
+        rawName,
+        label: humanizeColumn(rawName, labelMap),
+        value: Number.isFinite(val) ? val : 0,
+      };
+    })
+    .slice(0, 10);
+
+  const maxAbs = Math.max(...parsed.map((p) => Math.abs(p.value)), 1e-9);
+
+  container.innerHTML = parsed
+    .map((item) => {
+      const isNegative = item.value < 0;
+      const cls = isNegative ? "neg" : "pos";
+      const dirText = isNegative ? "− Efecto negativo" : "+ Efecto positivo";
+      const signPrefix = item.value > 0 ? "+" : "";
+      const pct = Math.max(6, Math.round((Math.abs(item.value) / maxAbs) * 100));
       return `
-        <div class="bar-row">
-          <span class="mono">${escapeHtml(item.name)}</span>
-          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-          <span class="mono">${item.value.toFixed(4)}</span>
+        <div class="bar-item" title="Identificador técnico: ${escapeHtml(item.rawName)}">
+          <div class="bar-header">
+            <div class="bar-label-wrap">
+              <span class="bar-label">${escapeHtml(item.label)}</span>
+              <span class="dir-pill ${cls}">${dirText}</span>
+            </div>
+            <span class="bar-value">${signPrefix}${item.value.toFixed(4)}</span>
+          </div>
+          <div class="bar-track" role="img" aria-label="${escapeHtml(item.label)}: ${item.value.toFixed(4)}">
+            <div class="bar-fill ${cls}" style="width:${pct}%"></div>
+          </div>
         </div>`;
     })
     .join("");
+}
+
+function setupRankingChart(records, columns, categoryColumn, labelMap) {
+  const select = document.getElementById("ranking-metric-select");
+  const container = document.getElementById("ranking-chart");
+  if (!select || !container) return;
+
+  const numericCols = (columns || []).filter((col) => {
+    if (isYearColumn(col)) return false;
+    const nums = records.map((r) => r[col]).filter((v) => typeof v === "number" && Number.isFinite(v));
+    return nums.length >= 3;
+  });
+
+  if (!categoryColumn || numericCols.length === 0) {
+    container.innerHTML = '<p class="section-desc">No hay dimensiones categóricas y numéricas suficientes para ranking.</p>';
+    select.style.display = "none";
+    return;
+  }
+
+  select.innerHTML = numericCols
+    .map((col) => `<option value="${escapeHtml(col)}">${escapeHtml(humanizeColumn(col, labelMap))}</option>`)
+    .join("");
+
+  function paintRanking() {
+    const metric = select.value;
+    const buckets = new Map();
+    for (const row of records) {
+      const cat = row[categoryColumn];
+      const val = row[metric];
+      if (!cat || typeof val !== "number" || !Number.isFinite(val)) continue;
+      const key = String(cat);
+      const acc = buckets.get(key) || { sum: 0, count: 0 };
+      acc.sum += val;
+      acc.count += 1;
+      buckets.set(key, acc);
+    }
+
+    const ranked = [...buckets.entries()]
+      .map(([name, acc]) => ({ name, avg: acc.sum / acc.count, count: acc.count }))
+      .sort((a, b) => b.avg - a.avg)
+      .slice(0, 10);
+
+    if (ranked.length === 0) {
+      container.innerHTML = '<p class="section-desc">Sin registros válidos para este indicador.</p>';
+      return;
+    }
+
+    const maxVal = Math.max(...ranked.map((r) => Math.abs(r.avg)), 1e-9);
+    container.innerHTML = ranked
+      .map((item, idx) => {
+        const pct = Math.max(6, Math.round((Math.abs(item.avg) / maxVal) * 100));
+        return `
+          <div class="bar-item">
+            <div class="bar-header">
+              <div class="bar-label-wrap">
+                <span class="bar-label">${idx + 1}. ${escapeHtml(item.name)}</span>
+                <span class="dir-pill pos" style="background:var(--info-soft);color:#7dd3fc;">${item.count} obs.</span>
+              </div>
+              <span class="bar-value">${NUMBER_FMT.format(item.avg)}</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill rank" style="width:${pct}%"></div>
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  select.addEventListener("change", paintRanking);
+  paintRanking();
 }
 
 function renderLimitationsAndSources(limitations, sources) {
@@ -69,8 +201,8 @@ function renderLimitationsAndSources(limitations, sources) {
         (src) => `
         <tr>
           <td><a href="${escapeHtml(src.source_url)}" target="_blank" rel="noopener">${escapeHtml(src.source_name)}</a></td>
-          <td class="mono">${Number(src.row_count || 0).toLocaleString("es-CL")}</td>
-          <td>${escapeHtml(src.license || "")}</td>
+          <td class="num">${INT_FMT.format(Number(src.row_count || 0))}</td>
+          <td>${escapeHtml(src.license || "Datos Abiertos")}</td>
           <td class="mono">${escapeHtml(String(src.sha256 || "").slice(0, 16))}</td>
         </tr>`
       )
@@ -78,44 +210,96 @@ function renderLimitationsAndSources(limitations, sources) {
   }
 }
 
-function setupRecordsExplorer(records, columns, categoryColumn) {
+function downloadCsv(rows, columns, labelMap) {
+  const header = columns.map((c) => `"${humanizeColumn(c, labelMap).replaceAll('"', '""')}"`).join(",");
+  const lines = rows.map((row) =>
+    columns
+      .map((c) => {
+        const v = row[c];
+        if (v === null || v === undefined) return "";
+        return `"${String(v).replaceAll('"', '""')}"`;
+      })
+      .join(",")
+  );
+  const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8;" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "{{ project_slug }}_filtrado.csv";
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
+function setupRecordsExplorer(records, columns, categoryColumn, labelMap) {
   const thead = document.querySelector("#records-table thead");
   const tbody = document.querySelector("#records-table tbody");
   const searchInput = document.getElementById("search-input");
   const categorySelect = document.getElementById("category-filter");
+  const countEl = document.getElementById("records-count");
+  const downloadBtn = document.getElementById("download-csv-btn");
 
   if (!thead || !tbody) return;
   const visibleCols = (columns || []).slice(0, 8);
-  thead.innerHTML = `<tr>${visibleCols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
+  const numericColSet = new Set(
+    visibleCols.filter((c) => records.some((r) => typeof r[c] === "number"))
+  );
+
+  thead.innerHTML = `<tr>${visibleCols
+    .map((c) => {
+      const cls = numericColSet.has(c) ? ' class="num"' : "";
+      return `<th${cls} title="Columna técnica: ${escapeHtml(c)}">${escapeHtml(humanizeColumn(c, labelMap))}</th>`;
+    })
+    .join("")}</tr>`;
 
   if (categorySelect && categoryColumn) {
     const uniqueCats = [...new Set(records.map((r) => String(r[categoryColumn] ?? "")).filter(Boolean))].sort();
     categorySelect.innerHTML =
-      '<option value="">Todas las categorías</option>' +
-      uniqueCats.slice(0, 100).map((cat) => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`).join("");
+      `<option value="">Todas (${uniqueCats.length} categorías)</option>` +
+      uniqueCats
+        .slice(0, 200)
+        .map((cat) => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`)
+        .join("");
   }
+
+  let currentFiltered = records;
 
   function paint() {
     const q = (searchInput?.value || "").trim().toLowerCase();
     const cat = categorySelect?.value || "";
-    const filtered = records.filter((row) => {
+    currentFiltered = records.filter((row) => {
       if (cat && categoryColumn && String(row[categoryColumn] ?? "") !== cat) {
         return false;
       }
       if (!q) return true;
       return visibleCols.some((c) => String(row[c] ?? "").toLowerCase().includes(q));
     });
-    tbody.innerHTML = filtered
+
+    if (countEl) {
+      const shown = Math.min(currentFiltered.length, 60);
+      countEl.textContent = `Mostrando ${shown} de ${INT_FMT.format(currentFiltered.length)} registros filtrados`;
+    }
+
+    if (currentFiltered.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="${visibleCols.length}" class="muted-cell">Sin coincidencias para los filtros seleccionados.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = currentFiltered
       .slice(0, 60)
       .map(
         (row) =>
-          `<tr>${visibleCols.map((c) => `<td>${escapeHtml(row[c])}</td>`).join("")}</tr>`
+          `<tr>${visibleCols
+            .map((c) => {
+              const cls = numericColSet.has(c) ? ' class="num"' : "";
+              return `<td${cls}>${formatCellValue(c, row[c])}</td>`;
+            })
+            .join("")}</tr>`
       )
       .join("");
   }
 
   searchInput?.addEventListener("input", paint);
   categorySelect?.addEventListener("change", paint);
+  downloadBtn?.addEventListener("click", () => downloadCsv(currentFiltered, visibleCols, labelMap));
   paint();
 }
 
@@ -125,10 +309,12 @@ async function bootstrap() {
     throw new Error(`Failed to load ${BUNDLE_URL}: HTTP ${response.status}`);
   }
   const bundle = await response.json();
+  const labelMap = bundle.column_labels || {};
   renderComparisons(bundle.comparisons || []);
-  renderFeatures(bundle.top_features || []);
+  renderFeatures(bundle.top_features || [], labelMap);
+  setupRankingChart(bundle.records || [], bundle.columns || [], bundle.category_column || "", labelMap);
   renderLimitationsAndSources(bundle.limitations || [], bundle.sources || []);
-  setupRecordsExplorer(bundle.records || [], bundle.columns || [], bundle.category_column || "");
+  setupRecordsExplorer(bundle.records || [], bundle.columns || [], bundle.category_column || "", labelMap);
 }
 
 bootstrap().catch((err) => {

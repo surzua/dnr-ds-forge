@@ -59,16 +59,20 @@ class BaseAgent:
         response_model: type[TModel],
         temperature: float = 0.15,
         max_tokens: int = 4096,
+        image_paths: list[Path] | None = None,
     ) -> tuple[TModel, LLMResponse]:
-        parsed, response = self.ctx.router.complete_structured(
-            tier=tier,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            response_model=response_model,
-            phase=self.phase_name,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        kwargs: dict[str, object] = {
+            "tier": tier,
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "response_model": response_model,
+            "phase": self.phase_name,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if image_paths:
+            kwargs["image_paths"] = image_paths
+        parsed, response = self.ctx.router.complete_structured(**kwargs)  # type: ignore[arg-type]
         self.ctx.checkpoint.tokens_used = self.ctx.router.budget_guard.total_tokens
         self.ctx.checkpoint.llm_calls_by_phase = dict(self.ctx.router.budget_guard.calls_by_phase)
         self.logger.info(
