@@ -1,0 +1,924 @@
+"""Agent 6: SoftwareCraftAndPublisherAgent — Blueprint packaging, 4 Quality Gates, private GitHub + dual preview deploy."""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import shutil
+from pathlib import Path
+from typing import Any, Literal
+
+from jinja2 import Environment, FileSystemLoader
+from pydantic import BaseModel, Field
+
+from dnr_ds_forge.agents.base import BaseAgent
+from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.pipeline_contracts import (
+    DataManifestArtifact,
+    DeploymentCardArtifact,
+    EDAReportArtifact,
+    ModelingResultArtifact,
+    ProblemSpecArtifact,
+    ReviewerDecision,
+    ValidationCardArtifact,
+)
+from dnr_ds_forge.publishers.github_manager import GitHubRepoManager
+from dnr_ds_forge.publishers.hf_spaces_deployer import HFSpacesDeployer
+from dnr_ds_forge.publishers.vercel_deployer import VercelDeployer
+from dnr_ds_forge.sandbox.code_runner import SandboxCodeRunner
+from dnr_ds_forge.sandbox.quality_gates import (
+    QualityGatesReport,
+    _find_ruff_executable,
+    run_all_quality_gates,
+)
+
+
+class QualityGateFailureError(RuntimeError):
+    """Raised when one or more of the 4 deterministic Quality Gates fail prior to publishing."""
+
+    def __init__(self, report: QualityGatesReport) -> None:
+        self.report = report
+        super().__init__(
+            "Pre-GitHub Quality Gates failed (zero AI slop guardrail — nothing published):\n"
+            + report.summary_text()
+        )
+
+
+CRAFT_EDITORIAL_SYSTEM_PROMPT = """\
+Eres un Staff Data Scientist & Developer Advocate preparando un proyecto real de portafolio senior para GitHub, LinkedIn, Reddit y X.
+
+TU MISIÓN:
+1. Redactar un tagline ejecutivo conciso (`executive_tagline`) y un hallazgo principal (`headline_finding`) en español basados ÚNICAMENTE en los números reales entregados.
+2. Proponer entre 5 y 8 topics limpios de GitHub en inglés/minúsculas (`github_topics`, formato slug `[a-z0-9-]`, p. ej. `data-science`, `open-data`, `chile`, `python`, `reproducible-research`).
+3. Escribir 3 borradores listos para publicar en `LAUNCH_KIT.md`:
+   - `linkedin_draft`: post en español con gancho claro, pregunta ciudadana, hallazgo cuantificado real, honestidad metodológica (baseline vs. modelo y limitaciones) y placeholders literales `{APP_URL}` y `{GITHUB_URL}`.
+   - `reddit_draft`: post transparente y no promocional para `r/chile` y `r/datascience` detallando fuentes abiertas, hallazgos y limitaciones, incluyendo `{APP_URL}` y `{GITHUB_URL}`.
+   - `x_draft`: hilo breve de 3 tweets numerados (1/3, 2/3, 3/3) con los números reales y `{APP_URL}` / `{GITHUB_URL}`.
+
+REGLAS ABSOLUTAS:
+- Jamás inventes cifras, fechas ni porcentajes que no estén en el contexto provisto.
+- Si el proyecto pivotó a inferencia estadística/descriptiva (`descriptive_inference`), celébrenlo con rigor honesto en lugar de vender ML mágico.
+- Sé conciso y directo para que la salida JSON sea siempre válida y completa.
+"""
+
+GATE_HEAL_SYSTEM_PROMPT = """\
+Eres un Senior Python & Data Engineering Software Craftsman corrigiendo fallas en los Quality Gates de un repositorio de Data Science antes de subirlo a GitHub.
+
+REGLAS:
+- Corrige únicamente los archivos necesarios (`files_to_patch`) para que pasen `ruff check`, `pytest -q` (con tests reales, JAMÁS `assert True`), y el smoke test de UI.
+- No borres tests reales ni agregues aserciones triviales (`assert True`).
+- No introduzcas secretos ni datos sintéticos.
+- Devuelve solo los archivos modificados completos con rutas relativas al workspace.
+"""
+
+
+class EditorialCraftOutput(BaseModel):
+    """Structured LLM copywriting for README, GitHub metadata, and LAUNCH_KIT.md."""
+
+    executive_tagline: str = Field(min_length=15, max_length=220)
+    headline_finding: str = Field(min_length=20, max_length=700)
+    github_topics: list[str] = Field(min_length=3, max_length=10)
+    linkedin_draft: str = Field(min_length=60)
+    reddit_draft: str = Field(min_length=60)
+    x_draft: str = Field(min_length=40)
+
+
+class QualityGatePatchResponse(BaseModel):
+    """Structured self-heal patch returned by LLM when a Quality Gate fails."""
+
+    files_to_patch: dict[str, str] = Field(default_factory=dict)
+    rationale: str = ""
+
+
+def _build_precomputed_vercel_bundle(
+    *,
+    workspace_dir: Path,
+    problem_spec: ProblemSpecArtifact,
+    data_manifest: DataManifestArtifact,
+    eda_report: EDAReportArtifact,
+    modeling_result: ModelingResultArtifact,
+    validation_card: ValidationCardArtifact,
+    max_records: int = 400,
+) -> dict[str, Any]:
+    """Export real processed data + verified model metrics to a compact JSON bundle for Vercel."""
+    clean_csv = workspace_dir / "data" / "processed" / "dataset_clean.csv"
+    records: list[dict[str, Any]] = []
+    columns: list[str] = []
+    category_column = ""
+
+    if clean_csv.exists():
+        with clean_csv.open("r", encoding="utf-8", errors="replace") as fh:
+            reader = csv.DictReader(fh)
+            columns = list(reader.fieldnames or [])
+            for idx, row in enumerate(reader):
+                if idx >= max_records:
+                    break
+                cleaned_row: dict[str, Any] = {}
+                for k, v in row.items():
+                    if v is None or v == "":
+                        cleaned_row[k] = None
+                    else:
+                        try:
+                            num = float(v)
+                            cleaned_row[k] = round(num, 4) if math.isfinite(num) else str(v)
+                        except ValueError:
+                            cleaned_row[k] = v
+                records.append(cleaned_row)
+
+        # Pick first non-numeric categorical column for the interactive dropdown filter
+        for col in columns:
+            vals = [r.get(col) for r in records[:40] if r.get(col) is not None]
+            if vals and all(isinstance(v, str) for v in vals):
+                category_column = col
+                break
+
+    return {
+        "metadata": {
+            "project_slug": problem_spec.project_slug,
+            "title": problem_spec.title,
+            "executive_question": problem_spec.executive_question,
+            "ds_task_family": problem_spec.ds_task_family.value,
+            "split_strategy": modeling_result.split_strategy,
+            "row_count_clean": eda_report.row_count_clean,
+            "column_count": eda_report.column_count,
+            "temporal_coverage": eda_report.temporal_coverage,
+        },
+        "comparisons": [row.model_dump(mode="json") for row in modeling_result.comparisons],
+        "top_features": modeling_result.top_features_or_shap[:12],
+        "limitations": validation_card.limitations,
+        "sources": [
+            {
+                "source_name": vf.source_name,
+                "source_url": vf.source_url,
+                "row_count": vf.row_count,
+                "license": vf.license,
+                "sha256": vf.sha256,
+            }
+            for vf in data_manifest.verified_files
+        ],
+        "columns": columns,
+        "category_column": category_column,
+        "records": records,
+    }
+
+
+def _generate_streamlit_app_tests(project_slug: str) -> str:
+    """Generate non-trivial unit tests for the Streamlit portfolio app logic."""
+    return f'''"""Non-trivial tests for Streamlit portfolio app logic ({project_slug})."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.main import (
+    build_group_summary,
+    compute_kpi_summary,
+    detect_column_roles,
+    filter_records,
+    load_project_bundle,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_app_loads_verified_project_bundle() -> None:
+    bundle = load_project_bundle(ROOT)
+    assert len(bundle["records"]) > 0
+    assert len(bundle["columns"]) >= 2
+    assert isinstance(bundle["modeling"], dict)
+    assert "comparisons" in bundle["modeling"]
+
+
+def test_app_detects_column_roles_and_filters_dataset() -> None:
+    bundle = load_project_bundle(ROOT)
+    columns = bundle["columns"]
+    records = bundle["records"]
+    roles = detect_column_roles(columns, records)
+    assert len(roles["numeric"]) + len(roles["categorical"]) == len(columns)
+
+    if roles["categorical"]:
+        cat_col = roles["categorical"][0]
+        first_val = next(str(r[cat_col]) for r in records if r.get(cat_col) is not None)
+        sliced = filter_records(records, category_col=cat_col, selected_categories=[first_val])
+        assert len(sliced) > 0
+        assert all(str(r.get(cat_col)) == first_val for r in sliced)
+
+
+def test_app_kpi_summary_and_group_ranking() -> None:
+    bundle = load_project_bundle(ROOT)
+    columns = bundle["columns"]
+    records = bundle["records"]
+    kpis = compute_kpi_summary(bundle, records)
+    assert kpis["rows_filtered"] == len(records)
+    assert kpis["rows_total"] == len(records)
+    assert kpis["verified_sources"] >= 1
+
+    roles = detect_column_roles(columns, records)
+    if roles["categorical"] and roles["numeric"]:
+        ranked = build_group_summary(records, roles["categorical"][0], roles["numeric"][0], top_n=5)
+        assert 1 <= len(ranked) <= 5
+        assert "mean" in ranked[0]
+'''
+
+
+def _generate_vercel_app_tests(project_slug: str) -> str:
+    """Generate non-trivial unit tests for the Vercel static precomputed web bundle."""
+    return f'''"""Non-trivial tests for Vercel static web bundle ({project_slug})."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_DIR = ROOT / "app"
+
+
+def test_vercel_required_static_files_exist() -> None:
+    for rel in ("index.html", "app.js", "vercel.json", "data/bundle.json"):
+        target = APP_DIR / rel
+        assert target.is_file(), f"Missing static asset: {{rel}}"
+        assert target.stat().st_size > 20
+
+
+def test_vercel_config_is_valid_json() -> None:
+    cfg = json.loads((APP_DIR / "vercel.json").read_text(encoding="utf-8"))
+    assert isinstance(cfg, dict)
+    assert cfg.get("cleanUrls") is True
+
+
+def test_vercel_precomputed_bundle_schema_and_provenance() -> None:
+    bundle = json.loads((APP_DIR / "data" / "bundle.json").read_text(encoding="utf-8"))
+    assert bundle["metadata"]["project_slug"] == {project_slug!r}
+    assert len(bundle["comparisons"]) >= 1
+    assert len(bundle["sources"]) >= 1
+    assert all(len(src["sha256"]) == 64 for src in bundle["sources"])
+    assert len(bundle["records"]) >= 1
+'''
+
+
+def _replace_link_placeholders(text: str, *, github_url: str | None, app_url: str | None) -> str:
+    gh = github_url or "[URL del repositorio al publicar]"
+    app = app_url or "[URL de la app al publicar]"
+    return text.replace("{GITHUB_URL}", gh).replace("{APP_URL}", app)
+
+
+class SoftwareCraftAndPublisherAgent(BaseAgent):
+    """Agent 6: Packages the validated project, enforces 4 Quality Gates, and deploys private previews."""
+
+    name = "SoftwareCraftAndPublisherAgent"
+    phase_name = "packaging"
+
+    def run(
+        self,
+        *,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        validation_card: ValidationCardArtifact,
+        workspace_dir: Path,
+        platform_override: Literal["hf_spaces", "vercel"] | None = None,
+        dry_run: bool = False,
+        install_deps: bool = True,
+        code_runner: SandboxCodeRunner | None = None,
+        github_manager: GitHubRepoManager | None = None,
+        hf_deployer: HFSpacesDeployer | None = None,
+        vercel_deployer: VercelDeployer | None = None,
+        revision_instruction: str | None = None,
+    ) -> tuple[DeploymentCardArtifact, Path]:
+        if (
+            validation_card.decision != ReviewerDecision.APPROVE_MODEL
+            or not validation_card.leakage_audit_passed
+        ):
+            raise ValueError(
+                "Refusing to package unapproved or leaky model: "
+                f"decision={validation_card.decision.value}, "
+                f"leakage_audit_passed={validation_card.leakage_audit_passed}."
+            )
+
+        ws = workspace_dir.resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+        target_platform: Literal["hf_spaces", "vercel"] = (
+            platform_override or problem_spec.preferred_deployment_platform
+        )
+
+        # 1. Generate editorial README tagline, headline finding, GitHub topics, and LAUNCH_KIT drafts
+        editorial = self._generate_editorial_craft(
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            eda_report=eda_report,
+            modeling_result=modeling_result,
+            validation_card=validation_card,
+            target_platform=target_platform,
+            revision_instruction=revision_instruction,
+        )
+
+        # 2. Render full portfolio repository blueprint + app + app tests
+        self._render_repository_blueprint(
+            workspace_dir=ws,
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            eda_report=eda_report,
+            modeling_result=modeling_result,
+            validation_card=validation_card,
+            editorial=editorial,
+            target_platform=target_platform,
+            github_url=None,
+            app_url=None,
+        )
+
+        # 3. Provision app runtime deps in isolated workspace .venv if needed
+        runner = code_runner or SandboxCodeRunner(
+            ws,
+            default_timeout_seconds=self.ctx.settings.forge.sandbox.command_timeout_seconds,
+        )
+        if install_deps:
+            runner.venv_manager.ensure_app_packages(target_platform=target_platform)
+
+        # 4. Run 4 deterministic Quality Gates with bounded self-heal
+        report = self._enforce_quality_gates_with_self_heal(
+            workspace_dir=ws,
+            target_platform=target_platform,
+            runner=runner,
+        )
+        if not report.all_passed:
+            raise QualityGateFailureError(report)
+
+        # 5. Private-first publishing (GitHub private repo + HF Spaces / Vercel preview)
+        private_github_url: str | None = None
+        preview_app_url: str | None = None
+
+        if not dry_run:
+            gh_mgr = github_manager or self._build_github_manager()
+            repo_info = gh_mgr.create_or_get_repo(
+                problem_spec.project_slug,
+                description=editorial.executive_tagline,
+                private=True,
+                topics=editorial.github_topics,
+            )
+            private_github_url = repo_info.html_url
+
+            if target_platform == "hf_spaces":
+                hf = hf_deployer or self._build_hf_deployer()
+                space_info = hf.deploy_workspace(
+                    ws,
+                    slug=problem_spec.project_slug,
+                    title=problem_spec.title,
+                    private=True,
+                )
+                preview_app_url = space_info.space_url
+            else:
+                vc = vercel_deployer or self._build_vercel_deployer()
+                deploy_info = vc.deploy_directory(
+                    ws / "app",
+                    project_name=problem_spec.project_slug,
+                    target="preview",
+                )
+                preview_app_url = deploy_info.url
+
+            # Re-render README.md and docs/LAUNCH_KIT.md with concrete preview/private links
+            self._render_docs_with_links(
+                workspace_dir=ws,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                editorial=editorial,
+                target_platform=target_platform,
+                github_url=private_github_url,
+                app_url=preview_app_url,
+            )
+
+            # Final push to private GitHub repo + attach preview homepage
+            gh_mgr.push_workspace(
+                ws,
+                repo_info=repo_info,
+                commit_message=(
+                    f"chore: apply review revision ({revision_instruction[:60]})"
+                    if revision_instruction
+                    else f"feat: reproducible DS portfolio release for {problem_spec.project_slug}"
+                ),
+            )
+            if preview_app_url:
+                gh_mgr.update_repo_metadata(
+                    problem_spec.project_slug,
+                    homepage=preview_app_url,
+                )
+
+        linkedin_final = _replace_link_placeholders(
+            editorial.linkedin_draft,
+            github_url=private_github_url,
+            app_url=preview_app_url,
+        )
+        reddit_final = _replace_link_placeholders(
+            editorial.reddit_draft,
+            github_url=private_github_url,
+            app_url=preview_app_url,
+        )
+        x_final = _replace_link_placeholders(
+            editorial.x_draft,
+            github_url=private_github_url,
+            app_url=preview_app_url,
+        )
+
+        card = DeploymentCardArtifact(
+            project_slug=problem_spec.project_slug,
+            dnr_id=problem_spec.dnr_id,
+            target_platform=target_platform,
+            private_github_url=private_github_url,
+            preview_app_url=preview_app_url,
+            quality_gates=report.gates,
+            launch_kit_path="docs/LAUNCH_KIT.md",
+            linkedin_draft=linkedin_final,
+            reddit_draft=reddit_final,
+            x_draft=x_final,
+        )
+        artifact_path = self.save_artifact("06_deployment_card.json", card)
+        return card, artifact_path
+
+    def _generate_editorial_craft(
+        self,
+        *,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        validation_card: ValidationCardArtifact,
+        target_platform: Literal["hf_spaces", "vercel"],
+        revision_instruction: str | None,
+    ) -> EditorialCraftOutput:
+        context = {
+            "project_slug": problem_spec.project_slug,
+            "title": problem_spec.title,
+            "executive_question": problem_spec.executive_question,
+            "community_value_proposition": problem_spec.community_value_proposition,
+            "ds_task_family": problem_spec.ds_task_family.value,
+            "target_platform": target_platform,
+            "row_count_clean": eda_report.row_count_clean,
+            "temporal_coverage": eda_report.temporal_coverage,
+            "sources": [
+                {"name": vf.source_name, "url": vf.source_url, "rows": vf.row_count}
+                for vf in data_manifest.verified_files
+            ],
+            "split_strategy": modeling_result.split_strategy,
+            "baseline_metric_value": modeling_result.baseline_metric_value,
+            "best_model_name": modeling_result.best_model_name,
+            "best_model_metric_value": modeling_result.best_model_metric_value,
+            "beats_baseline": modeling_result.beats_baseline,
+            "comparisons": [c.model_dump(mode="json") for c in modeling_result.comparisons],
+            "baseline_comparison_summary": validation_card.baseline_comparison_summary,
+            "citizen_impact_translation": validation_card.citizen_impact_translation,
+            "limitations": validation_card.limitations,
+        }
+        revision_block = (
+            f"\nINSTRUCCIÓN DE REVISIÓN DEL USUARIO (/revise): {revision_instruction}\n"
+            if revision_instruction
+            else ""
+        )
+        user_prompt = (
+            "Genera el material editorial senior (README tagline, hallazgo principal, GitHub topics "
+            "y borradores de LAUNCH_KIT.md) usando exclusivamente los hechos verificados:\n\n"
+            f"{json.dumps(context, ensure_ascii=False, indent=2)}"
+            f"{revision_block}"
+        )
+        editorial, _ = self.call_structured(
+            tier=CapabilityTier.REASONING,
+            system_prompt=CRAFT_EDITORIAL_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_model=EditorialCraftOutput,
+            temperature=0.25,
+            max_tokens=4096,
+        )
+        return editorial
+
+    def _template_env(self) -> Environment:
+        templates_dir = self.ctx.settings.root_dir / "templates" / "ds_repo_blueprint"
+        if not templates_dir.exists():
+            # Fallback relative to installed package root
+            templates_dir = Path(__file__).resolve().parents[3] / "templates" / "ds_repo_blueprint"
+        return Environment(
+            loader=FileSystemLoader(str(templates_dir)),
+            autoescape=False,
+            keep_trailing_newline=True,
+        )
+
+    def _build_template_context(
+        self,
+        *,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        validation_card: ValidationCardArtifact,
+        editorial: EditorialCraftOutput,
+        target_platform: Literal["hf_spaces", "vercel"],
+        github_url: str | None,
+        app_url: str | None,
+    ) -> dict[str, Any]:
+        primary_metric_name = (
+            modeling_result.comparisons[0].primary_metric_name
+            if modeling_result.comparisons
+            else problem_spec.primary_ds_metric
+        )
+        comparisons_view = [
+            {
+                "model_name": row.model_name,
+                "is_baseline": row.is_baseline,
+                "primary_metric_name": row.primary_metric_name,
+                "primary_metric_value": row.primary_metric_value,
+                "secondary_display": (
+                    ", ".join(f"{k}={v:.4f}" for k, v in row.secondary_metrics.items())
+                    if row.secondary_metrics
+                    else "—"
+                ),
+            }
+            for row in modeling_result.comparisons
+        ]
+        verified_view = [
+            {
+                "source_name": vf.source_name,
+                "source_url": vf.source_url,
+                "filename": Path(vf.local_path).name,
+                "row_count": vf.row_count,
+                "column_count": len(vf.column_names),
+                "license": vf.license,
+                "sha256": vf.sha256,
+            }
+            for vf in data_manifest.verified_files
+        ]
+        runtime_deps = [
+            "pandas>=2.2.0",
+            "numpy>=1.26.0",
+            "openpyxl>=3.1.0",
+            "httpx>=0.27.0",
+            "scikit-learn>=1.5.0",
+            "scipy>=1.13.0",
+            "statsmodels>=0.14.0",
+            "joblib>=1.4.0",
+        ]
+        if target_platform == "hf_spaces":
+            runtime_deps.append("streamlit>=1.39.0")
+
+        ruff_targets = "src app tests" if target_platform == "hf_spaces" else "src tests"
+        ruff_src_list = (
+            '"src", "app", "tests"' if target_platform == "hf_spaces" else '"src", "tests"'
+        )
+
+        return {
+            "project_slug": problem_spec.project_slug,
+            "title": problem_spec.title,
+            "short_description": editorial.executive_tagline.replace('"', "'")[:180],
+            "executive_tagline": editorial.executive_tagline,
+            "executive_question": problem_spec.executive_question,
+            "community_value_proposition": problem_spec.community_value_proposition,
+            "headline_finding": editorial.headline_finding,
+            "ds_task_family": problem_spec.ds_task_family.value,
+            "split_strategy": modeling_result.split_strategy,
+            "primary_metric_name": primary_metric_name,
+            "baseline_metric_value": modeling_result.baseline_metric_value,
+            "best_model_name": modeling_result.best_model_name,
+            "best_model_metric_value": modeling_result.best_model_metric_value,
+            "beats_baseline": modeling_result.beats_baseline,
+            "reproducibility_verified": modeling_result.reproducibility_verified,
+            "comparisons": comparisons_view,
+            "decision": validation_card.decision.value,
+            "leakage_audit_passed": validation_card.leakage_audit_passed,
+            "baseline_comparison_summary": validation_card.baseline_comparison_summary,
+            "citizen_impact_translation": validation_card.citizen_impact_translation,
+            "limitations": validation_card.limitations,
+            "explicit_non_goals": problem_spec.explicit_non_goals,
+            "verified_files": verified_view,
+            "processed_dataset_path": eda_report.processed_dataset_path,
+            "row_count_clean": eda_report.row_count_clean,
+            "column_count": eda_report.column_count,
+            "temporal_coverage": eda_report.temporal_coverage,
+            "missingness_summary": eda_report.missingness_summary,
+            "outlier_notes": eda_report.outlier_notes,
+            "preliminary_findings": eda_report.preliminary_findings,
+            "target_platform": target_platform,
+            "runtime_dependencies": runtime_deps,
+            "ruff_targets": ruff_targets,
+            "ruff_src_list": ruff_src_list,
+            "author_name": "Sebastian Urzua",
+            "author_email": f"{self.ctx.settings.github_owner}@users.noreply.github.com",
+            "github_url": github_url,
+            "app_url": app_url,
+            "linkedin_draft": _replace_link_placeholders(
+                editorial.linkedin_draft, github_url=github_url, app_url=app_url
+            ),
+            "reddit_draft": _replace_link_placeholders(
+                editorial.reddit_draft, github_url=github_url, app_url=app_url
+            ),
+            "x_draft": _replace_link_placeholders(
+                editorial.x_draft, github_url=github_url, app_url=app_url
+            ),
+        }
+
+    def _render_repository_blueprint(
+        self,
+        *,
+        workspace_dir: Path,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        validation_card: ValidationCardArtifact,
+        editorial: EditorialCraftOutput,
+        target_platform: Literal["hf_spaces", "vercel"],
+        github_url: str | None,
+        app_url: str | None,
+    ) -> None:
+        env = self._template_env()
+        tpl_ctx = self._build_template_context(
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            eda_report=eda_report,
+            modeling_result=modeling_result,
+            validation_card=validation_card,
+            editorial=editorial,
+            target_platform=target_platform,
+            github_url=github_url,
+            app_url=app_url,
+        )
+
+        # Always-rendered repository infrastructure files
+        core_renders = {
+            ".github/workflows/ci.yml": ".github/workflows/ci.yml.j2",
+            "Makefile": "Makefile.j2",
+            "pyproject.toml": "pyproject.toml.j2",
+            ".gitignore": ".gitignore.j2",
+            "README.md": "README.md.j2",
+            "docs/LAUNCH_KIT.md": "docs/LAUNCH_KIT.md.j2",
+        }
+        for out_rel, tpl_name in core_renders.items():
+            dest = workspace_dir / out_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(env.get_template(tpl_name).render(**tpl_ctx), encoding="utf-8")
+
+        # Preserve richer Agent 3 / Agent 5 docs if already present; render fallback if missing
+        if not (workspace_dir / "docs" / "DATA_DICTIONARY.md").exists():
+            dest = workspace_dir / "docs" / "DATA_DICTIONARY.md"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(
+                env.get_template("docs/DATA_DICTIONARY.md.j2").render(**tpl_ctx),
+                encoding="utf-8",
+            )
+        if not (workspace_dir / "docs" / "MODEL_CARD.md").exists():
+            dest = workspace_dir / "docs" / "MODEL_CARD.md"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(
+                env.get_template("docs/MODEL_CARD.md.j2").render(**tpl_ctx),
+                encoding="utf-8",
+            )
+
+        # Ensure app/ directory reflects the selected platform cleanly
+        app_dir = workspace_dir / "app"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        tests_dir = workspace_dir / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+
+        if target_platform == "hf_spaces":
+            for stale in ("index.html", "app.js", "vercel.json"):
+                stale_path = app_dir / stale
+                if stale_path.exists():
+                    stale_path.unlink()
+            if (app_dir / "data").exists():
+                shutil.rmtree(app_dir / "data")
+
+            (app_dir / "__init__.py").write_text(
+                '"""Streamlit portfolio application package."""\n', encoding="utf-8"
+            )
+            (app_dir / "Dockerfile").write_text(
+                env.get_template("app_streamlit/Dockerfile.j2").render(**tpl_ctx),
+                encoding="utf-8",
+            )
+            (app_dir / "main.py").write_text(
+                env.get_template("app_streamlit/main.py.j2").render(**tpl_ctx),
+                encoding="utf-8",
+            )
+            (tests_dir / "test_app_logic.py").write_text(
+                _generate_streamlit_app_tests(problem_spec.project_slug),
+                encoding="utf-8",
+            )
+        else:
+            for stale in ("main.py", "Dockerfile", "__init__.py"):
+                stale_path = app_dir / stale
+                if stale_path.exists():
+                    stale_path.unlink()
+
+            bundle = _build_precomputed_vercel_bundle(
+                workspace_dir=workspace_dir,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+            )
+            bundle_path = app_dir / "data" / "bundle.json"
+            bundle_path.parent.mkdir(parents=True, exist_ok=True)
+            bundle_path.write_text(
+                json.dumps(bundle, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (app_dir / "vercel.json").write_text(
+                env.get_template("app_vercel/vercel.json.j2").render(**tpl_ctx),
+                encoding="utf-8",
+            )
+            (app_dir / "index.html").write_text(
+                env.get_template("app_vercel/index.html.j2").render(**tpl_ctx),
+                encoding="utf-8",
+            )
+            (app_dir / "app.js").write_text(
+                env.get_template("app_vercel/app.js.j2").render(**tpl_ctx),
+                encoding="utf-8",
+            )
+            (tests_dir / "test_app_logic.py").write_text(
+                _generate_vercel_app_tests(problem_spec.project_slug),
+                encoding="utf-8",
+            )
+
+    def _render_docs_with_links(
+        self,
+        *,
+        workspace_dir: Path,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        validation_card: ValidationCardArtifact,
+        editorial: EditorialCraftOutput,
+        target_platform: Literal["hf_spaces", "vercel"],
+        github_url: str | None,
+        app_url: str | None,
+    ) -> None:
+        env = self._template_env()
+        tpl_ctx = self._build_template_context(
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            eda_report=eda_report,
+            modeling_result=modeling_result,
+            validation_card=validation_card,
+            editorial=editorial,
+            target_platform=target_platform,
+            github_url=github_url,
+            app_url=app_url,
+        )
+        (workspace_dir / "README.md").write_text(
+            env.get_template("README.md.j2").render(**tpl_ctx), encoding="utf-8"
+        )
+        (workspace_dir / "docs" / "LAUNCH_KIT.md").write_text(
+            env.get_template("docs/LAUNCH_KIT.md.j2").render(**tpl_ctx), encoding="utf-8"
+        )
+
+    def _enforce_quality_gates_with_self_heal(
+        self,
+        *,
+        workspace_dir: Path,
+        target_platform: Literal["hf_spaces", "vercel"],
+        runner: SandboxCodeRunner,
+    ) -> QualityGatesReport:
+        sandbox_cfg = self.ctx.settings.forge.sandbox
+        max_attempts = max(1, sandbox_cfg.max_self_heal_attempts)
+
+        # Auto-apply safe mechanical ruff fixes before the first gate evaluation
+        ruff_bin = _find_ruff_executable(runner)
+        if ruff_bin:
+            fix_targets = [
+                d
+                for d in ("src", "app", "tests")
+                if (workspace_dir / d).exists() and any((workspace_dir / d).rglob("*.py"))
+            ]
+            if fix_targets:
+                runner.run_command([ruff_bin, "check", "--fix", *fix_targets], timeout_seconds=60)
+
+        report = run_all_quality_gates(
+            workspace_dir,
+            target_platform=target_platform,
+            code_runner=runner,
+            max_single_file_mb=float(sandbox_cfg.max_single_file_mb),
+            max_repo_size_mb=float(sandbox_cfg.max_repo_size_mb),
+        )
+        if report.all_passed:
+            return report
+
+        # Bounded LLM self-heal for lint/test/UI issues (never bypasses security/size gate!)
+        for attempt in range(1, max_attempts):
+            failed_names = {g.gate_name for g in report.failed_gates}
+            if "gate_3_security_and_size" in failed_names:
+                self.logger.error(
+                    "Gate 3 (security/size) failed — refusing LLM auto-patch and halting: %s",
+                    report.summary_text(),
+                )
+                return report
+
+            editable_files = self._collect_editable_context(
+                workspace_dir,
+                target_platform,
+                failure_details=report.summary_text(),
+            )
+            patch_prompt = (
+                f"Intento de reparación {attempt}/{max_attempts - 1}.\n"
+                f"Resultados de los 4 Quality Gates:\n{report.summary_text()}\n\n"
+                f"Archivos actuales editables:\n{json.dumps(editable_files, ensure_ascii=False, indent=2)}\n\n"
+                "Devuelve `files_to_patch` con el contenido completo corregido de los archivos que causan el fallo."
+            )
+            patch, _ = self.call_structured(
+                tier=CapabilityTier.CODING,
+                system_prompt=GATE_HEAL_SYSTEM_PROMPT,
+                user_prompt=patch_prompt,
+                response_model=QualityGatePatchResponse,
+                temperature=0.1,
+                max_tokens=4096,
+            )
+            if not patch.files_to_patch:
+                break
+
+            runner.write_files(patch.files_to_patch)
+            if ruff_bin:
+                fix_targets = [
+                    d
+                    for d in ("src", "app", "tests")
+                    if (workspace_dir / d).exists() and any((workspace_dir / d).rglob("*.py"))
+                ]
+                if fix_targets:
+                    runner.run_command(
+                        [ruff_bin, "check", "--fix", *fix_targets], timeout_seconds=60
+                    )
+
+            report = run_all_quality_gates(
+                workspace_dir,
+                target_platform=target_platform,
+                code_runner=runner,
+                max_single_file_mb=float(sandbox_cfg.max_single_file_mb),
+                max_repo_size_mb=float(sandbox_cfg.max_repo_size_mb),
+            )
+            if report.all_passed:
+                return report
+
+        return report
+
+    @staticmethod
+    def _collect_editable_context(
+        workspace_dir: Path,
+        target_platform: Literal["hf_spaces", "vercel"],
+        *,
+        failure_details: str = "",
+        max_total_chars: int = 18_000,
+    ) -> dict[str, str]:
+        candidates = [
+            "tests/test_app_logic.py",
+            "tests/test_data_schema.py",
+            "tests/test_features_and_model.py",
+            "src/data/fetch.py",
+            "src/data/clean.py",
+            "src/features/build_features.py",
+            "src/models/train.py",
+            "src/models/evaluate.py",
+            "src/models/inference.py",
+        ]
+        if target_platform == "hf_spaces":
+            candidates.insert(0, "app/main.py")
+        else:
+            candidates = ["app/index.html", "app/app.js", "app/vercel.json", *candidates]
+
+        # Prioritize files explicitly referenced in the failing Quality Gate output
+        mentioned = [rel for rel in candidates if rel in failure_details or Path(rel).name in failure_details]
+        ordered = mentioned + [rel for rel in candidates if rel not in mentioned]
+
+        snapshot: dict[str, str] = {}
+        used_chars = 0
+        for rel in ordered:
+            path = workspace_dir / rel
+            if not path.is_file() or path.stat().st_size > 40_000:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if snapshot and used_chars + len(text) > max_total_chars:
+                if rel not in mentioned:
+                    continue
+                text = text[: max(1000, max_total_chars - used_chars)]
+            snapshot[rel] = text
+            used_chars += len(text)
+            if used_chars >= max_total_chars:
+                break
+        return snapshot
+
+    def _build_github_manager(self) -> GitHubRepoManager:
+        pat = self.ctx.settings.github_pat
+        if not pat:
+            raise ValueError("GITHUB_PAT is required to publish private repositories to GitHub.")
+        return GitHubRepoManager(owner=self.ctx.settings.github_owner, token=pat)
+
+    def _build_hf_deployer(self) -> HFSpacesDeployer:
+        token = self.ctx.settings.hf_token
+        if not token:
+            raise ValueError("HF_TOKEN is required to deploy previews to Hugging Face Spaces.")
+        return HFSpacesDeployer(token=token, username=self.ctx.settings.hf_username)
+
+    def _build_vercel_deployer(self) -> VercelDeployer:
+        token = self.ctx.settings.vercel_token
+        if not token:
+            raise ValueError("VERCEL_TOKEN is required to deploy previews to Vercel.")
+        return VercelDeployer(token=token)

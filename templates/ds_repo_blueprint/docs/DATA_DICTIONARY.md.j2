@@ -1,0 +1,28 @@
+# Data Dictionary — {{ title }}
+
+- **Proyecto (`slug`):** `{{ project_slug }}`
+- **Dataset procesado:** `{{ processed_dataset_path }}`
+- **Dimensiones limpias:** `{{ row_count_clean }}` filas × `{{ column_count }}` columnas
+- **Cobertura temporal:** `{{ temporal_coverage or "No aplica / corte transversal" }}`
+
+## Hallazgos Preliminares (EDA)
+
+{% for finding in preliminary_findings -%}
+- {{ finding }}
+{% endfor %}
+
+## Resumen de Valores Faltantes
+
+| Columna | % Faltante |
+|---|---:|
+{% for col, pct in missingness_summary.items() -%}
+| `{{ col }}` | {{ "%.2f"|format(pct) }}% |
+{% endfor %}
+
+## Notas de Outliers y Calidad
+
+{% for note in outlier_notes -%}
+- {{ note }}
+{% else -%}
+- Sin anomalías extremas adicionales registradas.
+{% endfor %}

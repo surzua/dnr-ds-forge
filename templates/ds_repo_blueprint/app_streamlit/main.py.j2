@@ -1,0 +1,381 @@
+"""Interactive Streamlit portfolio app for {{ project_slug }}."""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import statistics
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+APP_TITLE = {{ title | tojson }}
+APP_SUBTITLE = {{ executive_tagline | tojson }}
+EXECUTIVE_QUESTION = {{ executive_question | tojson }}
+CITIZEN_IMPACT = {{ citizen_impact_translation | tojson }}
+BASELINE_SUMMARY = {{ baseline_comparison_summary | tojson }}
+SPLIT_STRATEGY = {{ split_strategy | tojson }}
+TASK_FAMILY = {{ ds_task_family | tojson }}
+PRIMARY_METRIC_NAME = {{ primary_metric_name | tojson }}
+BASELINE_METRIC_VALUE = {{ baseline_metric_value }}
+BEST_MODEL_NAME = {{ best_model_name | tojson }}
+BEST_MODEL_METRIC_VALUE = {{ best_model_metric_value }}
+LIMITATIONS = {{ limitations | tojson }}
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+
+
+def load_json_if_exists(path: Path) -> dict[str, Any]:
+    """Read a JSON file safely, returning an empty dict if missing or unreadable."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_cell(value: str | None) -> Any:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if stripped == "":
+        return None
+    try:
+        num = float(stripped)
+        if math.isfinite(num):
+            return num
+    except ValueError:
+        pass
+    return stripped
+
+
+def load_csv_records(path: Path) -> tuple[list[str], list[dict[str, Any]]]:
+    """Load a CSV file into typed Python records using the standard library."""
+    if not path.exists():
+        return [], []
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        reader = csv.DictReader(fh)
+        columns = list(reader.fieldnames or [])
+        records = [{col: _parse_cell(row.get(col)) for col in columns} for row in reader]
+    return columns, records
+
+
+def load_project_bundle(root_dir: Path | None = None) -> dict[str, Any]:
+    """Load processed dataset, predictions, metrics, manifest, and validation metadata."""
+    base = (root_dir or ROOT_DIR).resolve()
+    clean_csv = base / "data" / "processed" / "dataset_clean.csv"
+    preds_csv = base / "data" / "processed" / "predictions.csv"
+
+    columns, records = load_csv_records(clean_csv)
+    pred_columns, pred_records = load_csv_records(preds_csv)
+
+    return {
+        "columns": columns,
+        "records": records,
+        "pred_columns": pred_columns,
+        "predictions": pred_records,
+        "eda": load_json_if_exists(base / "data" / "processed" / "eda_summary.json"),
+        "metrics": load_json_if_exists(base / "models" / "modeling_metrics.json"),
+        "modeling": load_json_if_exists(base / "models" / "04_modeling_result.json"),
+        "validation": load_json_if_exists(base / "models" / "05_validation_card.json"),
+        "manifest": load_json_if_exists(base / "data" / "02_data_manifest.json"),
+    }
+
+
+def detect_column_roles(
+    columns: list[str], records: list[dict[str, Any]]
+) -> dict[str, list[str]]:
+    """Classify dataset columns into numeric, categorical, and temporal buckets."""
+    numeric_cols: list[str] = []
+    categorical_cols: list[str] = []
+    temporal_cols: list[str] = []
+
+    sample = records[:200]
+    for col in columns:
+        low = str(col).lower()
+        if any(tok in low for tok in ("year", "anio", "fecha", "date", "month", "mes")):
+            temporal_cols.append(col)
+        values = [row.get(col) for row in sample if row.get(col) is not None]
+        if values and all(isinstance(v, (int, float)) for v in values):
+            numeric_cols.append(col)
+        else:
+            categorical_cols.append(col)
+
+    return {
+        "numeric": numeric_cols,
+        "categorical": categorical_cols,
+        "temporal": temporal_cols,
+    }
+
+
+def filter_records(
+    records: list[dict[str, Any]],
+    *,
+    category_col: str | None = None,
+    selected_categories: list[str] | None = None,
+    numeric_col: str | None = None,
+    numeric_range: tuple[float, float] | None = None,
+    search_query: str = "",
+) -> list[dict[str, Any]]:
+    """Filter records deterministically by category, numeric range, and free-text query."""
+    allowed = {str(item) for item in selected_categories} if selected_categories else None
+    cleaned_query = search_query.strip().lower()
+    result: list[dict[str, Any]] = []
+
+    for row in records:
+        if category_col and allowed is not None and str(row.get(category_col, "")) not in allowed:
+            continue
+        if numeric_col and numeric_range is not None:
+            raw_val = row.get(numeric_col)
+            if not isinstance(raw_val, (int, float)):
+                continue
+            low, high = numeric_range
+            if raw_val < low or raw_val > high:
+                continue
+        if cleaned_query:
+            haystack = " ".join(str(v) for v in row.values() if v is not None).lower()
+            if cleaned_query not in haystack:
+                continue
+        result.append(row)
+    return result
+
+
+def compute_kpi_summary(
+    bundle: dict[str, Any], filtered_records: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Compute top-level KPI values from the verified bundle and active filter slice."""
+    modeling = bundle.get("modeling", {})
+    manifest = bundle.get("manifest", {})
+    verified_files = manifest.get("verified_files", [])
+
+    baseline_val = float(modeling.get("baseline_metric_value", BASELINE_METRIC_VALUE))
+    best_val = float(modeling.get("best_model_metric_value", BEST_MODEL_METRIC_VALUE))
+    denom = max(abs(baseline_val), 1e-9)
+    delta_pct = round(((best_val - baseline_val) / denom) * 100.0, 2)
+
+    return {
+        "rows_filtered": len(filtered_records),
+        "rows_total": len(bundle.get("records", [])),
+        "columns_total": len(bundle.get("columns", [])),
+        "verified_sources": len(verified_files),
+        "baseline_value": baseline_val,
+        "best_model_value": best_val,
+        "best_model_name": str(modeling.get("best_model_name", BEST_MODEL_NAME)),
+        "delta_pct": delta_pct,
+    }
+
+
+def build_group_summary(
+    records: list[dict[str, Any]],
+    group_col: str,
+    metric_col: str,
+    top_n: int = 12,
+) -> list[dict[str, Any]]:
+    """Aggregate a numeric metric by category for clear ranking charts."""
+    buckets: dict[str, list[float]] = defaultdict(list)
+    for row in records:
+        grp = row.get(group_col)
+        val = row.get(metric_col)
+        if grp is not None and isinstance(val, (int, float)) and math.isfinite(val):
+            buckets[str(grp)].append(float(val))
+
+    rows = [
+        {
+            group_col: grp,
+            "mean": round(statistics.fmean(vals), 4),
+            "median": round(statistics.median(vals), 4),
+            "count": len(vals),
+        }
+        for grp, vals in buckets.items()
+        if vals
+    ]
+    rows.sort(key=lambda item: float(item["mean"]), reverse=True)
+    return rows[:top_n]
+
+
+def main() -> None:
+    """Render the interactive Streamlit application."""
+    import pandas as pd
+    import streamlit as st
+
+    st.set_page_config(
+        page_title=APP_TITLE,
+        page_icon=":bar_chart:",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+
+    bundle = load_project_bundle()
+    columns = bundle["columns"]
+    records = bundle["records"]
+    modeling = bundle["modeling"]
+    manifest = bundle["manifest"]
+    roles = detect_column_roles(columns, records)
+
+    st.title(APP_TITLE)
+    st.caption(APP_SUBTITLE)
+    st.info(f"**Pregunta ejecutiva:** {EXECUTIVE_QUESTION}")
+
+    with st.sidebar:
+        st.header("Filtros Interactivos")
+        category_col: str | None = None
+        selected_categories: list[str] = []
+        if roles["categorical"]:
+            category_col = st.selectbox(
+                "Dimensión categórica",
+                options=roles["categorical"],
+                index=0,
+            )
+            unique_vals = sorted(
+                {
+                    str(r[category_col])
+                    for r in records
+                    if r.get(category_col) is not None
+                }
+            )
+            selected_categories = st.multiselect(
+                f"Filtrar `{category_col}`",
+                options=unique_vals,
+                default=unique_vals[: min(10, len(unique_vals))] if len(unique_vals) <= 10 else [],
+            )
+
+        numeric_col: str | None = None
+        numeric_range: tuple[float, float] | None = None
+        if roles["numeric"]:
+            numeric_col = st.selectbox(
+                "Variable numérica principal",
+                options=roles["numeric"],
+                index=0,
+            )
+            nums = [
+                float(r[numeric_col])
+                for r in records
+                if isinstance(r.get(numeric_col), (int, float))
+            ]
+            if nums and min(nums) < max(nums):
+                min_v, max_v = min(nums), max(nums)
+                numeric_range = st.slider(
+                    f"Rango de `{numeric_col}`",
+                    min_value=min_v,
+                    max_value=max_v,
+                    value=(min_v, max_v),
+                )
+
+        search_query = st.text_input("Búsqueda libre en registros", value="")
+        st.divider()
+        st.caption(f"Familia DS: `{TASK_FAMILY}` | Split: `{SPLIT_STRATEGY}`")
+
+    filtered = filter_records(
+        records,
+        category_col=category_col,
+        selected_categories=selected_categories or None,
+        numeric_col=numeric_col,
+        numeric_range=numeric_range,
+        search_query=search_query,
+    )
+    kpis = compute_kpi_summary(bundle, filtered)
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Registros Activos", f"{kpis['rows_filtered']:,}", f"de {kpis['rows_total']:,}")
+    col2.metric(f"Baseline ({PRIMARY_METRIC_NAME})", f"{kpis['baseline_value']:.4f}")
+    col3.metric(
+        f"Mejor Enfoque ({PRIMARY_METRIC_NAME})",
+        f"{kpis['best_model_value']:.4f}",
+        f"{kpis['delta_pct']:+.2f}%",
+    )
+    col4.metric("Fuentes Abiertas SHA-256", str(kpis["verified_sources"]))
+
+    tab_overview, tab_model, tab_explorer, tab_audit = st.tabs(
+        [
+            "Hallazgos y Visualización",
+            "Baseline vs. Modelo",
+            "Explorador de Datos",
+            "Transparencia y Fuentes",
+        ]
+    )
+
+    with tab_overview:
+        st.subheader("Impacto Ciudadano")
+        st.write(CITIZEN_IMPACT)
+
+        if filtered and roles["numeric"]:
+            metric_choice = numeric_col or roles["numeric"][0]
+            if category_col:
+                summary_rows = build_group_summary(filtered, category_col, metric_choice, top_n=12)
+                if summary_rows:
+                    summary_df = pd.DataFrame(summary_rows)
+                    st.subheader(f"Top categorías por promedio de `{metric_choice}`")
+                    st.bar_chart(summary_df.set_index(category_col)["mean"])
+                    st.dataframe(summary_df, use_container_width=True)
+            elif roles["temporal"]:
+                t_col = roles["temporal"][0]
+                trend_rows = build_group_summary(filtered, t_col, metric_choice, top_n=50)
+                if trend_rows:
+                    trend_df = pd.DataFrame(trend_rows).sort_values(by=t_col)
+                    st.subheader(f"Evolución de `{metric_choice}` por `{t_col}`")
+                    st.line_chart(trend_df.set_index(t_col)["mean"])
+        else:
+            st.warning("No hay registros que cumplan los filtros actuales.")
+
+    with tab_model:
+        st.subheader("Evaluación Honesta vs. Baseline")
+        st.write(BASELINE_SUMMARY)
+
+        comparisons = modeling.get("comparisons", [])
+        if comparisons:
+            st.dataframe(pd.DataFrame(comparisons), use_container_width=True)
+
+        top_features = modeling.get("top_features_or_shap", [])
+        if top_features:
+            st.subheader("Variables / Factores más Influyentes")
+            feat_df = pd.DataFrame(top_features)
+            if "feature" in feat_df.columns and "importance" in feat_df.columns:
+                feat_df["abs_importance"] = pd.to_numeric(
+                    feat_df["importance"], errors="coerce"
+                ).abs()
+                st.bar_chart(feat_df.set_index("feature")["abs_importance"])
+            st.dataframe(feat_df, use_container_width=True)
+
+        preds = bundle["predictions"]
+        if preds:
+            st.subheader("Muestra de Predicciones / Estimaciones Exportadas")
+            st.dataframe(pd.DataFrame(preds[:50]), use_container_width=True)
+
+    with tab_explorer:
+        st.subheader("Tabla Interactiva del Dataset Procesado")
+        filtered_df = pd.DataFrame(filtered[:300])
+        st.dataframe(filtered_df, use_container_width=True)
+        csv_bytes = pd.DataFrame(filtered).to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="Descargar vista filtrada (CSV)",
+            data=csv_bytes,
+            file_name="{{ project_slug }}_filtered.csv",
+            mime="text/csv",
+        )
+
+    with tab_audit:
+        st.subheader("Limitaciones Metodológicas Honestamente Reportadas")
+        for item in LIMITATIONS:
+            st.markdown(f"- {item}")
+
+        st.subheader("Manifiesto de Datos Abiertos (SHA-256)")
+        verified_files = manifest.get("verified_files", [])
+        if verified_files:
+            src_rows = [
+                {
+                    "Fuente": vf.get("source_name", ""),
+                    "URL": vf.get("source_url", ""),
+                    "Filas": vf.get("row_count", 0),
+                    "Licencia": vf.get("license", ""),
+                    "SHA-256": str(vf.get("sha256", ""))[:16],
+                }
+                for vf in verified_files
+            ]
+            st.dataframe(pd.DataFrame(src_rows), use_container_width=True)
+
+
+if __name__ == "__main__":
+    main()

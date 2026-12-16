@@ -34,6 +34,10 @@ OPTIONAL_MODELING_PACKAGES: tuple[tuple[str, str], ...] = (
     ("shap>=0.46.0", "shap"),
 )
 
+DEFAULT_STREAMLIT_APP_PACKAGES: tuple[str, ...] = (
+    "streamlit>=1.39.0",
+)
+
 
 class VenvCreationError(RuntimeError):
     """Raised when creating or provisioning a workspace `.venv` fails."""
@@ -262,6 +266,28 @@ class WorkspaceVenvManager:
                         exc,
                     )
         return available
+
+    def ensure_app_packages(
+        self,
+        *,
+        target_platform: str = "hf_spaces",
+        extra_packages: Sequence[str] | None = None,
+        timeout_seconds: int = 360,
+    ) -> list[str]:
+        """Ensure runtime packages for the generated app (e.g. streamlit) exist in `.venv`."""
+        self.ensure_base_ds_packages(timeout_seconds=timeout_seconds)
+        installed: list[str] = []
+        if target_platform == "hf_spaces":
+            if not self._imports_available(["streamlit"]):
+                self.install_packages(
+                    list(DEFAULT_STREAMLIT_APP_PACKAGES),
+                    timeout_seconds=timeout_seconds,
+                )
+            if self._imports_available(["streamlit"]):
+                installed.append("streamlit")
+        if extra_packages:
+            self.install_packages(list(extra_packages), timeout_seconds=timeout_seconds)
+        return installed
 
     def _imports_available(self, modules: Sequence[str]) -> bool:
         """Quick check whether required modules/tools are already installed in the venv."""

@@ -1,0 +1,136 @@
+/**
+ * Interactive data explorer for {{ project_slug }}.
+ * Consumes precomputed open-data bundle at ./data/bundle.json.
+ */
+
+const BUNDLE_URL = "./data/bundle.json";
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function renderComparisons(comparisons) {
+  const tbody = document.querySelector("#comparisons-table tbody");
+  if (!tbody) return;
+  tbody.innerHTML = comparisons
+    .map(
+      (row) => `
+      <tr>
+        <td class="mono">${escapeHtml(row.model_name)}</td>
+        <td>${row.is_baseline ? "Baseline Honesto" : "Candidato"}</td>
+        <td class="mono">${escapeHtml(row.primary_metric_name)}</td>
+        <td class="mono">${Number(row.primary_metric_value).toFixed(4)}</td>
+      </tr>`
+    )
+    .join("");
+}
+
+function renderFeatures(features) {
+  const container = document.getElementById("features-chart");
+  if (!container) return;
+  if (!features || features.length === 0) {
+    container.innerHTML = '<p class="subtitle">Sin importancias adicionales exportadas.</p>';
+    return;
+  }
+  const parsed = features.map((item) => ({
+    name: item.feature || item.name || "variable",
+    value: Number(item.importance ?? 0),
+  }));
+  const maxAbs = Math.max(...parsed.map((p) => Math.abs(p.value)), 1e-9);
+  container.innerHTML = parsed
+    .slice(0, 10)
+    .map((item) => {
+      const pct = Math.max(4, Math.round((Math.abs(item.value) / maxAbs) * 100));
+      return `
+        <div class="bar-row">
+          <span class="mono">${escapeHtml(item.name)}</span>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+          <span class="mono">${item.value.toFixed(4)}</span>
+        </div>`;
+    })
+    .join("");
+}
+
+function renderLimitationsAndSources(limitations, sources) {
+  const ul = document.getElementById("limitations-list");
+  if (ul) {
+    ul.innerHTML = (limitations || [])
+      .map((item) => `<li>${escapeHtml(item)}</li>`)
+      .join("");
+  }
+  const tbody = document.querySelector("#sources-table tbody");
+  if (tbody) {
+    tbody.innerHTML = (sources || [])
+      .map(
+        (src) => `
+        <tr>
+          <td><a href="${escapeHtml(src.source_url)}" target="_blank" rel="noopener">${escapeHtml(src.source_name)}</a></td>
+          <td class="mono">${Number(src.row_count || 0).toLocaleString("es-CL")}</td>
+          <td>${escapeHtml(src.license || "")}</td>
+          <td class="mono">${escapeHtml(String(src.sha256 || "").slice(0, 16))}</td>
+        </tr>`
+      )
+      .join("");
+  }
+}
+
+function setupRecordsExplorer(records, columns, categoryColumn) {
+  const thead = document.querySelector("#records-table thead");
+  const tbody = document.querySelector("#records-table tbody");
+  const searchInput = document.getElementById("search-input");
+  const categorySelect = document.getElementById("category-filter");
+
+  if (!thead || !tbody) return;
+  const visibleCols = (columns || []).slice(0, 8);
+  thead.innerHTML = `<tr>${visibleCols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
+
+  if (categorySelect && categoryColumn) {
+    const uniqueCats = [...new Set(records.map((r) => String(r[categoryColumn] ?? "")).filter(Boolean))].sort();
+    categorySelect.innerHTML =
+      '<option value="">Todas las categorías</option>' +
+      uniqueCats.slice(0, 100).map((cat) => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`).join("");
+  }
+
+  function paint() {
+    const q = (searchInput?.value || "").trim().toLowerCase();
+    const cat = categorySelect?.value || "";
+    const filtered = records.filter((row) => {
+      if (cat && categoryColumn && String(row[categoryColumn] ?? "") !== cat) {
+        return false;
+      }
+      if (!q) return true;
+      return visibleCols.some((c) => String(row[c] ?? "").toLowerCase().includes(q));
+    });
+    tbody.innerHTML = filtered
+      .slice(0, 60)
+      .map(
+        (row) =>
+          `<tr>${visibleCols.map((c) => `<td>${escapeHtml(row[c])}</td>`).join("")}</tr>`
+      )
+      .join("");
+  }
+
+  searchInput?.addEventListener("input", paint);
+  categorySelect?.addEventListener("change", paint);
+  paint();
+}
+
+async function bootstrap() {
+  const response = await fetch(BUNDLE_URL);
+  if (!response.ok) {
+    throw new Error(`Failed to load ${BUNDLE_URL}: HTTP ${response.status}`);
+  }
+  const bundle = await response.json();
+  renderComparisons(bundle.comparisons || []);
+  renderFeatures(bundle.top_features || []);
+  renderLimitationsAndSources(bundle.limitations || [], bundle.sources || []);
+  setupRecordsExplorer(bundle.records || [], bundle.columns || [], bundle.category_column || "");
+}
+
+bootstrap().catch((err) => {
+  console.error("App bootstrap failed:", err);
+});

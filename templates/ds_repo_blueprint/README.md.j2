@@ -1,0 +1,137 @@
+# {{ title }}
+
+> {{ executive_tagline }}
+
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![Audit: Anti-Leakage](https://img.shields.io/badge/anti--leakage-{{ 'PASS' if leakage_audit_passed else 'FAIL' }}-{{ 'brightgreen' if leakage_audit_passed else 'red' }})
+{% if app_url -%}
+[![App en Vivo](https://img.shields.io/badge/Live_App-{{ 'Hugging_Face_Spaces' if target_platform == 'hf_spaces' else 'Vercel' }}-0f766e)]({{ app_url }})
+{% endif %}
+
+## Pregunta Ejecutiva
+
+**{{ executive_question }}**
+
+{{ community_value_proposition }}
+
+---
+
+## Hallazgo Clave e Impacto Ciudadano
+
+{{ headline_finding }}
+
+{{ citizen_impact_translation }}
+
+### Comparación Honesta: Baseline vs. Modelos Evaluados
+
+{{ baseline_comparison_summary }}
+
+| Modelo | Rol | Métrica Primaria | Valor | Métricas Secundarias |
+|---|---|---|---:|---|
+{% for row in comparisons -%}
+| `{{ row.model_name }}` | {{ "Baseline Honesto" if row.is_baseline else "Candidato" }} | `{{ row.primary_metric_name }}` | `{{ "%.4f"|format(row.primary_metric_value) }}` | {{ row.secondary_display }} |
+{% endfor %}
+
+- **Familia de Data Science:** `{{ ds_task_family }}`
+- **Estrategia de Split:** `{{ split_strategy }}`
+- **Mejor Modelo / Enfoque:** `{{ best_model_name }}` (`{{ "%.4f"|format(best_model_metric_value) }}` vs baseline `{{ "%.4f"|format(baseline_metric_value) }}`)
+- **Reproducibilidad verificada (`python -m src.models.train`):** `{{ "Sí" if reproducibility_verified else "No" }}`
+
+---
+
+## App Interactiva
+
+{% if app_url -%}
+Explora los resultados, filtra el dataset abierto y revisa las métricas auditadas directamente en la app desplegada:
+
+**[Abrir App en Vivo ({{ "Hugging Face Spaces" if target_platform == "hf_spaces" else "Vercel" }})]({{ app_url }})**
+{% else -%}
+Puedes levantar la app interactiva localmente tras configurar el entorno:
+
+```bash
+make app
+```
+{% endif %}
+
+---
+
+## Procedencia de Datos Abiertos (Cero Datos Sintéticos)
+
+Todos los archivos utilizados fueron descargados desde fuentes abiertas verificables con registro de URL y hash `SHA-256` en [`data/README.md`](data/README.md) y [`docs/DATA_DICTIONARY.md`](docs/DATA_DICTIONARY.md).
+
+| Fuente | Archivo Local | Filas | Columnas | Licencia | SHA-256 (prefijo) |
+|---|---|---:|---:|---|---|
+{% for f in verified_files -%}
+| [{{ f.source_name }}]({{ f.source_url }}) | `{{ f.filename }}` | {{ f.row_count }} | {{ f.column_count }} | {{ f.license }} | `{{ f.sha256[:16] }}` |
+{% endfor %}
+
+- **Dataset procesado limpio:** `{{ processed_dataset_path }}` (`{{ row_count_clean }}` filas × `{{ column_count }}` columnas)
+- **Cobertura temporal:** `{{ temporal_coverage or "No aplica / corte transversal" }}`
+
+---
+
+## Limitaciones y No-Objetivos Explícitos
+
+### Limitaciones Honestamente Reportadas
+{% for lim in limitations -%}
+- {{ lim }}
+{% endfor %}
+
+### No-Objetivos Explícitos
+{% for ng in explicit_non_goals -%}
+- {{ ng }}
+{% endfor %}
+
+Para el detalle técnico completo de supuestos, variables influyentes y auditoría anti-leakage, consulta [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
+
+---
+
+## Cómo Reproducir
+
+```bash
+# 1. Crear entorno virtual e instalar dependencias
+make setup
+
+# 2. Verificar integridad SHA-256 y regenerar dataset limpio
+make data
+
+# 3. Re-entrenar modelos y regenerar métricas auditadas
+make train
+
+# 4. Ejecutar linter y suite de pruebas
+make lint && make test
+
+# 5. Lanzar app interactiva local
+make app
+```
+
+---
+
+## Estructura del Repositorio
+
+```text
+{{ project_slug }}/
+├── .github/workflows/ci.yml     # CI automático: ruff + pytest
+├── app/                         # {{ "App interactiva Streamlit (Hugging Face Spaces)" if target_platform == "hf_spaces" else "Web estática ultrarrápida con datos precomputados (Vercel)" }}
+├── data/
+│   ├── README.md                # Procedencia oficial, URLs y hashes SHA-256
+│   └── processed/               # Dataset limpio y predicciones
+├── docs/
+│   ├── DATA_DICTIONARY.md       # Variables, tipos, unidades y transformaciones
+│   ├── MODEL_CARD.md            # Metodología, split, baseline y limitaciones
+│   └── LAUNCH_KIT.md            # Borradores de difusión comunitaria
+├── models/                      # Métricas auditadas y artefactos entrenados
+├── src/
+│   ├── data/                    # fetch.py y clean.py
+│   ├── features/                # build_features.py (anti-leakage)
+│   └── models/                  # train.py, evaluate.py, inference.py
+├── tests/                       # Tests de esquema, modelamiento y lógica de app
+├── Makefile
+├── pyproject.toml
+└── README.md
+```
+
+---
+
+*Proyecto construido con rigor reproducible y datos abiertos por {{ author_name }}.*

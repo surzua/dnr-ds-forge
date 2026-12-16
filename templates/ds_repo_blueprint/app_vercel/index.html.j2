@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ title }}</title>
+  <meta name="description" content="{{ executive_tagline }}" />
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-alt: #162032;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-soft: rgba(16, 185, 129, 0.14);
+      --warn: #f59e0b;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header.hero {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.5rem;
+      margin-bottom: 2rem;
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.85rem;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-family: var(--font-mono);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    h1 {
+      margin: 0 0 0.5rem;
+      font-size: clamp(1.6rem, 3vw, 2.35rem);
+      letter-spacing: -0.02em;
+    }
+    .subtitle { color: var(--muted); margin: 0 0 1rem; font-size: 1.02rem; }
+    .question-box {
+      background: var(--surface);
+      border-left: 4px solid var(--accent);
+      padding: 0.9rem 1.15rem;
+      border-radius: 0.5rem;
+      font-size: 0.98rem;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 1rem;
+      margin-bottom: 2rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 1.2rem;
+      margin-bottom: 1.5rem;
+    }
+    .kpi-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 1.65rem; font-weight: 700; margin-top: 0.25rem; font-family: var(--font-mono); }
+    .kpi-sub { font-size: 0.82rem; color: var(--accent); margin-top: 0.2rem; }
+    h2 { margin-top: 0; font-size: 1.2rem; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+    .controls input, .controls select {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 0.45rem;
+      padding: 0.5rem 0.75rem;
+      font-size: 0.92rem;
+      min-width: 190px;
+    }
+    .bar-row {
+      display: grid;
+      grid-template-columns: minmax(120px, 220px) 1fr 78px;
+      gap: 0.75rem;
+      align-items: center;
+      margin-bottom: 0.55rem;
+      font-size: 0.88rem;
+    }
+    .bar-track {
+      background: var(--surface-alt);
+      border-radius: 999px;
+      height: 12px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #059669, #34d399);
+      border-radius: 999px;
+    }
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; background: var(--surface-alt); }
+    .mono { font-family: var(--font-mono); }
+    footer {
+      color: var(--muted);
+      font-size: 0.84rem;
+      border-top: 1px solid var(--border);
+      padding-top: 1.25rem;
+      margin-top: 2rem;
+    }
+    a { color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div class="badge-row">
+        <span class="badge">{{ ds_task_family }}</span>
+        <span class="badge">split: {{ split_strategy }}</span>
+        <span class="badge">anti-leakage: PASS</span>
+      </div>
+      <h1 id="app-title">{{ title }}</h1>
+      <p class="subtitle" id="app-subtitle">{{ executive_tagline }}</p>
+      <div class="question-box">
+        <strong>Pregunta ejecutiva:</strong> <span id="exec-question">{{ executive_question }}</span>
+      </div>
+    </header>
+
+    <section class="kpi-grid" id="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">Registros Verificados</div>
+        <div class="kpi-value" id="kpi-rows">{{ row_count_clean }}</div>
+        <div class="kpi-sub">Datos abiertos reales</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Baseline ({{ primary_metric_name }})</div>
+        <div class="kpi-value" id="kpi-baseline">{{ "%.4f"|format(baseline_metric_value) }}</div>
+        <div class="kpi-sub">Benchmark honesto</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Mejor Enfoque ({{ primary_metric_name }})</div>
+        <div class="kpi-value" id="kpi-best">{{ "%.4f"|format(best_model_metric_value) }}</div>
+        <div class="kpi-sub" id="kpi-best-name">{{ best_model_name }}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Fuentes SHA-256</div>
+        <div class="kpi-value" id="kpi-sources">{{ verified_files|length }}</div>
+        <div class="kpi-sub">Trazabilidad completa</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Impacto Ciudadano y Resumen Metodológico</h2>
+      <p id="citizen-impact">{{ citizen_impact_translation }}</p>
+      <p class="subtitle" id="baseline-summary">{{ baseline_comparison_summary }}</p>
+    </section>
+
+    <section class="card">
+      <h2>Comparación Honesta: Baseline vs. Candidatos</h2>
+      <div class="table-wrap">
+        <table id="comparisons-table">
+          <thead>
+            <tr>
+              <th>Modelo</th>
+              <th>Rol</th>
+              <th>Métrica</th>
+              <th>Valor</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Principales Variables / Factores</h2>
+      <div id="features-chart"></div>
+    </section>
+
+    <section class="card">
+      <h2>Explorador Interactivo de Datos</h2>
+      <div class="controls">
+        <input type="search" id="search-input" placeholder="Buscar por entidad, categoría o valor..." />
+        <select id="category-filter">
+          <option value="">Todas las categorías</option>
+        </select>
+      </div>
+      <div class="table-wrap">
+        <table id="records-table">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Limitaciones y Procedencia de Datos Abiertos</h2>
+      <ul id="limitations-list"></ul>
+      <div class="table-wrap">
+        <table id="sources-table">
+          <thead>
+            <tr>
+              <th>Fuente</th>
+              <th>Filas</th>
+              <th>Licencia</th>
+              <th>SHA-256</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      Publicado con datos abiertos verificados (cero datos sintéticos) por {{ author_name }}.
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -15,6 +15,7 @@ from dnr_ds_forge.contracts.run_state import PipelinePhase
 from dnr_ds_forge.llm.discovery import ModelDiscoveryService
 from dnr_ds_forge.llm.router import FreeLLMRouter
 from dnr_ds_forge.orchestrator.engine import ForgeEngine
+from dnr_ds_forge.sandbox.quality_gates import run_all_quality_gates
 
 app = typer.Typer(
     name="ds-forge",
@@ -149,15 +150,20 @@ def triage_cmd(
 def run_cmd(
     window_days: int = typer.Option(7, "--window-days", "-w", min=1, max=90),
     stop_after: PipelinePhase = typer.Option(
-        PipelinePhase.VALIDATION,
+        PipelinePhase.PACKAGING,
         "--stop-after",
         case_sensitive=False,
-        help="Stop cleanly after completing this phase (Layers 1-3: intake, triage, framing, data_scout, data_prep, modeling, validation).",
+        help="Stop cleanly after completing this phase (intake, triage, framing, data_scout, data_prep, modeling, validation, packaging).",
     ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Execute locally without external publishing side effects.",
+        help="Execute locally without external GitHub/HF/Vercel publishing side effects.",
+    ),
+    platform: str | None = typer.Option(
+        None,
+        "--platform",
+        help="Optional deployment platform override: `hf_spaces` or `vercel`.",
     ),
     run_id: str | None = typer.Option(None, "--run-id", help="Optional explicit run identifier."),
     history: Path | None = typer.Option(
@@ -167,6 +173,9 @@ def run_cmd(
 ) -> None:
     """Run the dnr-ds-forge autonomous pipeline with atomic checkpointing."""
     _configure_logging(verbose)
+    if platform is not None and platform not in {"hf_spaces", "vercel"}:
+        console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
+        raise typer.Exit(code=2)
     settings = load_settings()
     engine = ForgeEngine(settings)
 
@@ -176,6 +185,7 @@ def run_cmd(
         dry_run=dry_run,
         run_id=run_id,
         history_path_override=history,
+        platform_override=platform,  # type: ignore[arg-type]
     )
 
     if result.triage_artifact:
@@ -216,6 +226,9 @@ def run_cmd(
     if result.validation_card:
         _render_validation_card(result.validation_card, result.workspace_dir)
 
+    if result.deployment_card:
+        _render_deployment_card(result.deployment_card, result.workspace_dir)
+
     console.print(
         f"[green]Run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value} "
         f"| tokens={result.checkpoint.tokens_used} | checkpoint={result.checkpoint_path}[/green]"
@@ -226,15 +239,33 @@ def run_cmd(
 def resume_cmd(
     run_id: str = typer.Argument(..., help="Existing run_id under runs/ to resume from checkpoint."),
     stop_after: PipelinePhase = typer.Option(
-        PipelinePhase.VALIDATION,
+        PipelinePhase.PACKAGING,
         "--stop-after",
         case_sensitive=False,
-        help="Stop cleanly after completing this phase (modeling, validation).",
+        help="Stop cleanly after completing this phase (modeling, validation, packaging).",
+    ),
+    dry_run: bool | None = typer.Option(
+        None,
+        "--dry-run/--publish",
+        help="Override checkpoint dry-run mode (use --publish to create private GitHub repo + preview).",
+    ),
+    platform: str | None = typer.Option(
+        None,
+        "--platform",
+        help="Optional deployment platform override: `hf_spaces` or `vercel`.",
+    ),
+    revise: str | None = typer.Option(
+        None,
+        "--revise",
+        help="Optional revision instruction for Agent 6.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Resume an existing run from its saved checkpoint into Modeling & Skeptical Validation."""
+    """Resume an existing run from its saved checkpoint through Modeling, Validation, and Packaging."""
     _configure_logging(verbose)
+    if platform is not None and platform not in {"hf_spaces", "vercel"}:
+        console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
+        raise typer.Exit(code=2)
     settings = load_settings()
     run_dir = settings.runs_dir / run_id
     if not (run_dir / "checkpoint.json").exists():
@@ -242,7 +273,13 @@ def resume_cmd(
         raise typer.Exit(code=1)
 
     engine = ForgeEngine(settings)
-    result = engine.resume_from_checkpoint(run_dir=run_dir, stop_after=stop_after)
+    result = engine.resume_from_checkpoint(
+        run_dir=run_dir,
+        stop_after=stop_after,
+        dry_run=dry_run,
+        platform_override=platform,  # type: ignore[arg-type]
+        revision_instruction=revise,
+    )
 
     if result.eda_report:
         _render_eda_report(result.eda_report, result.workspace_dir)
@@ -250,11 +287,40 @@ def resume_cmd(
         _render_modeling_result(result.modeling_result)
     if result.validation_card:
         _render_validation_card(result.validation_card, result.workspace_dir)
+    if result.deployment_card:
+        _render_deployment_card(result.deployment_card, result.workspace_dir)
 
     console.print(
         f"[green]Resumed run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value} "
         f"| tokens={result.checkpoint.tokens_used} | checkpoint={result.checkpoint_path}[/green]"
     )
+
+
+@app.command("check-gates")
+def check_gates_cmd(
+    workspace: Path = typer.Argument(..., help="Path to a generated project workspace directory."),
+    platform: str = typer.Option(
+        "hf_spaces",
+        "--platform",
+        help="Target deployment platform to smoke-test: `hf_spaces` or `vercel`.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run all 4 deterministic pre-GitHub Quality Gates on a workspace."""
+    _configure_logging(verbose)
+    if platform not in {"hf_spaces", "vercel"}:
+        console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
+        raise typer.Exit(code=2)
+    settings = load_settings()
+    report = run_all_quality_gates(
+        workspace,
+        target_platform=platform,  # type: ignore[arg-type]
+        max_single_file_mb=float(settings.forge.sandbox.max_single_file_mb),
+        max_repo_size_mb=float(settings.forge.sandbox.max_repo_size_mb),
+    )
+    _render_quality_gates_table(report.gates, title=f"4 Quality Gates — {workspace.name} ({platform})")
+    if not report.all_passed:
+        raise typer.Exit(code=1)
 
 
 def _render_data_manifest(manifest) -> None:
@@ -361,6 +427,38 @@ def _render_validation_card(card, workspace_dir: Path | None) -> None:
             "\n".join(lines),
             title="Phase 5 — Skeptical Senior Review (05_validation_card.json)",
             border_style=border,
+        )
+    )
+
+
+def _render_quality_gates_table(gates, *, title: str = "4 Deterministic Quality Gates") -> None:
+    table = Table(title=title)
+    table.add_column("Gate", style="bold cyan")
+    table.add_column("Status")
+    table.add_column("Details")
+    for gate in gates:
+        status = "[green]PASS[/green]" if gate.passed else "[red]FAIL[/red]"
+        table.add_row(gate.gate_name, status, gate.details)
+    console.print(table)
+
+
+def _render_deployment_card(card, workspace_dir: Path | None) -> None:
+    _render_quality_gates_table(
+        card.quality_gates,
+        title=f"Phase 6 — 4 Pre-GitHub Quality Gates ({card.target_platform})",
+    )
+    lines = [
+        f"[bold]Project Slug:[/bold] {card.project_slug}",
+        f"[bold]Target Platform:[/bold] {card.target_platform}",
+        f"[bold]Private GitHub Repo:[/bold] {card.private_github_url or '(dry-run — not pushed)'}",
+        f"[bold]Preview App URL:[/bold] {card.preview_app_url or '(dry-run — not deployed)'}",
+        f"[bold]Launch Kit:[/bold] {(workspace_dir / card.launch_kit_path) if workspace_dir else card.launch_kit_path}",
+    ]
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="Phase 6 — Packaging & Preview Deployment (06_deployment_card.json)",
+            border_style="green",
         )
     )
 

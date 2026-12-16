@@ -1,0 +1,35 @@
+.PHONY: setup data train test lint app clean
+
+PYTHON ?= .venv/bin/python
+PYTEST ?= .venv/bin/pytest
+RUFF ?= .venv/bin/ruff
+
+setup:
+	python3 -m venv .venv
+	$(PYTHON) -m pip install --upgrade pip
+	$(PYTHON) -m pip install -e ".[dev]"
+
+data:
+	$(PYTHON) -m src.data.fetch
+	$(PYTHON) -m src.data.clean
+
+train:
+	$(PYTHON) -m src.models.train
+
+test:
+	$(PYTEST) -q
+
+lint:
+	$(RUFF) check {{ ruff_targets }}
+
+{% if target_platform == "hf_spaces" -%}
+app:
+	.venv/bin/streamlit run app/main.py --server.headless true
+{% else -%}
+app:
+	$(PYTHON) -m http.server 8000 --directory app
+{% endif -%}
+
+clean:
+	find . -type d -name "__pycache__" -exec rm -rf {} +
+	rm -rf .pytest_cache .ruff_cache

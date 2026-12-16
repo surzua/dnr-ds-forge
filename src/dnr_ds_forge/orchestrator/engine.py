@@ -1,4 +1,4 @@
-"""State-machine orchestrator with atomic checkpointing (Layers 1-3: Intake -> Modeling & Skeptical Validation)."""
+"""State-machine orchestrator with atomic checkpointing (Layers 1-4: Intake -> Packaging & Preview)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from dnr_ds_forge.agents.base import AgentContext
 from dnr_ds_forge.agents.business_framing import BusinessFramingAgent
+from dnr_ds_forge.agents.craft_publisher import SoftwareCraftAndPublisherAgent
 from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
 from dnr_ds_forge.agents.data_scout import OpenDataScoutAgent
 from dnr_ds_forge.agents.feature_modeler import FeatureAndModelingAgent
@@ -21,6 +23,7 @@ from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
 from dnr_ds_forge.contracts.pipeline_contracts import (
     DataManifestArtifact,
     DataManifestStatus,
+    DeploymentCardArtifact,
     EDAReportArtifact,
     ModelingResultArtifact,
     ProblemSpecArtifact,
@@ -37,6 +40,9 @@ from dnr_ds_forge.contracts.run_state import (
 )
 from dnr_ds_forge.intake.dnr_bridge import DNRBridge
 from dnr_ds_forge.llm.router import FreeLLMRouter
+from dnr_ds_forge.publishers.github_manager import GitHubRepoManager
+from dnr_ds_forge.publishers.hf_spaces_deployer import HFSpacesDeployer
+from dnr_ds_forge.publishers.vercel_deployer import VercelDeployer
 from dnr_ds_forge.sandbox.code_runner import SandboxCodeRunner
 from dnr_ds_forge.tools.global_open_data import OpenDataToolkit
 
@@ -57,6 +63,7 @@ class ForgeRunResult:
     eda_report: EDAReportArtifact | None = None
     modeling_result: ModelingResultArtifact | None = None
     validation_card: ValidationCardArtifact | None = None
+    deployment_card: DeploymentCardArtifact | None = None
 
 
 def _phase_reached(current: PipelinePhase, target: PipelinePhase | None) -> bool:
@@ -76,6 +83,9 @@ class ForgeEngine:
         open_data_toolkit: OpenDataToolkit | None = None,
         install_sandbox_deps: bool = True,
         code_runner_factory: Callable[[Path], SandboxCodeRunner] | None = None,
+        github_manager: GitHubRepoManager | None = None,
+        hf_deployer: HFSpacesDeployer | None = None,
+        vercel_deployer: VercelDeployer | None = None,
     ) -> None:
         self.settings = settings
         self.router = router or FreeLLMRouter(settings)
@@ -83,16 +93,20 @@ class ForgeEngine:
         self.open_data_toolkit = open_data_toolkit
         self.install_sandbox_deps = install_sandbox_deps
         self.code_runner_factory = code_runner_factory
+        self.github_manager = github_manager
+        self.hf_deployer = hf_deployer
+        self.vercel_deployer = vercel_deployer
 
     def run(
         self,
         *,
         window_days: int | None = None,
-        stop_after: PipelinePhase | None = PipelinePhase.VALIDATION,
+        stop_after: PipelinePhase | None = PipelinePhase.PACKAGING,
         dry_run: bool = False,
         run_id: str | None = None,
         reference_time_utc: datetime | None = None,
         history_path_override: Path | None = None,
+        platform_override: Literal["hf_spaces", "vercel"] | None = None,
     ) -> ForgeRunResult:
         effective_window = (
             window_days
@@ -375,9 +389,36 @@ class ForgeEngine:
                     validation_card=validation_card,
                 )
 
-            raise NotImplementedError(
-                f"Phase '{checkpoint.current_phase.value}' is scheduled for Layers 4-5. "
-                "Use `--stop-after validation` in Layer 3."
+            assert validation_card is not None
+            # ------------------------------------------------------------------
+            # Phase 6: PACKAGING, 4 QUALITY GATES & PRIVATE PREVIEW DEPLOY
+            # ------------------------------------------------------------------
+            deployment_card = self._run_packaging(
+                ctx=ctx,
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                workspace_dir=workspace_dir,
+                dry_run=dry_run,
+                platform_override=platform_override,
+                code_runner=custom_runner,
+            )
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                deployment_card=deployment_card,
             )
 
         except Exception as exc:
@@ -543,7 +584,7 @@ class ForgeEngine:
                 eda_report=eda_report,
             )
 
-        modeling_result, validation_card, _ = self._run_modeling_and_validation(
+        modeling_result, validation_card, stopped_at_modeling = self._run_modeling_and_validation(
             ctx=ctx,
             checkpoint=checkpoint,
             checkpoint_path=checkpoint_path,
@@ -553,8 +594,36 @@ class ForgeEngine:
             stop_after=stop_after,
             code_runner=custom_runner,
         )
-        checkpoint.status = RunStatus.STOPPED_EARLY
-        checkpoint.save_atomic(checkpoint_path)
+        if stopped_at_modeling or _phase_reached(PipelinePhase.VALIDATION, stop_after):
+            checkpoint.status = RunStatus.STOPPED_EARLY
+            checkpoint.save_atomic(checkpoint_path)
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+            )
+
+        assert validation_card is not None
+        deployment_card = self._run_packaging(
+            ctx=ctx,
+            checkpoint=checkpoint,
+            checkpoint_path=checkpoint_path,
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            eda_report=eda_report,
+            modeling_result=modeling_result,
+            validation_card=validation_card,
+            workspace_dir=workspace_dir,
+            dry_run=checkpoint.dry_run,
+            code_runner=custom_runner,
+        )
         return ForgeRunResult(
             checkpoint=checkpoint,
             checkpoint_path=checkpoint_path,
@@ -566,6 +635,7 @@ class ForgeEngine:
             eda_report=eda_report,
             modeling_result=modeling_result,
             validation_card=validation_card,
+            deployment_card=deployment_card,
         )
 
     def _run_modeling_and_validation(
@@ -678,21 +748,85 @@ class ForgeEngine:
             checkpoint.save_atomic(checkpoint_path)
             raise ValueError(checkpoint.last_error)
 
+    def _run_packaging(
+        self,
+        *,
+        ctx: AgentContext,
+        checkpoint: RunCheckpoint,
+        checkpoint_path: Path,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        validation_card: ValidationCardArtifact,
+        workspace_dir: Path,
+        dry_run: bool,
+        platform_override: Literal["hf_spaces", "vercel"] | None = None,
+        code_runner: SandboxCodeRunner | None = None,
+        revision_instruction: str | None = None,
+    ) -> DeploymentCardArtifact:
+        """Execute Phase 6 (Agent 6): blueprint, 4 Quality Gates, private GitHub + preview deploy."""
+        checkpoint.current_phase = PipelinePhase.PACKAGING
+        checkpoint.save_atomic(checkpoint_path)
+
+        publisher = SoftwareCraftAndPublisherAgent(ctx)
+        deployment_card, deployment_path = publisher.run(
+            problem_spec=problem_spec,
+            data_manifest=data_manifest,
+            eda_report=eda_report,
+            modeling_result=modeling_result,
+            validation_card=validation_card,
+            workspace_dir=workspace_dir,
+            platform_override=platform_override,
+            dry_run=dry_run,
+            install_deps=self.install_sandbox_deps,
+            code_runner=code_runner,
+            github_manager=self.github_manager,
+            hf_deployer=self.hf_deployer,
+            vercel_deployer=self.vercel_deployer,
+            revision_instruction=revision_instruction,
+        )
+
+        checkpoint.mark_phase_completed(PipelinePhase.PACKAGING, artifact_path=deployment_path)
+        if dry_run:
+            checkpoint.status = RunStatus.STOPPED_EARLY
+            checkpoint.current_phase = PipelinePhase.PACKAGING
+            checkpoint.pending_human_prompt = None
+        else:
+            checkpoint.status = RunStatus.WAITING_HUMAN_APPROVAL
+            checkpoint.current_phase = PipelinePhase.PUBLISHED
+            checkpoint.pending_human_prompt = (
+                f"Private preview ready for `{deployment_card.project_slug}`.\n"
+                f"GitHub (private): {deployment_card.private_github_url}\n"
+                f"Preview ({deployment_card.target_platform}): {deployment_card.preview_app_url}\n"
+                "Reply /approve to make public, /revise <instruction>, or /discard."
+            )
+        checkpoint.save_atomic(checkpoint_path)
+        return deployment_card
+
     def resume_from_checkpoint(
         self,
         *,
         run_dir: Path,
-        stop_after: PipelinePhase = PipelinePhase.VALIDATION,
+        stop_after: PipelinePhase = PipelinePhase.PACKAGING,
+        dry_run: bool | None = None,
+        platform_override: Literal["hf_spaces", "vercel"] | None = None,
+        revision_instruction: str | None = None,
     ) -> ForgeRunResult:
-        """Resume an existing run cleanly from its last completed phase (e.g., DATA_PREP -> MODELING -> VALIDATION)."""
+        """Resume an existing run cleanly from its last completed phase through Packaging & Preview."""
         checkpoint_path = run_dir / "checkpoint.json"
         artifacts_dir = run_dir / "artifacts"
         checkpoint = RunCheckpoint.load(checkpoint_path)
+
+        effective_dry_run = checkpoint.dry_run if dry_run is None else dry_run
+        checkpoint.dry_run = effective_dry_run
 
         triage_path = artifacts_dir / "00_weekly_triage.json"
         spec_path = artifacts_dir / "01_problem_spec.json"
         manifest_path = artifacts_dir / "02_data_manifest.json"
         eda_path = artifacts_dir / "03_eda_report.json"
+        modeling_path = artifacts_dir / "04_modeling_result.json"
+        validation_path = artifacts_dir / "05_validation_card.json"
 
         triage_artifact = (
             WeeklyTriageArtifact.model_validate_json(triage_path.read_text(encoding="utf-8"))
@@ -714,10 +848,20 @@ class ForgeEngine:
             if eda_path.exists()
             else None
         )
+        modeling_result = (
+            ModelingResultArtifact.model_validate_json(modeling_path.read_text(encoding="utf-8"))
+            if modeling_path.exists()
+            else None
+        )
+        validation_card = (
+            ValidationCardArtifact.model_validate_json(validation_path.read_text(encoding="utf-8"))
+            if validation_path.exists()
+            else None
+        )
 
         if problem_spec is None or eda_report is None:
             raise ValueError(
-                f"Cannot resume run '{checkpoint.run_id}' into modeling/validation: "
+                f"Cannot resume run '{checkpoint.run_id}': "
                 "missing 01_problem_spec.json or 03_eda_report.json."
             )
 
@@ -739,19 +883,43 @@ class ForgeEngine:
         )
 
         try:
-            modeling_result, validation_card, stopped_at_modeling = (
-                self._run_modeling_and_validation(
-                    ctx=ctx,
-                    checkpoint=checkpoint,
-                    checkpoint_path=checkpoint_path,
-                    problem_spec=problem_spec,
-                    eda_report=eda_report,
-                    workspace_dir=workspace_dir,
-                    stop_after=stop_after,
-                    code_runner=custom_runner,
-                )
+            validation_already_done = (
+                PipelinePhase.VALIDATION in checkpoint.completed_phases
+                and modeling_result is not None
+                and validation_card is not None
+                and validation_card.decision == ReviewerDecision.APPROVE_MODEL
+                and validation_card.leakage_audit_passed
             )
-            if stopped_at_modeling or _phase_reached(PipelinePhase.VALIDATION, stop_after):
+
+            if not validation_already_done:
+                modeling_result, validation_card, stopped_at_modeling = (
+                    self._run_modeling_and_validation(
+                        ctx=ctx,
+                        checkpoint=checkpoint,
+                        checkpoint_path=checkpoint_path,
+                        problem_spec=problem_spec,
+                        eda_report=eda_report,
+                        workspace_dir=workspace_dir,
+                        stop_after=stop_after,
+                        code_runner=custom_runner,
+                    )
+                )
+                if stopped_at_modeling or _phase_reached(PipelinePhase.VALIDATION, stop_after):
+                    checkpoint.status = RunStatus.STOPPED_EARLY
+                    checkpoint.save_atomic(checkpoint_path)
+                    return ForgeRunResult(
+                        checkpoint=checkpoint,
+                        checkpoint_path=checkpoint_path,
+                        run_dir=run_dir,
+                        workspace_dir=workspace_dir,
+                        triage_artifact=triage_artifact,
+                        problem_spec=problem_spec,
+                        data_manifest=data_manifest,
+                        eda_report=eda_report,
+                        modeling_result=modeling_result,
+                        validation_card=validation_card,
+                    )
+            elif _phase_reached(PipelinePhase.VALIDATION, stop_after):
                 checkpoint.status = RunStatus.STOPPED_EARLY
                 checkpoint.save_atomic(checkpoint_path)
                 return ForgeRunResult(
@@ -766,9 +934,40 @@ class ForgeEngine:
                     modeling_result=modeling_result,
                     validation_card=validation_card,
                 )
-            raise NotImplementedError(
-                f"Phase '{checkpoint.current_phase.value}' is scheduled for Layers 4-5. "
-                "Use `--stop-after validation` in Layer 3."
+
+            if data_manifest is None or modeling_result is None or validation_card is None:
+                raise ValueError(
+                    f"Cannot resume run '{checkpoint.run_id}' into packaging: "
+                    "missing 02_data_manifest.json, 04_modeling_result.json, or 05_validation_card.json."
+                )
+
+            deployment_card = self._run_packaging(
+                ctx=ctx,
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                workspace_dir=workspace_dir,
+                dry_run=effective_dry_run,
+                platform_override=platform_override,
+                code_runner=custom_runner,
+                revision_instruction=revision_instruction,
+            )
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                deployment_card=deployment_card,
             )
         except Exception as exc:
             if checkpoint.status != RunStatus.FAILED:

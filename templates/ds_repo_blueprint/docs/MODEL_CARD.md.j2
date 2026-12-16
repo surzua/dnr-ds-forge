@@ -1,0 +1,27 @@
+# Model Card — {{ title }}
+
+- **Proyecto (`slug`):** `{{ project_slug }}`
+- **Familia Data Science:** `{{ ds_task_family }}`
+- **Veredicto Revisor Escéptico:** `{{ decision }}`
+- **Auditoría Anti-Leakage:** `{{ "PASS" if leakage_audit_passed else "FAIL" }}`
+- **Estrategia de Split:** `{{ split_strategy }}`
+
+## 1. Traducción a Impacto Ciudadano
+
+{{ citizen_impact_translation }}
+
+## 2. Comparación vs. Baseline Honesto
+
+{{ baseline_comparison_summary }}
+
+| Modelo | Rol | Métrica Primaria | Valor |
+|---|---|---|---:|
+{% for row in comparisons -%}
+| `{{ row.model_name }}` | {{ "Baseline Honesto" if row.is_baseline else "Candidato" }} | `{{ row.primary_metric_name }}` | `{{ "%.4f"|format(row.primary_metric_value) }}` |
+{% endfor %}
+
+## 3. Limitaciones
+
+{% for lim in limitations -%}
+- {{ lim }}
+{% endfor %}
