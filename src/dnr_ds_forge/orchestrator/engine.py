@@ -1,8 +1,11 @@
-"""State-machine orchestrator with atomic checkpointing (Layers 1-4: Intake -> Packaging & Preview)."""
+"""State-machine orchestrator with atomic checkpointing and Telegram HITL (Layers 1-5)."""
 
 from __future__ import annotations
 
+import html
 import logging
+import os
+import tempfile
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,6 +15,7 @@ from typing import Literal
 
 from dnr_ds_forge.agents.base import AgentContext
 from dnr_ds_forge.agents.business_framing import BusinessFramingAgent
+from dnr_ds_forge.agents.ci_guardian import CIGuardianAgent
 from dnr_ds_forge.agents.craft_publisher import SoftwareCraftAndPublisherAgent
 from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
 from dnr_ds_forge.agents.data_scout import OpenDataScoutAgent
@@ -21,6 +25,7 @@ from dnr_ds_forge.agents.triage_editor import ChiefDSEditor
 from dnr_ds_forge.config import ForgeSettings
 from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
 from dnr_ds_forge.contracts.pipeline_contracts import (
+    CIGuardianArtifact,
     DataManifestArtifact,
     DataManifestStatus,
     DeploymentCardArtifact,
@@ -38,9 +43,19 @@ from dnr_ds_forge.contracts.run_state import (
     RunCheckpoint,
     RunStatus,
 )
-from dnr_ds_forge.intake.dnr_bridge import DNRBridge
+from dnr_ds_forge.hitl.telegram_gateway import (
+    TelegramCommand,
+    TelegramCommandType,
+    TelegramGateway,
+    format_approval_card,
+    format_help_message,
+    format_published_card,
+    format_status_card,
+    format_waiting_input_card,
+)
+from dnr_ds_forge.intake.dnr_bridge import DNRBridge, DNRPublishSyncResult
 from dnr_ds_forge.llm.router import FreeLLMRouter
-from dnr_ds_forge.publishers.github_manager import GitHubRepoManager
+from dnr_ds_forge.publishers.github_manager import GitHubRepoInfo, GitHubRepoManager
 from dnr_ds_forge.publishers.hf_spaces_deployer import HFSpacesDeployer
 from dnr_ds_forge.publishers.vercel_deployer import VercelDeployer
 from dnr_ds_forge.sandbox.code_runner import SandboxCodeRunner
@@ -72,6 +87,46 @@ def _phase_reached(current: PipelinePhase, target: PipelinePhase | None) -> bool
     return PHASE_ORDER.index(current) >= PHASE_ORDER.index(target)
 
 
+def _upsert_dotenv_secret(env_path: Path, key_name: str, key_value: str) -> None:
+    """Safely upsert `KEY=VALUE` into a local `.env` file atomically with 0600 permissions."""
+    existing_lines: list[str] = []
+    if env_path.exists():
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    prefix = f"{key_name}="
+    new_line = f"{key_name}={key_value}"
+    replaced = False
+    updated_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.lstrip()
+        if stripped.startswith(prefix) or stripped.startswith(f"export {prefix}"):
+            if not replaced:
+                updated_lines.append(new_line)
+                replaced = True
+        else:
+            updated_lines.append(line)
+    if not replaced:
+        updated_lines.append(new_line)
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n".join(updated_lines) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(env_path.parent), prefix=".env_", suffix=".tmp")
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, env_path)
+        os.chmod(env_path, 0o600)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+    os.environ[key_name] = key_value
+
+
 class ForgeEngine:
     """Executes the weekly Data Science pipeline with resumable atomic checkpoints."""
 
@@ -87,6 +142,9 @@ class ForgeEngine:
         hf_deployer: HFSpacesDeployer | None = None,
         vercel_deployer: VercelDeployer | None = None,
         enable_ux_review: bool = True,
+        enable_ci_guardian: bool = True,
+        telegram_gateway: TelegramGateway | None = None,
+        notify_telegram: bool = False,
     ) -> None:
         self.settings = settings
         self.router = router or FreeLLMRouter(settings)
@@ -98,6 +156,9 @@ class ForgeEngine:
         self.hf_deployer = hf_deployer
         self.vercel_deployer = vercel_deployer
         self.enable_ux_review = enable_ux_review
+        self.enable_ci_guardian = enable_ci_guardian
+        self.telegram_gateway = telegram_gateway
+        self.notify_telegram = notify_telegram or (telegram_gateway is not None)
 
     def run(
         self,
@@ -281,6 +342,10 @@ class ForgeEngine:
                         else "Open data source requires credentials. Reply /key NAME=VALUE or /skip."
                     )
                     checkpoint.save_atomic(checkpoint_path)
+                    if not dry_run:
+                        self._maybe_notify_telegram(
+                            format_waiting_input_card(checkpoint, problem_spec, data_manifest)
+                        )
                     return ForgeRunResult(
                         checkpoint=checkpoint,
                         checkpoint_path=checkpoint_path,
@@ -530,6 +595,13 @@ class ForgeEngine:
             if data_manifest.human_input_request:
                 checkpoint.pending_human_prompt = data_manifest.human_input_request.instructions
             checkpoint.save_atomic(checkpoint_path)
+            if (
+                checkpoint.status == RunStatus.WAITING_HUMAN_INPUT
+                and not checkpoint.dry_run
+            ):
+                self._maybe_notify_telegram(
+                    format_waiting_input_card(checkpoint, problem_spec, data_manifest)
+                )
             return ForgeRunResult(
                 checkpoint=checkpoint,
                 checkpoint_path=checkpoint_path,
@@ -788,6 +860,7 @@ class ForgeEngine:
             vercel_deployer=self.vercel_deployer,
             revision_instruction=revision_instruction,
             run_ux_review=self.enable_ux_review,
+            run_ci_guardian=self.enable_ci_guardian,
         )
 
         checkpoint.mark_phase_completed(PipelinePhase.PACKAGING, artifact_path=deployment_path)
@@ -805,6 +878,16 @@ class ForgeEngine:
                 "Reply /approve to make public, /revise <instruction>, or /discard."
             )
         checkpoint.save_atomic(checkpoint_path)
+        if not dry_run:
+            self._maybe_notify_telegram(
+                format_approval_card(
+                    checkpoint=checkpoint,
+                    problem_spec=problem_spec,
+                    modeling_result=modeling_result,
+                    validation_card=validation_card,
+                    deployment_card=deployment_card,
+                )
+            )
         return deployment_card
 
     def resume_from_checkpoint(
@@ -815,8 +898,9 @@ class ForgeEngine:
         dry_run: bool | None = None,
         platform_override: Literal["hf_spaces", "vercel"] | None = None,
         revision_instruction: str | None = None,
+        history_path_override: Path | None = None,
     ) -> ForgeRunResult:
-        """Resume an existing run cleanly from its last completed phase through Packaging & Preview."""
+        """Resume an existing run cleanly from Data Scout, Data Prep, Modeling, Validation, or Packaging."""
         checkpoint_path = run_dir / "checkpoint.json"
         artifacts_dir = run_dir / "artifacts"
         checkpoint = RunCheckpoint.load(checkpoint_path)
@@ -824,48 +908,13 @@ class ForgeEngine:
         effective_dry_run = checkpoint.dry_run if dry_run is None else dry_run
         checkpoint.dry_run = effective_dry_run
 
-        triage_path = artifacts_dir / "00_weekly_triage.json"
-        spec_path = artifacts_dir / "01_problem_spec.json"
-        manifest_path = artifacts_dir / "02_data_manifest.json"
-        eda_path = artifacts_dir / "03_eda_report.json"
-        modeling_path = artifacts_dir / "04_modeling_result.json"
-        validation_path = artifacts_dir / "05_validation_card.json"
-
-        triage_artifact = (
-            WeeklyTriageArtifact.model_validate_json(triage_path.read_text(encoding="utf-8"))
-            if triage_path.exists()
-            else None
-        )
-        problem_spec = (
-            ProblemSpecArtifact.model_validate_json(spec_path.read_text(encoding="utf-8"))
-            if spec_path.exists()
-            else None
-        )
-        data_manifest = (
-            DataManifestArtifact.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-            if manifest_path.exists()
-            else None
-        )
-        eda_report = (
-            EDAReportArtifact.model_validate_json(eda_path.read_text(encoding="utf-8"))
-            if eda_path.exists()
-            else None
-        )
-        modeling_result = (
-            ModelingResultArtifact.model_validate_json(modeling_path.read_text(encoding="utf-8"))
-            if modeling_path.exists()
-            else None
-        )
-        validation_card = (
-            ValidationCardArtifact.model_validate_json(validation_path.read_text(encoding="utf-8"))
-            if validation_path.exists()
-            else None
+        triage_artifact, problem_spec, data_manifest, eda_report, modeling_result, validation_card, _ = (
+            self._load_run_artifacts(artifacts_dir)
         )
 
-        if problem_spec is None or eda_report is None:
+        if problem_spec is None:
             raise ValueError(
-                f"Cannot resume run '{checkpoint.run_id}': "
-                "missing 01_problem_spec.json or 03_eda_report.json."
+                f"Cannot resume run '{checkpoint.run_id}': missing 01_problem_spec.json."
             )
 
         workspace_dir = (self.settings.workspaces_dir / problem_spec.project_slug).resolve()
@@ -886,6 +935,128 @@ class ForgeEngine:
         )
 
         try:
+            # ------------------------------------------------------------------
+            # Phase 2 (optional resume after WAITING_HUMAN_INPUT / `/key`)
+            # ------------------------------------------------------------------
+            data_scout_ready = (
+                PipelinePhase.DATA_SCOUT in checkpoint.completed_phases
+                and data_manifest is not None
+                and data_manifest.status == DataManifestStatus.READY
+            )
+            if not data_scout_ready:
+                dnr_entry = self._resolve_dnr_entry_for_resume(
+                    dnr_id=problem_spec.dnr_id,
+                    problem_spec=problem_spec,
+                    triage_artifact=triage_artifact,
+                    history_path_override=history_path_override,
+                )
+                checkpoint.current_phase = PipelinePhase.DATA_SCOUT
+                checkpoint.save_atomic(checkpoint_path)
+
+                scout_agent = OpenDataScoutAgent(ctx)
+                data_manifest, manifest_path = scout_agent.run(
+                    problem_spec=problem_spec,
+                    dnr_entry=dnr_entry,
+                    workspace_dir=workspace_dir,
+                    toolkit=self.open_data_toolkit,
+                )
+
+                if data_manifest.status == DataManifestStatus.WAITING_HUMAN_INPUT:
+                    checkpoint.status = RunStatus.WAITING_HUMAN_INPUT
+                    checkpoint.current_phase = PipelinePhase.DATA_SCOUT
+                    checkpoint.artifact_paths[PipelinePhase.DATA_SCOUT.value] = str(manifest_path)
+                    checkpoint.pending_human_prompt = (
+                        data_manifest.human_input_request.instructions
+                        if data_manifest.human_input_request
+                        else "Open data source still requires credentials. Reply /key NAME=VALUE or /skip."
+                    )
+                    checkpoint.save_atomic(checkpoint_path)
+                    if not effective_dry_run:
+                        self._maybe_notify_telegram(
+                            format_waiting_input_card(checkpoint, problem_spec, data_manifest)
+                        )
+                    return ForgeRunResult(
+                        checkpoint=checkpoint,
+                        checkpoint_path=checkpoint_path,
+                        run_dir=run_dir,
+                        workspace_dir=workspace_dir,
+                        triage_artifact=triage_artifact,
+                        problem_spec=problem_spec,
+                        data_manifest=data_manifest,
+                    )
+
+                if data_manifest.status != DataManifestStatus.READY:
+                    checkpoint.status = RunStatus.FAILED
+                    checkpoint.last_error = (
+                        f"OpenDataScoutAgent returned {data_manifest.status.value} on resume "
+                        f"for '{problem_spec.project_slug}'."
+                    )
+                    checkpoint.save_atomic(checkpoint_path)
+                    raise ValueError(checkpoint.last_error)
+
+                checkpoint.mark_phase_completed(
+                    PipelinePhase.DATA_SCOUT, artifact_path=manifest_path
+                )
+                checkpoint.current_phase = PipelinePhase.DATA_PREP
+                checkpoint.pending_human_prompt = None
+                checkpoint.save_atomic(checkpoint_path)
+
+                if _phase_reached(PipelinePhase.DATA_SCOUT, stop_after):
+                    checkpoint.status = RunStatus.STOPPED_EARLY
+                    checkpoint.save_atomic(checkpoint_path)
+                    return ForgeRunResult(
+                        checkpoint=checkpoint,
+                        checkpoint_path=checkpoint_path,
+                        run_dir=run_dir,
+                        workspace_dir=workspace_dir,
+                        triage_artifact=triage_artifact,
+                        problem_spec=problem_spec,
+                        data_manifest=data_manifest,
+                    )
+
+            assert data_manifest is not None
+
+            # ------------------------------------------------------------------
+            # Phase 3 (optional resume if DATA_PREP not yet completed)
+            # ------------------------------------------------------------------
+            data_prep_done = (
+                PipelinePhase.DATA_PREP in checkpoint.completed_phases and eda_report is not None
+            )
+            if not data_prep_done:
+                checkpoint.current_phase = PipelinePhase.DATA_PREP
+                checkpoint.save_atomic(checkpoint_path)
+
+                prep_agent = DataPrepEDAAgent(ctx)
+                eda_report, eda_path = prep_agent.run(
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    workspace_dir=workspace_dir,
+                    code_runner=custom_runner,
+                    install_deps=self.install_sandbox_deps,
+                )
+                checkpoint.mark_phase_completed(PipelinePhase.DATA_PREP, artifact_path=eda_path)
+                checkpoint.current_phase = PipelinePhase.MODELING
+                checkpoint.save_atomic(checkpoint_path)
+
+                if _phase_reached(PipelinePhase.DATA_PREP, stop_after):
+                    checkpoint.status = RunStatus.STOPPED_EARLY
+                    checkpoint.save_atomic(checkpoint_path)
+                    return ForgeRunResult(
+                        checkpoint=checkpoint,
+                        checkpoint_path=checkpoint_path,
+                        run_dir=run_dir,
+                        workspace_dir=workspace_dir,
+                        triage_artifact=triage_artifact,
+                        problem_spec=problem_spec,
+                        data_manifest=data_manifest,
+                        eda_report=eda_report,
+                    )
+
+            assert eda_report is not None
+
+            # ------------------------------------------------------------------
+            # Phases 4-5: MODELING <-> VALIDATION
+            # ------------------------------------------------------------------
             validation_already_done = (
                 PipelinePhase.VALIDATION in checkpoint.completed_phases
                 and modeling_result is not None
@@ -938,10 +1109,10 @@ class ForgeEngine:
                     validation_card=validation_card,
                 )
 
-            if data_manifest is None or modeling_result is None or validation_card is None:
+            if modeling_result is None or validation_card is None:
                 raise ValueError(
                     f"Cannot resume run '{checkpoint.run_id}' into packaging: "
-                    "missing 02_data_manifest.json, 04_modeling_result.json, or 05_validation_card.json."
+                    "missing 04_modeling_result.json or 05_validation_card.json."
                 )
 
             deployment_card = self._run_packaging(
@@ -973,11 +1144,743 @@ class ForgeEngine:
                 deployment_card=deployment_card,
             )
         except Exception as exc:
-            if checkpoint.status != RunStatus.FAILED:
+            if checkpoint.status not in {RunStatus.FAILED, RunStatus.WAITING_HUMAN_INPUT}:
                 checkpoint.status = RunStatus.FAILED
                 checkpoint.last_error = f"{type(exc).__name__}: {exc}"
                 checkpoint.save_atomic(checkpoint_path)
             raise
+
+    # =========================================================================
+    # Layer 5: HITL Run Discovery, Notifications & Lifecycle Actions
+    # =========================================================================
+
+    def list_runs(self) -> list[tuple[Path, RunCheckpoint]]:
+        """List all saved runs sorted from most recently updated to oldest."""
+        runs_root = self.settings.runs_dir
+        if not runs_root.exists():
+            return []
+        found: list[tuple[Path, RunCheckpoint]] = []
+        for candidate in runs_root.iterdir():
+            cp_path = candidate / "checkpoint.json"
+            if not cp_path.is_file():
+                continue
+            try:
+                found.append((candidate, RunCheckpoint.load(cp_path)))
+            except Exception as exc:
+                logger.warning("Skipping unreadable checkpoint %s: %s", cp_path, exc)
+        found.sort(key=lambda item: item[1].updated_at_utc, reverse=True)
+        return found
+
+    def resolve_run_dir(
+        self,
+        run_id: str | None = None,
+        *,
+        preferred_statuses: set[RunStatus] | None = None,
+    ) -> Path:
+        """Resolve an explicit `run_id` or pick the most relevant active run."""
+        if run_id:
+            run_dir = self.settings.runs_dir / run_id
+            if not (run_dir / "checkpoint.json").is_file():
+                raise FileNotFoundError(f"Checkpoint not found for run_id={run_id!r} at {run_dir}")
+            return run_dir
+
+        runs = self.list_runs()
+        if not runs:
+            raise FileNotFoundError(f"No runs found under {self.settings.runs_dir}")
+
+        if preferred_statuses:
+            for run_dir, cp in runs:
+                if cp.status in preferred_statuses:
+                    return run_dir
+
+        return runs[0][0]
+
+    def notify_run(self, run_dir: Path, *, include_screenshots: bool = False) -> list[int]:
+        """Send (or resend) the appropriate Telegram HTML executive card for a run."""
+        gateway = self._require_telegram_gateway()
+        checkpoint = RunCheckpoint.load(run_dir / "checkpoint.json")
+        _, problem_spec, data_manifest, _, modeling_result, validation_card, deployment_card = (
+            self._load_run_artifacts(run_dir / "artifacts")
+        )
+
+        if checkpoint.status == RunStatus.WAITING_HUMAN_INPUT:
+            text = format_waiting_input_card(checkpoint, problem_spec, data_manifest)
+        elif checkpoint.status == RunStatus.WAITING_HUMAN_APPROVAL and deployment_card is not None:
+            text = format_approval_card(
+                checkpoint=checkpoint,
+                problem_spec=problem_spec,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                deployment_card=deployment_card,
+            )
+        elif checkpoint.status == RunStatus.COMPLETED and deployment_card is not None:
+            text = format_published_card(
+                checkpoint=checkpoint,
+                deployment_card=deployment_card,
+                dnr_sync_summary="publicado",
+            )
+        else:
+            text = format_status_card(checkpoint, deployment_card=deployment_card)
+
+        msg_ids = gateway.send_message(text)
+        if include_screenshots and deployment_card and deployment_card.ux_screenshot_paths:
+            for raw_path in deployment_card.ux_screenshot_paths[:2]:
+                p = Path(raw_path)
+                if p.is_file():
+                    gateway.send_photo(
+                        p,
+                        caption_html=f"📸 Preview UX — <code>{html.escape(deployment_card.project_slug)}</code> ({html.escape(p.name)})",
+                    )
+        return msg_ids
+
+    def inject_key_and_resume(
+        self,
+        *,
+        run_dir: Path,
+        key_name: str,
+        key_value: str,
+        stop_after: PipelinePhase = PipelinePhase.PACKAGING,
+        dry_run: bool | None = None,
+        history_path_override: Path | None = None,
+    ) -> ForgeRunResult:
+        """Persist a requested credential into `.env` + `os.environ` and resume from DATA_SCOUT."""
+        checkpoint = RunCheckpoint.load(run_dir / "checkpoint.json")
+        if checkpoint.status != RunStatus.WAITING_HUMAN_INPUT:
+            raise ValueError(
+                f"Run '{checkpoint.run_id}' is not in WAITING_HUMAN_INPUT (status={checkpoint.status.value})."
+            )
+
+        env_path = self.settings.root_dir / ".env"
+        _upsert_dotenv_secret(env_path, key_name, key_value)
+        logger.info("Injected requested credential '%s' into local .env and process environment.", key_name)
+
+        return self.resume_from_checkpoint(
+            run_dir=run_dir,
+            stop_after=stop_after,
+            dry_run=dry_run,
+            history_path_override=history_path_override,
+        )
+
+    def revise_run(
+        self,
+        *,
+        run_dir: Path,
+        instruction: str,
+        dry_run: bool | None = None,
+        platform_override: Literal["hf_spaces", "vercel"] | None = None,
+    ) -> ForgeRunResult:
+        """Re-run Agent 6 + Agent 7 + 4 Quality Gates with operator revision feedback."""
+        cleaned = instruction.strip()
+        if not cleaned:
+            raise ValueError("Revision instruction cannot be empty.")
+
+        checkpoint = RunCheckpoint.load(run_dir / "checkpoint.json")
+        if checkpoint.status not in {RunStatus.WAITING_HUMAN_APPROVAL, RunStatus.STOPPED_EARLY}:
+            raise ValueError(
+                f"Run '{checkpoint.run_id}' cannot be revised in status={checkpoint.status.value}."
+            )
+
+        return self.resume_from_checkpoint(
+            run_dir=run_dir,
+            stop_after=PipelinePhase.PACKAGING,
+            dry_run=dry_run,
+            platform_override=platform_override,
+            revision_instruction=cleaned,
+        )
+
+    def approve_run(
+        self,
+        *,
+        run_dir: Path,
+        sync_dnr: bool = True,
+        history_path_override: Path | None = None,
+        send_telegram_confirmation: bool = True,
+    ) -> tuple[ForgeRunResult, DNRPublishSyncResult | None]:
+        """Promote a WAITING_HUMAN_APPROVAL run to public GitHub + live app + DNR `published`."""
+        checkpoint_path = run_dir / "checkpoint.json"
+        artifacts_dir = run_dir / "artifacts"
+        checkpoint = RunCheckpoint.load(checkpoint_path)
+
+        (
+            triage_artifact,
+            problem_spec,
+            data_manifest,
+            eda_report,
+            modeling_result,
+            validation_card,
+            deployment_card,
+        ) = self._load_run_artifacts(artifacts_dir)
+
+        if deployment_card is None:
+            raise ValueError(
+                f"Cannot approve run '{checkpoint.run_id}': missing 06_deployment_card.json."
+            )
+
+        slug = deployment_card.project_slug
+        workspace_dir = (self.settings.workspaces_dir / slug).resolve()
+
+        # Idempotent fast-path if already completed
+        if checkpoint.status == RunStatus.COMPLETED:
+            logger.info("Run '%s' is already COMPLETED; returning idempotently.", checkpoint.run_id)
+            return (
+                ForgeRunResult(
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    run_dir=run_dir,
+                    workspace_dir=workspace_dir,
+                    triage_artifact=triage_artifact,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    eda_report=eda_report,
+                    modeling_result=modeling_result,
+                    validation_card=validation_card,
+                    deployment_card=deployment_card,
+                ),
+                None,
+            )
+
+        if checkpoint.status != RunStatus.WAITING_HUMAN_APPROVAL:
+            raise ValueError(
+                f"Run '{checkpoint.run_id}' is not in WAITING_HUMAN_APPROVAL "
+                f"(status={checkpoint.status.value})."
+            )
+
+        gh = self.github_manager or self._build_github_manager()
+
+        # 1. Promote live app to public production
+        public_app_url: str | None = deployment_card.public_app_url
+        if deployment_card.target_platform == "hf_spaces":
+            hf = self.hf_deployer or self._build_hf_deployer()
+            space_info = hf.set_space_public(slug)
+            public_app_url = space_info.space_url
+        else:
+            vc = self.vercel_deployer or self._build_vercel_deployer()
+            app_dir = workspace_dir / "app"
+            if app_dir.is_dir():
+                prod_info = vc.promote_to_production(app_dir, project_name=slug)
+                public_app_url = prod_info.url
+            else:
+                public_app_url = deployment_card.preview_app_url
+
+        # 2. Refresh preview URL -> public URL inside LAUNCH_KIT.md, README.md, and drafts
+        old_preview_url = deployment_card.preview_app_url
+        files_updated = False
+        if old_preview_url and public_app_url and old_preview_url != public_app_url:
+            deployment_card.linkedin_draft = deployment_card.linkedin_draft.replace(
+                old_preview_url, public_app_url
+            )
+            deployment_card.reddit_draft = deployment_card.reddit_draft.replace(
+                old_preview_url, public_app_url
+            )
+            deployment_card.x_draft = deployment_card.x_draft.replace(
+                old_preview_url, public_app_url
+            )
+            for rel_doc in ("README.md", "docs/LAUNCH_KIT.md"):
+                doc_path = workspace_dir / rel_doc
+                if doc_path.is_file():
+                    raw_text = doc_path.read_text(encoding="utf-8")
+                    if old_preview_url in raw_text:
+                        doc_path.write_text(
+                            raw_text.replace(old_preview_url, public_app_url),
+                            encoding="utf-8",
+                        )
+                        files_updated = True
+
+        # 3. Promote GitHub repo to public with final homepage and topics
+        topics = self._build_publish_topics(problem_spec, deployment_card.target_platform)
+        repo_info: GitHubRepoInfo = gh.set_repo_public(
+            slug,
+            homepage=public_app_url,
+            topics=topics,
+        )
+        public_github_url = repo_info.html_url
+
+        if files_updated and workspace_dir.is_dir():
+            try:
+                gh.push_workspace(
+                    workspace_dir,
+                    repo_info=repo_info,
+                    commit_message="docs: update live production app URL for public launch",
+                )
+            except Exception as exc:
+                logger.warning("Non-fatal: could not push updated public URL docs to GitHub: %s", exc)
+
+        # 4. Persist updated 06_deployment_card.json
+        deployment_card.public_app_url = public_app_url
+        deployment_card.public_github_url = public_github_url
+        deployment_path = artifacts_dir / "06_deployment_card.json"
+        deployment_path.write_text(deployment_card.model_dump_json(indent=2), encoding="utf-8")
+
+        # 5. Close feedback loop in DNR (`--mark-published`)
+        dnr_sync: DNRPublishSyncResult | None = None
+        if sync_dnr and deployment_card.dnr_id:
+            product_url = public_app_url or public_github_url
+            notes = (
+                f"Published autonomously via dnr-ds-forge ({slug}) | "
+                f"GitHub: {public_github_url}"
+            )
+            dnr_sync = self.dnr_bridge.mark_published(
+                dnr_id=deployment_card.dnr_id,
+                product_url=product_url,
+                notes=notes,
+                history_path_override=history_path_override,
+                sync_github=(history_path_override is None),
+            )
+
+        # 6. Mark checkpoint COMPLETED atomically
+        checkpoint.status = RunStatus.COMPLETED
+        checkpoint.current_phase = PipelinePhase.PUBLISHED
+        checkpoint.pending_human_prompt = None
+        checkpoint.mark_phase_completed(PipelinePhase.PUBLISHED, artifact_path=deployment_path)
+        checkpoint.save_atomic(checkpoint_path)
+
+        # 7. Notify Telegram if enabled
+        if send_telegram_confirmation:
+            dnr_summary = dnr_sync.summary_text() if dnr_sync else "omitido (--skip-dnr-sync)"
+            self._maybe_notify_telegram(
+                format_published_card(
+                    checkpoint=checkpoint,
+                    deployment_card=deployment_card,
+                    dnr_sync_summary=dnr_summary,
+                )
+            )
+
+        return (
+            ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                deployment_card=deployment_card,
+            ),
+            dnr_sync,
+        )
+
+    def discard_run(
+        self,
+        *,
+        run_dir: Path,
+        delete_private_repo: bool = False,
+    ) -> RunCheckpoint:
+        """Mark a run as DISCARDED without exposing any private repository or preview publicly."""
+        checkpoint_path = run_dir / "checkpoint.json"
+        checkpoint = RunCheckpoint.load(checkpoint_path)
+        if checkpoint.status == RunStatus.COMPLETED:
+            raise ValueError(
+                f"Run '{checkpoint.run_id}' is already COMPLETED and cannot be discarded."
+            )
+
+        if delete_private_repo and checkpoint.project_slug:
+            gh = self.github_manager or self._build_github_manager()
+            gh.delete_repo(checkpoint.project_slug)
+
+        checkpoint.status = RunStatus.DISCARDED
+        checkpoint.pending_human_prompt = None
+        checkpoint.save_atomic(checkpoint_path)
+        return checkpoint
+
+    def audit_ci_for_run(
+        self,
+        *,
+        run_dir: Path,
+        max_fix_attempts: int = 2,
+        require_green: bool = False,
+    ) -> tuple[CIGuardianArtifact, Path]:
+        """Run Agent 8 (CIGuardianAgent) against the latest remote GitHub Actions run for an existing run."""
+        checkpoint_path = run_dir / "checkpoint.json"
+        artifacts_dir = run_dir / "artifacts"
+        checkpoint = RunCheckpoint.load(checkpoint_path)
+        _, _, _, _, _, _, deployment_card = self._load_run_artifacts(artifacts_dir)
+        if deployment_card is None:
+            raise ValueError(
+                f"Cannot audit CI for run '{checkpoint.run_id}': missing 06_deployment_card.json."
+            )
+
+        slug = deployment_card.project_slug
+        workspace_dir = (self.settings.workspaces_dir / slug).resolve()
+        if not workspace_dir.is_dir():
+            raise FileNotFoundError(f"Workspace directory not found: {workspace_dir}")
+
+        gh = self.github_manager or self._build_github_manager()
+        runs = gh.list_workflow_runs(slug, per_page=5)
+        if not runs:
+            raise ValueError(f"No GitHub Actions workflow runs found for {gh.owner}/{slug}.")
+
+        head_sha = str(runs[0].get("head_sha", "")).strip()
+        repo_info = GitHubRepoInfo(
+            owner=gh.owner,
+            name=slug,
+            full_name=f"{gh.owner}/{slug}",
+            html_url=deployment_card.private_github_url or f"https://github.com/{gh.owner}/{slug}",
+            clone_url=f"https://github.com/{gh.owner}/{slug}.git",
+            private=(checkpoint.status != RunStatus.COMPLETED),
+        )
+
+        ctx = AgentContext(
+            run_id=checkpoint.run_id,
+            run_dir=run_dir,
+            artifacts_dir=artifacts_dir,
+            settings=self.settings,
+            router=self.router,
+            checkpoint=checkpoint,
+        )
+        custom_runner = (
+            self.code_runner_factory(workspace_dir) if self.code_runner_factory else None
+        )
+        agent = CIGuardianAgent(ctx)
+        ci_artifact, ci_path = agent.run(
+            workspace_dir=workspace_dir,
+            repo_info=repo_info,
+            commit_sha=head_sha,
+            target_platform=deployment_card.target_platform,
+            github_manager=gh,
+            code_runner=custom_runner,
+            max_fix_attempts=max_fix_attempts,
+            require_green=require_green,
+        )
+
+        # Persist updated CI status back into 06_deployment_card.json
+        deployment_card.ci_passed = ci_artifact.ci_passed
+        deployment_card.ci_conclusion = ci_artifact.conclusion
+        deployment_card.ci_run_url = ci_artifact.workflow_run_url
+        deployment_card.ci_fix_attempts = len(ci_artifact.fixes_applied)
+        (artifacts_dir / "06_deployment_card.json").write_text(
+            deployment_card.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        checkpoint.save_atomic(checkpoint_path)
+        return ci_artifact, ci_path
+
+    def handle_telegram_command(
+        self,
+        command: TelegramCommand,
+        *,
+        dry_run: bool | None = None,
+        history_path_override: Path | None = None,
+    ) -> str:
+        """Dispatch an authorized Telegram HITL command and return an HTML reply string."""
+        if command.command == TelegramCommandType.HELP:
+            return format_help_message()
+
+        if command.command == TelegramCommandType.STATUS:
+            run_dir = self.resolve_run_dir(
+                command.run_id,
+                preferred_statuses={
+                    RunStatus.WAITING_HUMAN_APPROVAL,
+                    RunStatus.WAITING_HUMAN_INPUT,
+                    RunStatus.RUNNING,
+                },
+            )
+            cp = RunCheckpoint.load(run_dir / "checkpoint.json")
+            _, _, _, _, _, _, dep = self._load_run_artifacts(run_dir / "artifacts")
+            return format_status_card(cp, deployment_card=dep)
+
+        if command.command == TelegramCommandType.KEY:
+            assert command.key_name and command.key_value
+            run_dir = self.resolve_run_dir(
+                command.run_id,
+                preferred_statuses={RunStatus.WAITING_HUMAN_INPUT},
+            )
+            prev_notify = self.notify_telegram
+            self.notify_telegram = False
+            try:
+                res = self.inject_key_and_resume(
+                    run_dir=run_dir,
+                    key_name=command.key_name,
+                    key_value=command.key_value,
+                    stop_after=PipelinePhase.PACKAGING,
+                    dry_run=dry_run,
+                    history_path_override=history_path_override,
+                )
+            finally:
+                self.notify_telegram = prev_notify
+            if res.checkpoint.status == RunStatus.WAITING_HUMAN_APPROVAL and res.deployment_card:
+                return format_approval_card(
+                    checkpoint=res.checkpoint,
+                    problem_spec=res.problem_spec,
+                    modeling_result=res.modeling_result,
+                    validation_card=res.validation_card,
+                    deployment_card=res.deployment_card,
+                )
+            if res.checkpoint.status == RunStatus.WAITING_HUMAN_INPUT:
+                return format_waiting_input_card(res.checkpoint, res.problem_spec, res.data_manifest)
+            return format_status_card(res.checkpoint, deployment_card=res.deployment_card)
+
+        if command.command == TelegramCommandType.SKIP:
+            run_dir = self.resolve_run_dir(
+                command.run_id,
+                preferred_statuses={RunStatus.WAITING_HUMAN_INPUT},
+            )
+            prev_notify = self.notify_telegram
+            self.notify_telegram = False
+            try:
+                res = self.skip_waiting_candidate(
+                    run_dir=run_dir,
+                    stop_after=PipelinePhase.PACKAGING,
+                    history_path_override=history_path_override,
+                )
+            finally:
+                self.notify_telegram = prev_notify
+            if res.checkpoint.status == RunStatus.WAITING_HUMAN_APPROVAL and res.deployment_card:
+                return format_approval_card(
+                    checkpoint=res.checkpoint,
+                    problem_spec=res.problem_spec,
+                    modeling_result=res.modeling_result,
+                    validation_card=res.validation_card,
+                    deployment_card=res.deployment_card,
+                )
+            if res.checkpoint.status == RunStatus.WAITING_HUMAN_INPUT:
+                return format_waiting_input_card(res.checkpoint, res.problem_spec, res.data_manifest)
+            return format_status_card(res.checkpoint, deployment_card=res.deployment_card)
+
+        if command.command == TelegramCommandType.REVISE:
+            assert command.instruction
+            run_dir = self.resolve_run_dir(
+                command.run_id,
+                preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL, RunStatus.STOPPED_EARLY},
+            )
+            prev_notify = self.notify_telegram
+            self.notify_telegram = False
+            try:
+                res = self.revise_run(
+                    run_dir=run_dir,
+                    instruction=command.instruction,
+                    dry_run=dry_run,
+                )
+            finally:
+                self.notify_telegram = prev_notify
+            if res.deployment_card is not None:
+                return format_approval_card(
+                    checkpoint=res.checkpoint,
+                    problem_spec=res.problem_spec,
+                    modeling_result=res.modeling_result,
+                    validation_card=res.validation_card,
+                    deployment_card=res.deployment_card,
+                )
+            return format_status_card(res.checkpoint)
+
+        if command.command == TelegramCommandType.APPROVE:
+            run_dir = self.resolve_run_dir(
+                command.run_id,
+                preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL},
+            )
+            res, dnr_sync = self.approve_run(
+                run_dir=run_dir,
+                sync_dnr=True,
+                history_path_override=history_path_override,
+                send_telegram_confirmation=False,
+            )
+            assert res.deployment_card is not None
+            return format_published_card(
+                checkpoint=res.checkpoint,
+                deployment_card=res.deployment_card,
+                dnr_sync_summary=dnr_sync.summary_text() if dnr_sync else "ya publicado",
+            )
+
+        if command.command == TelegramCommandType.DISCARD:
+            run_dir = self.resolve_run_dir(
+                command.run_id,
+                preferred_statuses={
+                    RunStatus.WAITING_HUMAN_APPROVAL,
+                    RunStatus.WAITING_HUMAN_INPUT,
+                    RunStatus.STOPPED_EARLY,
+                },
+            )
+            cp = self.discard_run(run_dir=run_dir, delete_private_repo=False)
+            return (
+                "🗑️ <b>Corrida descartada</b>\n\n"
+                f"• <b>Run ID:</b> <code>{html.escape(cp.run_id)}</code>\n"
+                f"• <b>Proyecto:</b> <code>{html.escape(cp.project_slug or 'N/A')}</code>\n"
+                "Nada fue expuesto públicamente en GitHub ni en DNR."
+            )
+
+        return format_help_message()
+
+    def poll_telegram_once(
+        self,
+        *,
+        timeout: int = 0,
+        dry_run: bool | None = None,
+        history_path_override: Path | None = None,
+    ) -> list[tuple[TelegramCommand, str]]:
+        """Poll Telegram once for authorized commands, execute them, and send HTML replies."""
+        gateway = self._require_telegram_gateway()
+        commands, format_errors = gateway.poll_commands(timeout=timeout, persist_offset=True)
+
+        for err_hint in format_errors:
+            gateway.send_message(f"⚠️ {err_hint}")
+
+        outcomes: list[tuple[TelegramCommand, str]] = []
+        for cmd in commands:
+            try:
+                reply_html = self.handle_telegram_command(
+                    cmd,
+                    dry_run=dry_run,
+                    history_path_override=history_path_override,
+                )
+            except Exception as exc:
+                logger.exception("Error executing Telegram command %s", cmd.safe_repr())
+                reply_html = (
+                    f"❌ <b>Error ejecutando <code>/{html.escape(cmd.command.value)}</code></b>\n"
+                    f"<code>{html.escape(type(exc).__name__)}: {html.escape(str(exc)[:450])}</code>"
+                )
+            gateway.send_message(reply_html)
+            outcomes.append((cmd, reply_html))
+        return outcomes
+
+    # =========================================================================
+    # Internal Helpers
+    # =========================================================================
+
+    def _get_telegram_gateway(self) -> TelegramGateway | None:
+        if self.telegram_gateway is not None:
+            return self.telegram_gateway
+        if self.settings.telegram_bot_token and self.settings.telegram_chat_id:
+            self.telegram_gateway = TelegramGateway(
+                bot_token=self.settings.telegram_bot_token,
+                allowed_chat_id=self.settings.telegram_chat_id,
+                offset_path=self.settings.state_dir / "telegram_offset.json",
+            )
+            return self.telegram_gateway
+        return None
+
+    def _require_telegram_gateway(self) -> TelegramGateway:
+        gw = self._get_telegram_gateway()
+        if gw is None:
+            raise ValueError(
+                "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required for Telegram HITL operations."
+            )
+        return gw
+
+    def _maybe_notify_telegram(self, text_html: str) -> None:
+        if not self.notify_telegram:
+            return
+        gw = self._get_telegram_gateway()
+        if gw is None:
+            logger.debug("Telegram notification skipped: credentials not configured.")
+            return
+        try:
+            gw.send_message(text_html)
+        except Exception as exc:
+            logger.warning("Non-fatal: failed to send Telegram notification: %s", exc)
+
+    def _build_github_manager(self) -> GitHubRepoManager:
+        pat = self.settings.github_pat
+        if not pat:
+            raise ValueError("GITHUB_PAT is required to publish repositories on GitHub.")
+        return GitHubRepoManager(owner=self.settings.github_owner, token=pat)
+
+    def _build_hf_deployer(self) -> HFSpacesDeployer:
+        token = self.settings.hf_token
+        if not token:
+            raise ValueError("HF_TOKEN is required to promote Hugging Face Spaces.")
+        return HFSpacesDeployer(token=token, username=self.settings.hf_username)
+
+    def _build_vercel_deployer(self) -> VercelDeployer:
+        token = self.settings.vercel_token
+        if not token:
+            raise ValueError("VERCEL_TOKEN is required to promote Vercel deployments.")
+        return VercelDeployer(token=token)
+
+    def _resolve_dnr_entry_for_resume(
+        self,
+        *,
+        dnr_id: str,
+        problem_spec: ProblemSpecArtifact,
+        triage_artifact: WeeklyTriageArtifact | None,
+        history_path_override: Path | None = None,
+    ) -> DNRHistoryEntry:
+        try:
+            entry = self.dnr_bridge.get_entry_by_id(
+                dnr_id, history_path_override=history_path_override
+            )
+            if entry is not None:
+                return entry
+        except Exception as exc:
+            logger.warning("Could not reload DNR entry '%s' from history: %s", dnr_id, exc)
+
+        topic = problem_spec.title
+        trigger_url: str | None = None
+        if triage_artifact is not None:
+            for cand in [triage_artifact.selected_primary, *triage_artifact.fallback_queue]:
+                if cand.dnr_id == dnr_id:
+                    topic = cand.topic
+                    trigger_url = cand.trigger_article_url
+                    break
+        return DNRHistoryEntry(
+            id=dnr_id,
+            timestamp=datetime.now(UTC),
+            topic=topic,
+            trigger_article_url=trigger_url,
+            evaluation_status="accepted",
+            publication_status="unpublished",
+        )
+
+    @staticmethod
+    def _build_publish_topics(
+        problem_spec: ProblemSpecArtifact | None,
+        target_platform: Literal["hf_spaces", "vercel"],
+    ) -> list[str]:
+        topics = [
+            "data-science",
+            "open-data",
+            "python",
+            "reproducible-research",
+            "streamlit" if target_platform == "hf_spaces" else "interactive-dashboard",
+        ]
+        if problem_spec is not None:
+            topics.append(problem_spec.ds_task_family.value.replace("_", "-"))
+        return topics
+
+    @staticmethod
+    def _load_run_artifacts(
+        artifacts_dir: Path,
+    ) -> tuple[
+        WeeklyTriageArtifact | None,
+        ProblemSpecArtifact | None,
+        DataManifestArtifact | None,
+        EDAReportArtifact | None,
+        ModelingResultArtifact | None,
+        ValidationCardArtifact | None,
+        DeploymentCardArtifact | None,
+    ]:
+        triage_path = artifacts_dir / "00_weekly_triage.json"
+        spec_path = artifacts_dir / "01_problem_spec.json"
+        manifest_path = artifacts_dir / "02_data_manifest.json"
+        eda_path = artifacts_dir / "03_eda_report.json"
+        modeling_path = artifacts_dir / "04_modeling_result.json"
+        validation_path = artifacts_dir / "05_validation_card.json"
+        deployment_path = artifacts_dir / "06_deployment_card.json"
+
+        return (
+            WeeklyTriageArtifact.model_validate_json(triage_path.read_text(encoding="utf-8"))
+            if triage_path.exists()
+            else None,
+            ProblemSpecArtifact.model_validate_json(spec_path.read_text(encoding="utf-8"))
+            if spec_path.exists()
+            else None,
+            DataManifestArtifact.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+            if manifest_path.exists()
+            else None,
+            EDAReportArtifact.model_validate_json(eda_path.read_text(encoding="utf-8"))
+            if eda_path.exists()
+            else None,
+            ModelingResultArtifact.model_validate_json(modeling_path.read_text(encoding="utf-8"))
+            if modeling_path.exists()
+            else None,
+            ValidationCardArtifact.model_validate_json(validation_path.read_text(encoding="utf-8"))
+            if validation_path.exists()
+            else None,
+            DeploymentCardArtifact.model_validate_json(deployment_path.read_text(encoding="utf-8"))
+            if deployment_path.exists()
+            else None,
+        )
 
     @staticmethod
     def _generate_run_id() -> str:

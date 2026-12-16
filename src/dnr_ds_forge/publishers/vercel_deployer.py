@@ -135,14 +135,22 @@ class VercelDeployer:
         full_url = raw_url if raw_url.startswith("http") else f"https://{raw_url}"
         ready_state = str(data.get("readyState", data.get("status", "QUEUED"))).upper()
         inspector_url = str(data.get("inspectorUrl", "")) or None
+        aliases = data.get("alias") or []
 
         if deployment_id and ready_state not in {"READY", "ERROR", "CANCELED"}:
-            ready_state, full_url = self._poll_until_ready(
+            ready_state, full_url, polled_aliases = self._poll_until_ready(
                 deployment_id=deployment_id,
                 fallback_url=full_url,
                 timeout_seconds=poll_timeout_seconds,
                 interval_seconds=poll_interval_seconds,
             )
+            if polled_aliases:
+                aliases = polled_aliases
+
+        if target == "production" and isinstance(aliases, list) and aliases:
+            first_alias = str(aliases[0]).strip()
+            if first_alias:
+                full_url = first_alias if first_alias.startswith("http") else f"https://{first_alias}"
 
         if ready_state in {"ERROR", "CANCELED"}:
             raise VercelPublishError(
@@ -188,10 +196,11 @@ class VercelDeployer:
         fallback_url: str,
         timeout_seconds: int,
         interval_seconds: float,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, list[str]]:
         deadline = time.monotonic() + timeout_seconds
         state = "QUEUED"
         current_url = fallback_url
+        aliases: list[str] = []
 
         while time.monotonic() < deadline:
             resp = self._request("GET", f"/v13/deployments/{deployment_id}")
@@ -201,8 +210,11 @@ class VercelDeployer:
                 raw_url = str(payload.get("url", ""))
                 if raw_url:
                     current_url = raw_url if raw_url.startswith("http") else f"https://{raw_url}"
+                raw_aliases = payload.get("alias")
+                if isinstance(raw_aliases, list) and raw_aliases:
+                    aliases = [str(a) for a in raw_aliases if a]
                 if state in {"READY", "ERROR", "CANCELED"}:
-                    return state, current_url
+                    return state, current_url, aliases
             time.sleep(interval_seconds)
 
-        return state, current_url
+        return state, current_url, aliases

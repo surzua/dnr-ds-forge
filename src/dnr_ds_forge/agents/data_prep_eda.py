@@ -186,11 +186,12 @@ def _build_raw_file_previews(
 ) -> list[dict[str, Any]]:
     previews: list[dict[str, Any]] = []
     for vf in manifest.verified_files:
-        file_path = Path(vf.local_path)
+        raw_p = Path(vf.local_path)
+        file_path = raw_p if raw_p.is_absolute() else (workspace_dir / raw_p)
         try:
-            rel_path = str(file_path.resolve().relative_to(workspace_dir.resolve()))
+            rel_path = file_path.resolve().relative_to(workspace_dir.resolve()).as_posix()
         except ValueError:
-            rel_path = str(file_path)
+            rel_path = raw_p.as_posix()
 
         inspection = inspect_tabular_file(
             file_path,

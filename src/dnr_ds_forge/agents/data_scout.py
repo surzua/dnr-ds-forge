@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from pathlib import Path
@@ -342,8 +343,13 @@ class OpenDataScoutAgent(BaseAgent):
                 failed_sources.append(msg)
                 self.logger.warning("[%s] Unexpected download error: %s", self.name, msg)
 
-        # 5. Build DataManifestArtifact honoring the strict Data Gate
+        # 5. Build DataManifestArtifact honoring the strict Data Gate (always portable relative paths)
         if verified_files:
+            ws_resolved = resolved_workspace.resolve()
+            for vf in verified_files:
+                with contextlib.suppress(ValueError):
+                    vf.local_path = Path(vf.local_path).resolve().relative_to(ws_resolved).as_posix()
+
             manifest = DataManifestArtifact(
                 dnr_id=problem_spec.dnr_id,
                 project_slug=problem_spec.project_slug,

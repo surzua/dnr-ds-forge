@@ -1,0 +1,207 @@
+name: Weekly Data Science Forge
+
+# Triggered via workflow_dispatch by cron-job.org every Monday at 01:00 AM America/Santiago
+# (or by the optional Cloudflare Telegram Resume Worker for HITL actions).
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Operación a ejecutar: run | poll_telegram | resume | approve"
+        type: choice
+        required: true
+        default: "run"
+        options:
+          - run
+          - poll_telegram
+          - resume
+          - approve
+      window_days:
+        description: "Ventana de días de DNR a evaluar (lunes-domingo = 7)"
+        type: string
+        required: false
+        default: "7"
+      run_id:
+        description: "Run ID específico (requerido para resume/approve manual)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Ejecutar sin publicación externa ni notificaciones Telegram"
+        type: boolean
+        required: false
+        default: false
+      platform:
+        description: "Override de plataforma (auto, hf_spaces, vercel)"
+        type: choice
+        required: false
+        default: "auto"
+        options:
+          - auto
+          - hf_spaces
+          - vercel
+      revise_instruction:
+        description: "Instrucción de revisión opcional para Agente 6 (usada con action=resume)"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: weekly-ds-forge
+  cancel-in-progress: false
+
+jobs:
+  forge-studio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out dnr-ds-forge
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install uv and project dependencies
+        run: |
+          python -m pip install --upgrade pip uv
+          pip install -e .
+
+      - name: Install Chromium for Agent 7 UX Visual Audit
+        if: inputs.action == 'run' || inputs.action == 'resume'
+        run: playwright install chromium --with-deps
+
+      - name: Restore persisted forge state cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            runs
+            workspaces
+            state
+          key: forge-state-${{ github.run_id }}
+          restore-keys: |
+            forge-state-
+
+      - name: Execute dnr-ds-forge action
+        env:
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          NVIDIA_API_KEYS: ${{ secrets.NVIDIA_API_KEYS }}
+          GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+          OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
+          CEREBRAS_API_KEYS: ${{ secrets.CEREBRAS_API_KEYS }}
+          DNR_GITHUB_REPO: ${{ vars.DNR_GITHUB_REPO || 'surzua/DNR' }}
+          GITHUB_OWNER: ${{ vars.GITHUB_OWNER || 'surzua' }}
+          GITHUB_PAT: ${{ secrets.GITHUB_PAT }}
+          HF_USERNAME: ${{ vars.HF_USERNAME }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_WINDOW_DAYS: ${{ inputs.window_days }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_REVISE: ${{ inputs.revise_instruction }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_ACTION" in
+            run)
+              CMD=(ds-forge run --window-days "${INPUT_WINDOW_DAYS:-7}" --stop-after packaging)
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                CMD+=(--dry-run --no-notify)
+              else
+                CMD+=(--notify)
+              fi
+              if [ -n "$INPUT_PLATFORM" ] && [ "$INPUT_PLATFORM" != "auto" ]; then
+                CMD+=(--platform "$INPUT_PLATFORM")
+              fi
+              "${CMD[@]}"
+              ;;
+            poll_telegram)
+              CMD=(ds-forge poll-telegram --once)
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                CMD+=(--dry-run)
+              fi
+              "${CMD[@]}"
+              ;;
+            resume)
+              if [ -z "$INPUT_RUN_ID" ]; then
+                echo "Error: run_id es obligatorio cuando action=resume" >&2
+                exit 2
+              fi
+              CMD=(ds-forge resume "$INPUT_RUN_ID" --stop-after packaging)
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                CMD+=(--dry-run --no-notify)
+              else
+                CMD+=(--publish --notify)
+              fi
+              if [ -n "$INPUT_PLATFORM" ] && [ "$INPUT_PLATFORM" != "auto" ]; then
+                CMD+=(--platform "$INPUT_PLATFORM")
+              fi
+              if [ -n "$INPUT_REVISE" ]; then
+                CMD+=(--revise "$INPUT_REVISE")
+              fi
+              "${CMD[@]}"
+              ;;
+            approve)
+              CMD=(ds-forge approve)
+              if [ -n "$INPUT_RUN_ID" ]; then
+                CMD+=("$INPUT_RUN_ID")
+              fi
+              "${CMD[@]}"
+              ;;
+            *)
+              echo "Acción desconocida: $INPUT_ACTION" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Upload run artifacts and checkpoints
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds-forge-runs-${{ github.run_id }}
+          path: |
+            runs/
+            state/telegram_offset.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Notify failure to Telegram
+        if: failure() && inputs.dry_run != true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ACTION_NAME: ${{ inputs.action }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            python3 -c '
+          import html, json, os, urllib.request
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+          chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+          run_url = os.environ.get("RUN_URL", "")
+          action_name = html.escape(os.environ.get("ACTION_NAME", "run"))
+          if token and chat_id:
+              msg = (
+                  f"🚨 <b>dnr-ds-forge Error en GitHub Actions</b>\n\n"
+                  f"La acción <code>{action_name}</code> falló durante su ejecución.\n"
+                  f"👉 <a href=\"{html.escape(run_url)}\">Ver registro en GitHub Actions</a>"
+              )
+              payload = json.dumps({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode("utf-8")
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=15)
+              except Exception:
+                  pass
+          ' || true
+          fi

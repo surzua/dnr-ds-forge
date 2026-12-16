@@ -782,6 +782,7 @@ def test_engine_resumes_validated_run_into_packaging_and_waiting_approval(tmp_pa
         github_manager=gh_mgr,
         vercel_deployer=vc_deployer,
         enable_ux_review=False,
+        enable_ci_guardian=False,
     )
 
     with patch.object(GitHubRepoManager, "push_workspace", return_value="deadbeef123456") as mock_push:
@@ -902,6 +903,7 @@ def test_agent6_streamlit_blueprint_and_hf_spaces_publish(tmp_path: Path) -> Non
             github_manager=gh_mgr,
             hf_deployer=hf_dep,
             run_ux_review=False,
+            run_ci_guardian=False,
         )
 
     assert card_path.is_file()
@@ -1011,6 +1013,7 @@ def test_agent6_auto_falls_back_to_vercel_when_hf_returns_402(tmp_path: Path) ->
             hf_deployer=hf_dep,
             vercel_deployer=vc_dep,
             run_ux_review=False,
+            run_ci_guardian=False,
         )
 
     assert card.target_platform == "vercel"

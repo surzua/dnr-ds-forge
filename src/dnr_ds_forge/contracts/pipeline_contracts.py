@@ -300,6 +300,10 @@ class DeploymentCardArtifact(BaseModel):
     ux_review_passed: bool | None = None
     ux_score: float | None = Field(default=None, ge=0.0, le=10.0)
     ux_screenshot_paths: list[str] = Field(default_factory=list)
+    ci_passed: bool | None = None
+    ci_conclusion: str | None = None
+    ci_run_url: str | None = None
+    ci_fix_attempts: int = 0
     launch_kit_path: str
     linkedin_draft: str = ""
     reddit_draft: str = ""
@@ -345,3 +349,40 @@ class UXReviewArtifact(BaseModel):
     fix_instructions: str | None = None
     screenshot_paths: list[str] = Field(default_factory=list)
     used_vision_model: bool = False
+
+
+# =============================================================================
+# Phase 6c / Agent 8: 08_ci_guardian.json
+# =============================================================================
+
+
+class CIGuardianDecision(StrEnum):
+    PASS_CI = "PASS_CI"
+    FIX_APPLIED_PASS = "FIX_APPLIED_PASS"
+    FAIL_CI = "FAIL_CI"
+    NO_WORKFLOW_RUNS = "NO_WORKFLOW_RUNS"
+
+
+class CIFailedStepInfo(BaseModel):
+    """Failed GitHub Actions job/step extracted from a workflow run."""
+
+    job_name: str
+    step_name: str
+    conclusion: str
+
+
+class CIGuardianArtifact(BaseModel):
+    """Output contract of Agent 8 (CIGuardianAgent — GitHub Actions monitor & auto-fixer)."""
+
+    project_slug: str
+    repo_full_name: str
+    final_commit_sha: str
+    decision: CIGuardianDecision
+    ci_passed: bool
+    workflow_run_id: int | None = None
+    workflow_run_url: str | None = None
+    conclusion: str = "unknown"
+    attempts: int = Field(default=1, ge=1)
+    fixes_applied: list[str] = Field(default_factory=list)
+    failed_steps: list[CIFailedStepInfo] = Field(default_factory=list)
+    failure_summary: str | None = None

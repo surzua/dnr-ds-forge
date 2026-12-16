@@ -13,9 +13,11 @@ from jinja2 import Environment, FileSystemLoader
 from pydantic import BaseModel, Field
 
 from dnr_ds_forge.agents.base import BaseAgent
+from dnr_ds_forge.agents.ci_guardian import CIGuardianAgent
 from dnr_ds_forge.agents.ux_reviewer import BrowserUXAuditResult, UXVisualReviewerAgent
 from dnr_ds_forge.config import CapabilityTier
 from dnr_ds_forge.contracts.pipeline_contracts import (
+    CIGuardianArtifact,
     DataManifestArtifact,
     DeploymentCardArtifact,
     EDAReportArtifact,
@@ -492,6 +494,8 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         run_ux_review: bool = True,
         ux_browser_audit_override: BrowserUXAuditResult | None = None,
         max_ux_revisions: int = 2,
+        run_ci_guardian: bool = True,
+        max_ci_fix_attempts: int = 2,
     ) -> tuple[DeploymentCardArtifact, Path]:
         if (
             validation_card.decision != ReviewerDecision.APPROVE_MODEL
@@ -573,6 +577,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         # 5. Private-first publishing (GitHub private repo + HF Spaces / Vercel preview)
         private_github_url: str | None = None
         preview_app_url: str | None = None
+        ci_report: CIGuardianArtifact | None = None
 
         if not dry_run:
             gh_mgr = github_manager or self._build_github_manager()
@@ -655,7 +660,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             )
 
             # Final push to private GitHub repo + attach preview homepage
-            gh_mgr.push_workspace(
+            commit_sha = gh_mgr.push_workspace(
                 ws,
                 repo_info=repo_info,
                 commit_message=(
@@ -668,6 +673,20 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                 gh_mgr.update_repo_metadata(
                     problem_spec.project_slug,
                     homepage=preview_app_url,
+                )
+
+            # 5b. Agent 8: Monitor remote GitHub Actions CI and auto-fix if red
+            if run_ci_guardian:
+                ci_agent = CIGuardianAgent(self.ctx)
+                ci_report, _ = ci_agent.run(
+                    workspace_dir=ws,
+                    repo_info=repo_info,
+                    commit_sha=commit_sha,
+                    target_platform=target_platform,
+                    github_manager=gh_mgr,
+                    code_runner=runner,
+                    max_fix_attempts=max_ci_fix_attempts,
+                    require_green=True,
                 )
 
         linkedin_final = _replace_link_placeholders(
@@ -698,6 +717,10 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             ),
             ux_score=ux_review.ux_score if ux_review else None,
             ux_screenshot_paths=ux_review.screenshot_paths if ux_review else [],
+            ci_passed=ci_report.ci_passed if ci_report else None,
+            ci_conclusion=ci_report.conclusion if ci_report else None,
+            ci_run_url=ci_report.workflow_run_url if ci_report else None,
+            ci_fix_attempts=len(ci_report.fixes_applied) if ci_report else 0,
             launch_kit_path="docs/LAUNCH_KIT.md",
             linkedin_draft=linkedin_final,
             reddit_draft=reddit_final,
@@ -1002,6 +1025,30 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             github_url=github_url,
             app_url=app_url,
         )
+
+        # Always normalize data/02_data_manifest.json to portable relative POSIX paths
+        ws_manifest = workspace_dir / "data" / "02_data_manifest.json"
+        if ws_manifest.is_file():
+            try:
+                manifest_obj = json.loads(ws_manifest.read_text(encoding="utf-8"))
+                ws_res = workspace_dir.resolve()
+                changed_manifest = False
+                for item in manifest_obj.get("verified_files", []):
+                    raw_lp = str(item.get("local_path", ""))
+                    if raw_lp and Path(raw_lp).is_absolute():
+                        try:
+                            rel_lp = Path(raw_lp).resolve().relative_to(ws_res).as_posix()
+                        except ValueError:
+                            rel_lp = f"data/raw/{Path(raw_lp).name}"
+                        item["local_path"] = rel_lp
+                        changed_manifest = True
+                if changed_manifest:
+                    ws_manifest.write_text(
+                        json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+            except Exception as exc:
+                self.logger.warning("Could not normalize workspace manifest paths: %s", exc)
 
         # Always-rendered repository infrastructure files
         core_renders = {

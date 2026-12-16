@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.surzua.dnr-ds-forge</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/.venv/bin/ds-forge</string>
+        <string>run</string>
+        <string>--window-days</string>
+        <string>7</string>
+        <string>--stop-after</string>
+        <string>packaging</string>
+        <string>--notify</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/.venv/bin:/Users/sebastianfelipeurzuaborquez/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>TZ</key>
+        <string>America/Santiago</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <!-- Every Monday (Weekday 1) at 01:00 AM local time (America/Santiago) -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>1</integer>
+        <key>Hour</key>
+        <integer>1</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/runs/launchd_weekly_stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/runs/launchd_weekly_stderr.log</string>
+
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.surzua.dnr-ds-forge.telegram</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/.venv/bin/ds-forge</string>
+        <string>poll-telegram</string>
+        <string>--once</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/.venv/bin:/Users/sebastianfelipeurzuaborquez/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>TZ</key>
+        <string>America/Santiago</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <!-- Lightweight HITL command poll every 120 seconds (zero LLM cost when idle) -->
+    <key>StartInterval</key>
+    <integer>120</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/runs/launchd_telegram_stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/sebastianfelipeurzuaborquez/Proyectos/dnr-ds-forge/runs/launchd_telegram_stderr.log</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>

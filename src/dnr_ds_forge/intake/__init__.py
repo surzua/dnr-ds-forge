@@ -1,5 +1,5 @@
-"""Intake connectors for reading opportunities from DNR."""
+"""Intake and lifecycle connectors for Data Newsjacking Radar (DNR)."""
 
-from dnr_ds_forge.intake.dnr_bridge import DNRBridge, DNRBridgeError
+from dnr_ds_forge.intake.dnr_bridge import DNRBridge, DNRBridgeError, DNRPublishSyncResult
 
-__all__ = ["DNRBridge", "DNRBridgeError"]
+__all__ = ["DNRBridge", "DNRBridgeError", "DNRPublishSyncResult"]

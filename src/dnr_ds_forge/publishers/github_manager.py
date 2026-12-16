@@ -8,8 +8,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -19,6 +21,29 @@ logger = logging.getLogger(__name__)
 
 GITHUB_API_BASE = "https://api.github.com"
 TOPIC_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
+GHA_TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?")
+
+
+def extract_ci_failure_excerpt(raw_log: str, *, max_lines: int = 120) -> str:
+    """Strip GitHub Actions ISO timestamps and extract the most diagnostic failure excerpt."""
+    cleaned = [GHA_TIMESTAMP_PREFIX_RE.sub("", line) for line in raw_log.splitlines()]
+    # Prefer starting from explicit failure markers if present
+    marker_idx: int | None = None
+    for idx, line in enumerate(cleaned):
+        if (
+            "=== FAILURES ===" in line
+            or "=== ERRORS ===" in line
+            or "Traceback (most recent call last):" in line
+            or "##[error]" in line
+        ):
+            marker_idx = max(0, idx - 5)
+            break
+
+    if marker_idx is not None:
+        excerpt = cleaned[marker_idx : marker_idx + max_lines]
+    else:
+        excerpt = cleaned[-max_lines:]
+    return "\n".join(excerpt).strip()
 
 
 class GitHubPublishError(RuntimeError):
@@ -410,3 +435,122 @@ class GitHubRepoManager:
             default_branch=str(data.get("default_branch", "main")),
             homepage=str(data["homepage"]) if data.get("homepage") else None,
         )
+
+    # =========================================================================
+    # GitHub Actions Inspection API (used by Agent 8: CIGuardianAgent)
+    # =========================================================================
+
+    def list_workflow_runs(
+        self,
+        slug: str,
+        *,
+        head_sha: str | None = None,
+        per_page: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List recent GitHub Actions workflow runs, optionally filtered by `head_sha`."""
+        query = f"?per_page={max(1, min(100, int(per_page)))}"
+        if head_sha:
+            query += f"&head_sha={head_sha.strip()}"
+        resp = self._request("GET", f"/repos/{self.owner}/{slug}/actions/runs{query}")
+        if resp.status_code != 200:
+            raise GitHubPublishError(
+                f"GitHub GET /repos/{self.owner}/{slug}/actions/runs failed "
+                f"(HTTP {resp.status_code}): {self._redact(resp.text[:400])}"
+            )
+        runs = resp.json().get("workflow_runs")
+        return list(runs) if isinstance(runs, list) else []
+
+    def wait_for_ci_run(
+        self,
+        slug: str,
+        head_sha: str,
+        *,
+        appear_timeout_seconds: int = 45,
+        completion_timeout_seconds: int = 300,
+        poll_interval_seconds: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Wait for a GitHub Actions workflow run for `head_sha` to appear and complete.
+
+        Returns the final workflow run dict, or ``None`` if no workflow run was triggered
+        within ``appear_timeout_seconds``.
+        """
+        start = time.monotonic()
+        appear_deadline = start + appear_timeout_seconds
+        complete_deadline = start + completion_timeout_seconds
+        latest_run: dict[str, Any] | None = None
+
+        while time.monotonic() < complete_deadline:
+            runs = self.list_workflow_runs(slug, head_sha=head_sha, per_page=5)
+            if runs:
+                latest_run = runs[0]
+                status = str(latest_run.get("status", "")).lower()
+                if status == "completed":
+                    return latest_run
+            elif time.monotonic() >= appear_deadline:
+                return None
+
+            if poll_interval_seconds > 0:
+                time.sleep(poll_interval_seconds)
+
+        return latest_run
+
+    def get_workflow_run_jobs(self, slug: str, run_id: int) -> list[dict[str, Any]]:
+        """Fetch all jobs and step conclusions for a specific GitHub Actions run."""
+        resp = self._request("GET", f"/repos/{self.owner}/{slug}/actions/runs/{run_id}/jobs")
+        if resp.status_code != 200:
+            raise GitHubPublishError(
+                f"GitHub GET jobs for run {run_id} failed "
+                f"(HTTP {resp.status_code}): {self._redact(resp.text[:400])}"
+            )
+        jobs = resp.json().get("jobs")
+        return list(jobs) if isinstance(jobs, list) else []
+
+    def get_job_logs(self, slug: str, job_id: int) -> str:
+        """Download raw plain-text logs for a GitHub Actions job (following Azure redirect)."""
+        url = f"{self.api_base}/repos/{self.owner}/{slug}/actions/jobs/{job_id}/logs"
+        if self._external_client is not None:
+            resp = self._external_client.get(
+                url, headers=self._headers(), follow_redirects=True
+            )
+        else:
+            with httpx.Client(timeout=self.timeout_seconds, follow_redirects=True) as client:
+                resp = client.get(url, headers=self._headers())
+
+        if resp.status_code != 200:
+            raise GitHubPublishError(
+                f"GitHub GET logs for job {job_id} failed "
+                f"(HTTP {resp.status_code}): {self._redact(resp.text[:400])}"
+            )
+        return resp.text
+
+    def get_failed_jobs_and_logs(
+        self,
+        slug: str,
+        run_id: int,
+        *,
+        max_log_lines: int = 120,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Return failed job dicts and a compact concatenated failure log excerpt."""
+        jobs = self.get_workflow_run_jobs(slug, run_id)
+        failed_jobs = [
+            j
+            for j in jobs
+            if str(j.get("conclusion", "")).lower() not in {"success", "skipped", "neutral", ""}
+        ]
+        if not failed_jobs:
+            failed_jobs = jobs[:1]
+
+        excerpts: list[str] = []
+        for job in failed_jobs[:3]:
+            job_name = str(job.get("name", "ci-job"))
+            job_id = job.get("id")
+            if job_id is None:
+                continue
+            try:
+                raw_log = self.get_job_logs(slug, int(job_id))
+                excerpt = extract_ci_failure_excerpt(raw_log, max_lines=max_log_lines)
+                excerpts.append(f"=== Job: {job_name} (conclusion={job.get('conclusion')}) ===\n{excerpt}")
+            except Exception as exc:
+                excerpts.append(f"=== Job: {job_name} (logs unavailable: {exc}) ===")
+
+        return failed_jobs, "\n\n".join(excerpts).strip()

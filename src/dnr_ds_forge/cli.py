@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import typer
@@ -16,7 +17,7 @@ from dnr_ds_forge.agents.ux_reviewer import (
     load_expected_categories,
 )
 from dnr_ds_forge.config import CapabilityTier, load_settings
-from dnr_ds_forge.contracts.run_state import PipelinePhase
+from dnr_ds_forge.contracts.run_state import PipelinePhase, RunCheckpoint, RunStatus
 from dnr_ds_forge.llm.discovery import ModelDiscoveryService
 from dnr_ds_forge.llm.router import FreeLLMRouter
 from dnr_ds_forge.orchestrator.engine import ForgeEngine
@@ -174,6 +175,11 @@ def run_cmd(
     history: Path | None = typer.Option(
         None, "--history", help="Optional override path to DNR history.json."
     ),
+    notify: bool | None = typer.Option(
+        None,
+        "--notify/--no-notify",
+        help="Send Telegram HITL cards automatically on pauses/preview ready (default: on for non-dry-run).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Run the dnr-ds-forge autonomous pipeline with atomic checkpointing."""
@@ -182,7 +188,8 @@ def run_cmd(
         console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
         raise typer.Exit(code=2)
     settings = load_settings()
-    engine = ForgeEngine(settings)
+    should_notify = (not dry_run) if notify is None else notify
+    engine = ForgeEngine(settings, notify_telegram=should_notify)
 
     result = engine.run(
         window_days=window_days,
@@ -264,6 +271,11 @@ def resume_cmd(
         "--revise",
         help="Optional revision instruction for Agent 6.",
     ),
+    notify: bool | None = typer.Option(
+        None,
+        "--notify/--no-notify",
+        help="Send Telegram HITL card when ready for approval (default: on for non-dry-run).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Resume an existing run from its saved checkpoint through Modeling, Validation, and Packaging."""
@@ -277,7 +289,10 @@ def resume_cmd(
         console.print(f"[red]Checkpoint not found for run_id={run_id} at {run_dir}[/red]")
         raise typer.Exit(code=1)
 
-    engine = ForgeEngine(settings)
+    cp = RunCheckpoint.load(run_dir / "checkpoint.json")
+    eff_dry = cp.dry_run if dry_run is None else dry_run
+    should_notify = (not eff_dry) if notify is None else notify
+    engine = ForgeEngine(settings, notify_telegram=should_notify)
     result = engine.resume_from_checkpoint(
         run_dir=run_dir,
         stop_after=stop_after,
@@ -421,6 +436,279 @@ def audit_ux_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("audit-ci")
+def audit_ci_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id to audit remote GitHub Actions CI for (defaults to latest waiting run)."
+    ),
+    max_fixes: int = typer.Option(
+        2,
+        "--max-fixes",
+        min=0,
+        max=5,
+        help="Maximum automated CI diagnose -> patch -> push -> verify cycles (0 = inspect only).",
+    ),
+    notify: bool = typer.Option(
+        False,
+        "--notify",
+        help="Resend the updated Telegram approval card once CI passes.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run Agent 8 (CIGuardianAgent) to inspect and auto-fix remote GitHub Actions CI for a run."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings, notify_telegram=notify)
+    run_dir = engine.resolve_run_dir(
+        run_id,
+        preferred_statuses={
+            RunStatus.WAITING_HUMAN_APPROVAL,
+            RunStatus.STOPPED_EARLY,
+            RunStatus.COMPLETED,
+        },
+    )
+    ci_artifact, ci_path = engine.audit_ci_for_run(
+        run_dir=run_dir,
+        max_fix_attempts=max_fixes,
+        require_green=False,
+    )
+    border = "green" if ci_artifact.ci_passed else "red"
+    lines = [
+        f"[bold]Repository:[/bold] {ci_artifact.repo_full_name}",
+        f"[bold]Final Commit SHA:[/bold] {ci_artifact.final_commit_sha[:10]}",
+        f"[bold]Decision:[/bold] {ci_artifact.decision.value}",
+        f"[bold]CI Passed:[/bold] {'YES' if ci_artifact.ci_passed else 'NO'} ({ci_artifact.conclusion})",
+        f"[bold]Workflow Run URL:[/bold] {ci_artifact.workflow_run_url or 'N/A'}",
+        f"[bold]Attempts:[/bold] {ci_artifact.attempts}",
+        f"[bold]Artifact:[/bold] {ci_path}",
+    ]
+    if ci_artifact.fixes_applied:
+        lines.append("[bold]Fixes Applied:[/bold]\n  - " + "\n  - ".join(ci_artifact.fixes_applied))
+    if ci_artifact.failure_summary and not ci_artifact.ci_passed:
+        lines.append(f"[bold red]Failure Summary:[/bold red]\n{ci_artifact.failure_summary[:500]}")
+    console.print(Panel("\n".join(lines), title="Agent 8 — GitHub Actions CI Guardian", border_style=border))
+
+    if notify and ci_artifact.ci_passed:
+        engine.notify_run(run_dir)
+    if not ci_artifact.ci_passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("status")
+def status_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id (defaults to the most recent active run)."
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Display status and checkpoint details for the active or specified run."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings)
+    try:
+        run_dir = engine.resolve_run_dir(
+            run_id,
+            preferred_statuses={
+                RunStatus.WAITING_HUMAN_APPROVAL,
+                RunStatus.WAITING_HUMAN_INPUT,
+                RunStatus.RUNNING,
+            },
+        )
+    except FileNotFoundError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=1) from exc
+
+    cp = RunCheckpoint.load(run_dir / "checkpoint.json")
+    _, _, _, _, _, _, dep = engine._load_run_artifacts(run_dir / "artifacts")
+    lines = [
+        f"[bold]Run ID:[/bold] {cp.run_id}",
+        f"[bold]Status:[/bold] {cp.status.value}",
+        f"[bold]Current Phase:[/bold] {cp.current_phase.value}",
+        f"[bold]Completed Phases:[/bold] {', '.join(p.value for p in cp.completed_phases) or 'none'}",
+        f"[bold]Project Slug:[/bold] {cp.project_slug or 'pending'}",
+        f"[bold]DNR ID:[/bold] {cp.active_dnr_id or 'pending'}",
+        f"[bold]Tokens Used:[/bold] {cp.tokens_used:,}",
+    ]
+    if dep:
+        lines.append(f"[bold]Platform:[/bold] {dep.target_platform}")
+        if dep.public_github_url:
+            lines.append(f"[bold]GitHub (public):[/bold] {dep.public_github_url}")
+        elif dep.private_github_url:
+            lines.append(f"[bold]GitHub (private):[/bold] {dep.private_github_url}")
+        if dep.public_app_url:
+            lines.append(f"[bold]App (public):[/bold] {dep.public_app_url}")
+        elif dep.preview_app_url:
+            lines.append(f"[bold]Preview App:[/bold] {dep.preview_app_url}")
+    if cp.pending_human_prompt:
+        lines.append(f"[bold]Pending Prompt:[/bold]\n{cp.pending_human_prompt}")
+    if cp.last_error:
+        lines.append(f"[bold red]Last Error:[/bold red] {cp.last_error}")
+
+    console.print(Panel("\n".join(lines), title="dnr-ds-forge — Run Status", border_style="cyan"))
+
+
+@app.command("notify")
+def notify_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id to send via Telegram (defaults to latest active run)."
+    ),
+    screenshots: bool = typer.Option(
+        False,
+        "--screenshots",
+        help="Also attach Agent 7 Desktop/Mobile UX screenshots to Telegram.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Send (or resend) the Telegram HITL executive card for an existing run."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings, notify_telegram=True)
+    run_dir = engine.resolve_run_dir(
+        run_id,
+        preferred_statuses={
+            RunStatus.WAITING_HUMAN_APPROVAL,
+            RunStatus.WAITING_HUMAN_INPUT,
+        },
+    )
+    msg_ids = engine.notify_run(run_dir, include_screenshots=screenshots)
+    console.print(
+        f"[green]Sent Telegram card for {run_dir.name} (message_ids={msg_ids}).[/green]"
+    )
+
+
+@app.command("approve")
+def approve_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id in WAITING_HUMAN_APPROVAL (defaults to latest awaiting approval)."
+    ),
+    skip_dnr_sync: bool = typer.Option(
+        False,
+        "--skip-dnr-sync",
+        help="Skip marking the opportunity as published in DNR.",
+    ),
+    notify: bool = typer.Option(
+        True,
+        "--notify/--no-notify",
+        help="Send the final public launch card to Telegram.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Promote a preview run to public GitHub + live production app and close the loop in DNR."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings, notify_telegram=notify)
+    run_dir = engine.resolve_run_dir(
+        run_id,
+        preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL},
+    )
+    result, dnr_sync = engine.approve_run(
+        run_dir=run_dir,
+        sync_dnr=not skip_dnr_sync,
+        send_telegram_confirmation=notify,
+    )
+    assert result.deployment_card is not None
+    dep = result.deployment_card
+    lines = [
+        f"[bold]Run ID:[/bold] {result.checkpoint.run_id}",
+        f"[bold]Status:[/bold] {result.checkpoint.status.value}",
+        f"[bold]Public GitHub:[/bold] {dep.public_github_url}",
+        f"[bold]Public App ({dep.target_platform}):[/bold] {dep.public_app_url}",
+        f"[bold]DNR Sync:[/bold] {dnr_sync.summary_text() if dnr_sync else 'skipped / already published'}",
+    ]
+    console.print(
+        Panel("\n".join(lines), title="Published Successfully", border_style="green")
+    )
+
+
+@app.command("discard")
+def discard_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id to discard (defaults to latest waiting run)."
+    ),
+    delete_private_repo: bool = typer.Option(
+        False,
+        "--delete-private-repo",
+        help="Also delete the private preview GitHub repository.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Discard a paused run without exposing anything publicly."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings)
+    run_dir = engine.resolve_run_dir(
+        run_id,
+        preferred_statuses={
+            RunStatus.WAITING_HUMAN_APPROVAL,
+            RunStatus.WAITING_HUMAN_INPUT,
+            RunStatus.STOPPED_EARLY,
+        },
+    )
+    cp = engine.discard_run(run_dir=run_dir, delete_private_repo=delete_private_repo)
+    console.print(
+        f"[yellow]Discarded run {cp.run_id} (slug={cp.project_slug}). Nothing exposed publicly.[/yellow]"
+    )
+
+
+@app.command("poll-telegram")
+def poll_telegram_cmd(
+    watch: bool = typer.Option(
+        False,
+        "--watch/--once",
+        help="Keep polling continuously instead of processing pending updates once.",
+    ),
+    interval: int = typer.Option(
+        15,
+        "--interval",
+        min=1,
+        max=3600,
+        help="Seconds between poll cycles when --watch is active.",
+    ),
+    long_poll: int = typer.Option(
+        0,
+        "--long-poll",
+        min=0,
+        max=50,
+        help="Telegram getUpdates long-poll timeout in seconds (0 for instant check).",
+    ),
+    max_cycles: int | None = typer.Option(
+        None,
+        "--max-cycles",
+        min=1,
+        help="Optional cap on poll cycles in --watch mode.",
+    ),
+    dry_run: bool | None = typer.Option(
+        None,
+        "--dry-run/--live",
+        help="Optional override for dry-run mode on `/key` or `/revise`.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Poll Telegram for authorized HITL commands (`/status`, `/key`, `/skip`, `/revise`, `/approve`, `/discard`)."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings, notify_telegram=True)
+
+    cycles = 0
+    try:
+        while True:
+            cycles += 1
+            outcomes = engine.poll_telegram_once(timeout=long_poll, dry_run=dry_run)
+            if outcomes:
+                for cmd, _ in outcomes:
+                    console.print(f"[green]Processed Telegram command:[/green] {cmd.safe_repr()}")
+            elif not watch:
+                console.print("[dim]No new authorized Telegram commands.[/dim]")
+
+            if not watch:
+                break
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        console.print("[yellow]Telegram polling stopped by user.[/yellow]")
+
+
 def _render_data_manifest(manifest) -> None:
     table = Table(title=f"Phase 2 — Open Data Scout (status={manifest.status.value})")
     table.add_column("File", style="bold cyan")
@@ -555,6 +843,12 @@ def _render_deployment_card(card, workspace_dir: Path | None) -> None:
             f"{'PASS' if card.ux_review_passed else 'REVISE'} (score={card.ux_score}/10)"
             if card.ux_review_passed is not None
             else "(skipped)"
+        ),
+        "[bold]GitHub Actions CI (Agent 8):[/bold] "
+        + (
+            f"{'PASS' if card.ci_passed else 'FAIL'} ({card.ci_conclusion or 'checked'}, fixes={card.ci_fix_attempts}) {card.ci_run_url or ''}".strip()
+            if card.ci_passed is not None
+            else "(skipped / dry-run)"
         ),
         f"[bold]Launch Kit:[/bold] {(workspace_dir / card.launch_kit_path) if workspace_dir else card.launch_kit_path}",
     ]

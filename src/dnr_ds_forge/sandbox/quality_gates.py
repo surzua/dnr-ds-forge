@@ -361,6 +361,18 @@ def run_gate_security_and_size(
                     violations.append(f"Potential secret detected ({label}) in `{rel}`.")
                     break
 
+            # 4. Non-portable host absolute path check in code/tests/manifests (skip Dockerfiles)
+            if (
+                rel == "data/02_data_manifest.json"
+                or (rel.startswith(("src/", "tests/", "app/")) and path.name != "Dockerfile")
+            ) and re.search(
+                r"(?:/Users/[A-Za-z0-9._-]+/|/home/(?!user/|runner/)[A-Za-z0-9._-]+/|C:\\\\Users\\\\)",
+                text,
+            ):
+                violations.append(
+                    f"Non-portable host absolute path detected in `{rel}` (breaks GitHub Actions CI & leaks host path)."
+                )
+
     if total_bytes >= max_repo_bytes:
         violations.append(
             f"Total tracked workspace size is {total_bytes / (1024 * 1024):.2f} MB "
