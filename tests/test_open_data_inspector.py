@@ -16,6 +16,7 @@ from dnr_ds_forge.tools.economic_chile import MindicadorChileConnector
 from dnr_ds_forge.tools.global_open_data import GlobalOpenDataConnector
 from dnr_ds_forge.tools.http_data_inspector import (
     DataDownloadError,
+    compute_sha256,
     detect_encoding,
     detect_fake_html_or_waf,
     download_and_verify_dataset,
@@ -271,3 +272,34 @@ def test_ckan_mindicador_and_global_connectors(tmp_path: Path) -> None:
     hf_cands = global_conn.search_hf_datasets("chile energy")
     assert len(hf_cands) == 1
     assert hf_cands[0].download_url.endswith("/resolve/main/data.csv")
+
+
+@respx.mock
+def test_download_disambiguates_colliding_filenames_preserving_sha256(tmp_path: Path) -> None:
+    csv_a = "col1,col2\n" + "\n".join(f"A{i},{i}" for i in range(35)) + "\n"
+    csv_b = "col1,col2\n" + "\n".join(f"B{i},{i * 10}" for i in range(35)) + "\n"
+    respx.get("https://datos.gob.cl/resource/a.csv").mock(
+        return_value=httpx.Response(200, content=csv_a.encode("utf-8"), headers={"Content-Type": "text/csv"})
+    )
+    respx.get("https://datos.gob.cl/resource/b.csv").mock(
+        return_value=httpx.Response(200, content=csv_b.encode("utf-8"), headers={"Content-Type": "text/csv"})
+    )
+
+    vf_a = download_and_verify_dataset(
+        url="https://datos.gob.cl/resource/a.csv",
+        dest_dir=tmp_path,
+        source_name="CKAN A",
+        filename_hint="same_truncated_name.csv",
+    )
+    vf_b = download_and_verify_dataset(
+        url="https://datos.gob.cl/resource/b.csv",
+        dest_dir=tmp_path,
+        source_name="CKAN B",
+        filename_hint="same_truncated_name.csv",
+    )
+
+    assert vf_a.local_path != vf_b.local_path
+    assert Path(vf_a.local_path).name == "same_truncated_name.csv"
+    assert Path(vf_b.local_path).name == "same_truncated_name_2.csv"
+    assert compute_sha256(Path(vf_a.local_path)) == vf_a.sha256
+    assert compute_sha256(Path(vf_b.local_path)) == vf_b.sha256

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -309,7 +310,9 @@ class OpenDataScoutAgent(BaseAgent):
                         min_rows=min_rows,
                     )
                 else:
-                    slug_hint = re.sub(r"[^a-zA-Z0-9]+", "_", cand.candidate_id).strip("_")[:48]
+                    slug_base = re.sub(r"[^a-zA-Z0-9]+", "_", cand.candidate_id).strip("_")[:40]
+                    url_hash = hashlib.sha256(cand.download_url.encode("utf-8")).hexdigest()[:6]
+                    slug_hint = f"{slug_base}_{url_hash}" if slug_base else f"dataset_{url_hash}"
                     ext = f".{cand.format_hint.lower()}" if cand.format_hint else ".csv"
                     if ext not in {".csv", ".tsv", ".json", ".geojson", ".xlsx", ".zip", ".parquet"}:
                         ext = ".csv"

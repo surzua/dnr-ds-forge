@@ -639,6 +639,13 @@ def download_and_verify_dataset(
 
     filename = _infer_filename(final_url, content_type, filename_hint)
     target_path = dest_dir / filename
+    if target_path.exists():
+        stem = target_path.stem
+        suffix = target_path.suffix
+        counter = 2
+        while target_path.exists():
+            target_path = dest_dir / f"{stem}_{counter}{suffix}"
+            counter += 1
     target_path.write_bytes(raw_bytes)
 
     # Handle ZIP archives containing tabular files transparently
