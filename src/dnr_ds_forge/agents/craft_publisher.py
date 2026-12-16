@@ -24,7 +24,7 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     ValidationCardArtifact,
 )
 from dnr_ds_forge.publishers.github_manager import GitHubRepoManager
-from dnr_ds_forge.publishers.hf_spaces_deployer import HFSpacesDeployer
+from dnr_ds_forge.publishers.hf_spaces_deployer import HFSpacePublishError, HFSpacesDeployer
 from dnr_ds_forge.publishers.vercel_deployer import VercelDeployer
 from dnr_ds_forge.sandbox.code_runner import SandboxCodeRunner
 from dnr_ds_forge.sandbox.quality_gates import (
@@ -362,13 +362,51 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
 
             if target_platform == "hf_spaces":
                 hf = hf_deployer or self._build_hf_deployer()
-                space_info = hf.deploy_workspace(
-                    ws,
-                    slug=problem_spec.project_slug,
-                    title=problem_spec.title,
-                    private=True,
-                )
-                preview_app_url = space_info.space_url
+                try:
+                    space_info = hf.deploy_workspace(
+                        ws,
+                        slug=problem_spec.project_slug,
+                        title=problem_spec.title,
+                        private=True,
+                    )
+                    preview_app_url = space_info.space_url
+                except HFSpacePublishError as exc:
+                    can_fallback_vercel = exc.status_code == 402 and (
+                        vercel_deployer is not None or bool(self.ctx.settings.vercel_token)
+                    )
+                    if not can_fallback_vercel:
+                        raise
+                    self.logger.warning(
+                        "Hugging Face Docker Space requires PRO (HTTP 402); automatically "
+                        "falling back to Vercel static precomputed deployment ($0)."
+                    )
+                    target_platform = "vercel"
+                    self._render_repository_blueprint(
+                        workspace_dir=ws,
+                        problem_spec=problem_spec,
+                        data_manifest=data_manifest,
+                        eda_report=eda_report,
+                        modeling_result=modeling_result,
+                        validation_card=validation_card,
+                        editorial=editorial,
+                        target_platform="vercel",
+                        github_url=private_github_url,
+                        app_url=None,
+                    )
+                    report = self._enforce_quality_gates_with_self_heal(
+                        workspace_dir=ws,
+                        target_platform="vercel",
+                        runner=runner,
+                    )
+                    if not report.all_passed:
+                        raise QualityGateFailureError(report) from exc
+                    vc = vercel_deployer or self._build_vercel_deployer()
+                    deploy_info = vc.deploy_directory(
+                        ws / "app",
+                        project_name=problem_spec.project_slug,
+                        target="preview",
+                    )
+                    preview_app_url = deploy_info.url
             else:
                 vc = vercel_deployer or self._build_vercel_deployer()
                 deploy_info = vc.deploy_directory(

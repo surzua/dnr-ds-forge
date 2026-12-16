@@ -909,3 +909,110 @@ def test_agent6_streamlit_blueprint_and_hf_spaces_publish(tmp_path: Path) -> Non
     assert (ws / "app" / "main.py").is_file()
     assert (ws / "app" / "Dockerfile").is_file()
     assert (ws / "tests" / "test_app_logic.py").is_file()
+
+
+@respx.mock
+def test_agent6_auto_falls_back_to_vercel_when_hf_returns_402(tmp_path: Path) -> None:
+    settings = _test_settings(tmp_path)
+    ws, spec, manifest, eda, modeling, validation = _seed_validated_workspace(
+        tmp_path, platform="hf_spaces"
+    )
+    router = _ScriptedRouter(settings, responses=[_sample_editorial_response()])
+    run_dir = tmp_path / "runs" / "r_hf_402"
+    ctx = AgentContext(
+        run_id="r_hf_402",
+        run_dir=run_dir,
+        artifacts_dir=run_dir / "artifacts",
+        settings=settings,
+        router=router,
+        checkpoint=RunCheckpoint(run_id="r_hf_402"),
+    )
+    runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
+
+    respx.get(f"https://api.github.com/repos/surzua/{spec.project_slug}").mock(
+        return_value=httpx.Response(404, json={"message": "Not Found"})
+    )
+    respx.post("https://api.github.com/user/repos").mock(
+        return_value=httpx.Response(
+            201,
+            json={
+                "name": spec.project_slug,
+                "full_name": f"surzua/{spec.project_slug}",
+                "html_url": f"https://github.com/surzua/{spec.project_slug}",
+                "clone_url": f"https://github.com/surzua/{spec.project_slug}.git",
+                "private": True,
+                "default_branch": "main",
+                "owner": {"login": "surzua"},
+            },
+        )
+    )
+    respx.put(f"https://api.github.com/repos/surzua/{spec.project_slug}/topics").mock(
+        return_value=httpx.Response(200, json={"names": ["data-science"]})
+    )
+    respx.patch(f"https://api.github.com/repos/surzua/{spec.project_slug}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "name": spec.project_slug,
+                "full_name": f"surzua/{spec.project_slug}",
+                "html_url": f"https://github.com/surzua/{spec.project_slug}",
+                "clone_url": f"https://github.com/surzua/{spec.project_slug}.git",
+                "private": True,
+                "homepage": "https://cortes-402-fallback.vercel.app",
+                "default_branch": "main",
+                "owner": {"login": "surzua"},
+            },
+        )
+    )
+    # HF returns HTTP 402 (PRO required for Docker Spaces)
+    respx.post("https://huggingface.co/api/repos/create").mock(
+        return_value=httpx.Response(
+            402,
+            json={"error": "Docker Spaces require a PRO subscription."},
+        )
+    )
+    # Vercel accepts the automatic fallback deployment
+    respx.post("https://api.vercel.com/v13/deployments").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "dpl_fallback_1",
+                "url": "cortes-402-fallback.vercel.app",
+                "readyState": "READY",
+            },
+        )
+    )
+
+    gh_mgr = GitHubRepoManager(owner="surzua", token=settings.github_pat or "ghp_mock")
+    hf_dep = HFSpacesDeployer(token=settings.hf_token or "hf_mock", username="Sebanakin")
+    vc_dep = VercelDeployer(token=settings.vercel_token or "vc_mock")
+    fake_smoke = QualityGateResult(
+        gate_name="gate_4_ui_smoke_test",
+        passed=True,
+        details="Streamlit smoke test passed (unit mock).",
+    )
+    with (
+        patch("dnr_ds_forge.sandbox.quality_gates._smoke_test_streamlit", return_value=fake_smoke),
+        patch.object(GitHubRepoManager, "push_workspace", return_value="abc123"),
+    ):
+        card, _ = SoftwareCraftAndPublisherAgent(ctx).run(
+            problem_spec=spec,
+            data_manifest=manifest,
+            eda_report=eda,
+            modeling_result=modeling,
+            validation_card=validation,
+            workspace_dir=ws,
+            dry_run=False,
+            install_deps=False,
+            code_runner=runner,
+            github_manager=gh_mgr,
+            hf_deployer=hf_dep,
+            vercel_deployer=vc_dep,
+        )
+
+    assert card.target_platform == "vercel"
+    assert card.preview_app_url == "https://cortes-402-fallback.vercel.app"
+    assert all(g.passed for g in card.quality_gates)
+    assert (ws / "app" / "index.html").is_file()
+    assert (ws / "app" / "data" / "bundle.json").is_file()
+

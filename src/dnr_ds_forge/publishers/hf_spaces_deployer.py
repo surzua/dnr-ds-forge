@@ -28,6 +28,10 @@ MAX_HF_INLINE_FILE_BYTES = 5 * 1024 * 1024  # 5 MB safety limit per NDJSON commi
 class HFSpacePublishError(RuntimeError):
     """Raised when a Hugging Face Spaces API operation fails."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 @dataclass
 class HFSpaceInfo:
@@ -218,7 +222,8 @@ class HFSpacesDeployer:
         if resp.status_code not in {200, 201, 409}:
             raise HFSpacePublishError(
                 f"HF create Space '{repo_id}' failed (HTTP {resp.status_code}): "
-                f"{self._redact(resp.text[:500])}"
+                f"{self._redact(resp.text[:500])}",
+                status_code=resp.status_code,
             )
         return HFSpaceInfo(
             owner=owner,

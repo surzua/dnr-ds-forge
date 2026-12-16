@@ -24,7 +24,7 @@ budget:
 
 llm:
   discovery_cache_ttl_hours: 24
-  request_timeout_seconds: 90
+  request_timeout_seconds: 40
   rpm_cooldown_seconds: 65
   cache_path: state/active_models_cache.json
   health_state_path: state/llm_health.json
