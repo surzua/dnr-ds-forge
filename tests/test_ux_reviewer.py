@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from dnr_ds_forge.agents.base import AgentContext
-from dnr_ds_forge.agents.craft_publisher import SoftwareCraftAndPublisherAgent
+from dnr_ds_forge.agents.craft_publisher import (
+    SoftwareCraftAndPublisherAgent,
+    _sample_records_preserving_all_categories,
+)
 from dnr_ds_forge.agents.ux_reviewer import (
     BrowserUXAuditResult,
     UXVisualReviewerAgent,
@@ -284,3 +287,51 @@ def test_agent6_revises_ui_when_agent7_requests_revise_ux(tmp_path: Path) -> Non
 
     assert card.ux_review_passed is True
     assert card.ux_score == 8.8
+
+
+def test_stratified_sampling_preserves_100_percent_categories_and_ux_catches_truncation(
+    tmp_path: Path,
+) -> None:
+    # 1. Stratified sampler keeps ALL 50 alphabetically sorted entities even when max_records < total rows
+    rows = [
+        {"entity": f"Country_{i:02d}", "year": 2000 + y, "val": float(i + y)}
+        for i in range(50)
+        for y in range(10)
+    ]
+    rows.append({"entity": "Chile", "year": 2024, "val": 99.0})
+    sampled = _sample_records_preserving_all_categories(
+        rows, category_column="entity", max_records=120
+    )
+    sampled_entities = {r["entity"] for r in sampled}
+    assert len(sampled) == 120
+    assert len(sampled_entities) == 51
+    assert "Chile" in sampled_entities
+    assert "Country_49" in sampled_entities
+
+    # 2. Agent 7 deterministically catches CATEGORY_COVERAGE_TRUNCATION in Chrome headless
+    ws = tmp_path / "ws_trunc"
+    (ws / "app").mkdir(parents=True)
+    (ws / "app" / "index.html").write_text(
+        """<!DOCTYPE html>
+<html lang="es"><head><meta charset="UTF-8"><link rel="icon" href="data:,"></head>
+<body>
+  <select id="category-filter">
+    <option value="">Todas</option>
+    <option value="Afghanistan">Afghanistan</option>
+    <option value="Albania">Albania</option>
+  </select>
+</body></html>""",
+        encoding="utf-8",
+    )
+    with _serve_local_app(ws, "vercel") as url:
+        audit = audit_url_with_browser(
+            url,
+            wait_after_load_ms=150,
+            expected_categories={"Afghanistan", "Albania", "Chile", "Uruguay"},
+        )
+    assert audit.deterministic_passed is False
+    assert audit.rendered_category_count == 2
+    assert audit.expected_category_count == 4
+    assert any(
+        f.code == "CATEGORY_COVERAGE_TRUNCATION" and "Chile" in f.message for f in audit.findings
+    )

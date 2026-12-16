@@ -117,16 +117,22 @@ function renderFeatures(features, labelMap) {
     .join("");
 }
 
-function setupRankingChart(records, columns, categoryColumn, labelMap) {
+function setupRankingChart(records, columns, categoryColumn, labelMap, precomputedRankings) {
   const select = document.getElementById("ranking-metric-select");
   const container = document.getElementById("ranking-chart");
   if (!select || !container) return;
 
-  const numericCols = (columns || []).filter((col) => {
-    if (isYearColumn(col)) return false;
-    const nums = records.map((r) => r[col]).filter((v) => typeof v === "number" && Number.isFinite(v));
-    return nums.length >= 3;
-  });
+  const precomputedKeys = Object.keys(precomputedRankings || {});
+  const numericCols =
+    precomputedKeys.length > 0
+      ? precomputedKeys
+      : (columns || []).filter((col) => {
+          if (isYearColumn(col)) return false;
+          const nums = records
+            .map((r) => r[col])
+            .filter((v) => typeof v === "number" && Number.isFinite(v));
+          return nums.length >= 3;
+        });
 
   if (!categoryColumn || numericCols.length === 0) {
     container.innerHTML = '<p class="section-desc">No hay dimensiones categóricas y numéricas suficientes para ranking.</p>';
@@ -140,22 +146,26 @@ function setupRankingChart(records, columns, categoryColumn, labelMap) {
 
   function paintRanking() {
     const metric = select.value;
-    const buckets = new Map();
-    for (const row of records) {
-      const cat = row[categoryColumn];
-      const val = row[metric];
-      if (!cat || typeof val !== "number" || !Number.isFinite(val)) continue;
-      const key = String(cat);
-      const acc = buckets.get(key) || { sum: 0, count: 0 };
-      acc.sum += val;
-      acc.count += 1;
-      buckets.set(key, acc);
+    let ranked = [];
+    if (precomputedRankings && Array.isArray(precomputedRankings[metric])) {
+      ranked = precomputedRankings[metric].slice(0, 10);
+    } else {
+      const buckets = new Map();
+      for (const row of records) {
+        const cat = row[categoryColumn];
+        const val = row[metric];
+        if (!cat || typeof val !== "number" || !Number.isFinite(val)) continue;
+        const key = String(cat);
+        const acc = buckets.get(key) || { sum: 0, count: 0 };
+        acc.sum += val;
+        acc.count += 1;
+        buckets.set(key, acc);
+      }
+      ranked = [...buckets.entries()]
+        .map(([name, acc]) => ({ name, avg: acc.sum / acc.count, count: acc.count }))
+        .sort((a, b) => b.avg - a.avg)
+        .slice(0, 10);
     }
-
-    const ranked = [...buckets.entries()]
-      .map(([name, acc]) => ({ name, avg: acc.sum / acc.count, count: acc.count }))
-      .sort((a, b) => b.avg - a.avg)
-      .slice(0, 10);
 
     if (ranked.length === 0) {
       container.innerHTML = '<p class="section-desc">Sin registros válidos para este indicador.</p>';
@@ -229,7 +239,7 @@ function downloadCsv(rows, columns, labelMap) {
   URL.revokeObjectURL(link.href);
 }
 
-function setupRecordsExplorer(records, columns, categoryColumn, labelMap) {
+function setupRecordsExplorer(records, columns, categoryColumn, labelMap, allCategories) {
   const thead = document.querySelector("#records-table thead");
   const tbody = document.querySelector("#records-table tbody");
   const searchInput = document.getElementById("search-input");
@@ -251,11 +261,15 @@ function setupRecordsExplorer(records, columns, categoryColumn, labelMap) {
     .join("")}</tr>`;
 
   if (categorySelect && categoryColumn) {
-    const uniqueCats = [...new Set(records.map((r) => String(r[categoryColumn] ?? "")).filter(Boolean))].sort();
+    const uniqueCats =
+      Array.isArray(allCategories) && allCategories.length > 0
+        ? [...allCategories].sort((a, b) => String(a).localeCompare(String(b), "es"))
+        : [...new Set(records.map((r) => String(r[categoryColumn] ?? "")).filter(Boolean))].sort(
+            (a, b) => a.localeCompare(b, "es")
+          );
     categorySelect.innerHTML =
       `<option value="">Todas (${uniqueCats.length} categorías)</option>` +
       uniqueCats
-        .slice(0, 200)
         .map((cat) => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`)
         .join("");
   }
@@ -312,9 +326,21 @@ async function bootstrap() {
   const labelMap = bundle.column_labels || {};
   renderComparisons(bundle.comparisons || []);
   renderFeatures(bundle.top_features || [], labelMap);
-  setupRankingChart(bundle.records || [], bundle.columns || [], bundle.category_column || "", labelMap);
+  setupRankingChart(
+    bundle.records || [],
+    bundle.columns || [],
+    bundle.category_column || "",
+    labelMap,
+    bundle.precomputed_rankings || {}
+  );
   renderLimitationsAndSources(bundle.limitations || [], bundle.sources || []);
-  setupRecordsExplorer(bundle.records || [], bundle.columns || [], bundle.category_column || "", labelMap);
+  setupRecordsExplorer(
+    bundle.records || [],
+    bundle.columns || [],
+    bundle.category_column || "",
+    labelMap,
+    bundle.categories || []
+  );
 }
 
 bootstrap().catch((err) => {

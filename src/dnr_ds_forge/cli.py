@@ -10,7 +10,11 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from dnr_ds_forge.agents.ux_reviewer import _serve_local_app, audit_url_with_browser
+from dnr_ds_forge.agents.ux_reviewer import (
+    _serve_local_app,
+    audit_url_with_browser,
+    load_expected_categories,
+)
 from dnr_ds_forge.config import CapabilityTier, load_settings
 from dnr_ds_forge.contracts.run_state import PipelinePhase
 from dnr_ds_forge.llm.discovery import ModelDiscoveryService
@@ -357,12 +361,21 @@ def audit_ux_cmd(
         console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
         raise typer.Exit(code=2)
 
+    expected_cats = load_expected_categories(workspace) if workspace is not None else None
     if url:
-        audit = audit_url_with_browser(url, screenshots_dir=screenshots_dir)
+        audit = audit_url_with_browser(
+            url,
+            screenshots_dir=screenshots_dir,
+            expected_categories=expected_cats or None,
+        )
     else:
         assert workspace is not None
         with _serve_local_app(workspace, platform) as local_url:  # type: ignore[arg-type]
-            audit = audit_url_with_browser(local_url, screenshots_dir=screenshots_dir)
+            audit = audit_url_with_browser(
+                local_url,
+                screenshots_dir=screenshots_dir,
+                expected_categories=expected_cats or None,
+            )
 
     table = Table(title=f"Agent 7 — Deterministic UX Audit ({audit.audited_url})")
     table.add_column("Metric", style="bold cyan")
@@ -382,6 +395,13 @@ def audit_ux_cmd(
         "Raw snake_case Leaks",
         ", ".join(audit.raw_identifier_leaks) or "None",
     )
+    if audit.rendered_category_count or audit.expected_category_count is not None:
+        cov = (
+            f"{audit.rendered_category_count} / {audit.expected_category_count}"
+            if audit.expected_category_count is not None
+            else str(audit.rendered_category_count)
+        )
+        table.add_row("Rendered Categories", cov)
     if audit.screenshot_paths:
         table.add_row("Screenshots", "\n".join(str(p) for p in audit.screenshot_paths))
     console.print(table)

@@ -169,6 +169,80 @@ class QualityGatePatchResponse(BaseModel):
     rationale: str = ""
 
 
+def _sample_records_preserving_all_categories(
+    all_records: list[dict[str, Any]],
+    *,
+    category_column: str,
+    max_records: int,
+) -> list[dict[str, Any]]:
+    """Keep 100% of rows up to `max_records`, or stratified latest-per-category rows preserving all entities."""
+    if len(all_records) <= max_records:
+        return all_records
+    if not category_column:
+        return all_records[:max_records]
+
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for row in all_records:
+        key = str(row.get(category_column) or "")
+        by_cat.setdefault(key, []).append(row)
+
+    # Guarantee at least 1 latest row per unique category, then distribute remaining budget round-robin
+    selected: list[dict[str, Any]] = []
+    # Reverse each group so latest rows (e.g. most recent years) are prioritized first
+    queues = {cat: list(reversed(rows)) for cat, rows in by_cat.items()}
+    cats = sorted(queues.keys())
+    depth = 0
+    while len(selected) < max_records:
+        added_any = False
+        for cat in cats:
+            q = queues[cat]
+            if depth < len(q):
+                selected.append(q[depth])
+                added_any = True
+                if len(selected) >= max_records:
+                    break
+        if not added_any:
+            break
+        depth += 1
+    return selected
+
+
+def _compute_full_entity_rankings(
+    all_records: list[dict[str, Any]],
+    *,
+    columns: list[str],
+    category_column: str,
+    top_n: int = 15,
+) -> dict[str, list[dict[str, Any]]]:
+    """Compute exact per-category average rankings over 100% of rows for every numeric column."""
+    if not category_column or not all_records:
+        return {}
+    rankings: dict[str, list[dict[str, Any]]] = {}
+    for col in columns:
+        low = col.strip().lower()
+        if low in {"year", "anio", "año"}:
+            continue
+        buckets: dict[str, list[float]] = {}
+        for row in all_records:
+            cat = row.get(category_column)
+            val = row.get(col)
+            if cat and isinstance(val, (int, float)) and math.isfinite(val):
+                buckets.setdefault(str(cat), []).append(float(val))
+        if len(buckets) < 2:
+            continue
+        ranked = [
+            {
+                "name": name,
+                "avg": round(sum(vals) / len(vals), 4),
+                "count": len(vals),
+            }
+            for name, vals in buckets.items()
+        ]
+        ranked.sort(key=lambda item: float(item["avg"]), reverse=True)
+        rankings[col] = ranked[:top_n]
+    return rankings
+
+
 def _build_precomputed_vercel_bundle(
     *,
     workspace_dir: Path,
@@ -178,11 +252,11 @@ def _build_precomputed_vercel_bundle(
     modeling_result: ModelingResultArtifact,
     validation_card: ValidationCardArtifact,
     column_labels: dict[str, str] | None = None,
-    max_records: int = 400,
+    max_records: int = 10_000,
 ) -> dict[str, Any]:
-    """Export real processed data + verified model metrics to a compact JSON bundle for Vercel."""
+    """Export real processed data + verified model metrics with 100% category coverage for Vercel."""
     clean_csv = workspace_dir / "data" / "processed" / "dataset_clean.csv"
-    records: list[dict[str, Any]] = []
+    all_records: list[dict[str, Any]] = []
     columns: list[str] = []
     category_column = ""
 
@@ -190,9 +264,7 @@ def _build_precomputed_vercel_bundle(
         with clean_csv.open("r", encoding="utf-8", errors="replace") as fh:
             reader = csv.DictReader(fh)
             columns = list(reader.fieldnames or [])
-            for idx, row in enumerate(reader):
-                if idx >= max_records:
-                    break
+            for row in reader:
                 cleaned_row: dict[str, Any] = {}
                 for k, v in row.items():
                     if v is None or v == "":
@@ -203,14 +275,31 @@ def _build_precomputed_vercel_bundle(
                             cleaned_row[k] = round(num, 4) if math.isfinite(num) else str(v)
                         except ValueError:
                             cleaned_row[k] = v
-                records.append(cleaned_row)
+                all_records.append(cleaned_row)
 
         # Pick first non-numeric categorical column for the interactive dropdown filter
         for col in columns:
-            vals = [r.get(col) for r in records[:40] if r.get(col) is not None]
+            vals = [r.get(col) for r in all_records[:200] if r.get(col) is not None]
             if vals and all(isinstance(v, str) for v in vals):
                 category_column = col
                 break
+
+    unique_categories = (
+        sorted({str(r[category_column]) for r in all_records if r.get(category_column)})
+        if category_column
+        else []
+    )
+    precomputed_rankings = _compute_full_entity_rankings(
+        all_records,
+        columns=columns,
+        category_column=category_column,
+        top_n=15,
+    )
+    records = _sample_records_preserving_all_categories(
+        all_records,
+        category_column=category_column,
+        max_records=max_records,
+    )
 
     return {
         "metadata": {
@@ -220,6 +309,8 @@ def _build_precomputed_vercel_bundle(
             "ds_task_family": problem_spec.ds_task_family.value,
             "split_strategy": modeling_result.split_strategy,
             "row_count_clean": eda_report.row_count_clean,
+            "total_records_exported": len(records),
+            "unique_category_count": len(unique_categories),
             "column_count": eda_report.column_count,
             "temporal_coverage": eda_report.temporal_coverage,
         },
@@ -252,6 +343,8 @@ def _build_precomputed_vercel_bundle(
             llm_labels=column_labels or {},
         ),
         "category_column": category_column,
+        "categories": unique_categories,
+        "precomputed_rankings": precomputed_rankings,
         "records": records,
     }
 
@@ -316,11 +409,12 @@ def test_app_kpi_summary_and_group_ranking() -> None:
 
 
 def _generate_vercel_app_tests(project_slug: str) -> str:
-    """Generate non-trivial unit tests for the Vercel static precomputed web bundle."""
+    """Generate non-trivial unit tests for the Vercel static web bundle including 100% category coverage."""
     return f'''"""Non-trivial tests for Vercel static web bundle ({project_slug})."""
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
@@ -348,6 +442,21 @@ def test_vercel_precomputed_bundle_schema_and_provenance() -> None:
     assert len(bundle["sources"]) >= 1
     assert all(len(src["sha256"]) == 64 for src in bundle["sources"])
     assert len(bundle["records"]) >= 1
+
+
+def test_vercel_bundle_preserves_full_category_coverage() -> None:
+    bundle = json.loads((APP_DIR / "data" / "bundle.json").read_text(encoding="utf-8"))
+    cat_col = bundle.get("category_column")
+    clean_csv = ROOT / "data" / "processed" / "dataset_clean.csv"
+    if not cat_col or not clean_csv.is_file():
+        assert len(bundle["records"]) >= 1
+        return
+    with clean_csv.open("r", encoding="utf-8", errors="replace") as fh:
+        expected_cats = {{row[cat_col] for row in csv.DictReader(fh) if row.get(cat_col)}}
+    exported_cats = {{str(r[cat_col]) for r in bundle["records"] if r.get(cat_col)}}
+    assert exported_cats == expected_cats, (
+        f"Category truncation detected: exported {{len(exported_cats)}} of {{len(expected_cats)}} entities."
+    )
 '''
 
 
@@ -971,7 +1080,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             bundle_path = app_dir / "data" / "bundle.json"
             bundle_path.parent.mkdir(parents=True, exist_ok=True)
             bundle_path.write_text(
-                json.dumps(bundle, indent=2, ensure_ascii=False),
+                json.dumps(bundle, ensure_ascii=False, separators=(",", ":")),
                 encoding="utf-8",
             )
             (app_dir / "vercel.json").write_text(

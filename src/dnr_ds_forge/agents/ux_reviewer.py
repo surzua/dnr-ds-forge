@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import functools
 import http.server
 import json
@@ -141,6 +142,14 @@ DOM_AUDIT_JS = """
     emptySections.push('#features-chart');
   }
 
+  // 6. Inspect rendered category dropdown options for coverage parity
+  const catSelect = document.querySelector('#category-filter');
+  const categoryOptions = catSelect
+    ? Array.from(catSelect.querySelectorAll('option'))
+        .map((o) => (o.value || '').trim())
+        .filter((v) => v.length > 0)
+    : [];
+
   return {
     viewportWidth: vw,
     scrollWidth,
@@ -150,6 +159,8 @@ DOM_AUDIT_JS = """
     uiLabels,
     brokenLiterals: [...new Set(brokenLiterals)],
     emptySections,
+    hasCategoryFilter: Boolean(catSelect),
+    categoryOptions,
   };
 }
 """
@@ -166,6 +177,8 @@ class BrowserUXAuditResult:
     overlap_count: int = 0
     horizontal_overflow_viewports: list[str] = field(default_factory=list)
     raw_identifier_leaks: list[str] = field(default_factory=list)
+    rendered_category_count: int = 0
+    expected_category_count: int | None = None
     screenshot_paths: list[Path] = field(default_factory=list)
     interaction_checks_passed: bool = True
 
@@ -287,16 +300,64 @@ def extract_raw_identifier_leaks(labels: list[str]) -> list[str]:
     return leaks
 
 
+def load_expected_categories(workspace_dir: Path) -> set[str]:
+    """Read ground-truth unique category values from `data/processed/dataset_clean.csv`."""
+    ws = workspace_dir.resolve()
+    clean_csv = ws / "data" / "processed" / "dataset_clean.csv"
+    if not clean_csv.is_file():
+        return set()
+
+    preferred_col = ""
+    bundle_json = ws / "app" / "data" / "bundle.json"
+    if bundle_json.is_file():
+        try:
+            preferred_col = str(json.loads(bundle_json.read_text(encoding="utf-8")).get("category_column") or "")
+        except Exception:
+            preferred_col = ""
+
+    with clean_csv.open("r", encoding="utf-8", errors="replace") as fh:
+        reader = csv.DictReader(fh)
+        cols = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    if not rows or not cols:
+        return set()
+
+    cat_col = preferred_col if preferred_col in cols else ""
+    if not cat_col:
+        for col in cols:
+            sample = [r.get(col) for r in rows[:200] if r.get(col)]
+            if sample:
+                all_non_numeric = True
+                for v in sample:
+                    try:
+                        float(v)
+                        all_non_numeric = False
+                        break
+                    except ValueError:
+                        continue
+                if all_non_numeric:
+                    cat_col = col
+                    break
+    if not cat_col:
+        return set()
+    return {str(r[cat_col]).strip() for r in rows if r.get(cat_col) and str(r[cat_col]).strip()}
+
+
 def audit_url_with_browser(
     url: str,
     *,
     screenshots_dir: Path | None = None,
     wait_after_load_ms: int = 900,
+    expected_categories: set[str] | None = None,
 ) -> BrowserUXAuditResult:
     """Run deterministic Desktop (1440x900) and Mobile (390x844) browser UX audit."""
     from playwright.sync_api import sync_playwright
 
-    result = BrowserUXAuditResult(audited_url=url)
+    result = BrowserUXAuditResult(
+        audited_url=url,
+        expected_category_count=len(expected_categories) if expected_categories else None,
+    )
     if screenshots_dir is not None:
         screenshots_dir.mkdir(parents=True, exist_ok=True)
 
@@ -482,6 +543,27 @@ def audit_url_with_browser(
                 for leak in raw_leaks:
                     all_raw_leaks.add(leak)
 
+                if vp_name == "desktop" and metrics.get("hasCategoryFilter"):
+                    rendered_cats = {str(v) for v in metrics.get("categoryOptions", []) if v}
+                    result.rendered_category_count = len(rendered_cats)
+                    if expected_categories:
+                        missing = sorted(expected_categories - rendered_cats)
+                        if missing:
+                            sample = ", ".join(missing[:6])
+                            result.findings.append(
+                                UXFinding(
+                                    code="CATEGORY_COVERAGE_TRUNCATION",
+                                    severity="critical",
+                                    viewport="both",
+                                    location="#category-filter",
+                                    message=(
+                                        f"UI filter only exposes {len(rendered_cats)} of "
+                                        f"{len(expected_categories)} unique dataset categories "
+                                        f"(missing {len(missing)}, e.g. {sample})."
+                                    ),
+                                )
+                            )
+
                 context.close()
         finally:
             browser.close()
@@ -587,15 +669,24 @@ class UXVisualReviewerAgent(BaseAgent):
     ) -> tuple[UXReviewArtifact, Path]:
         screenshots_dir = self.ctx.artifacts_dir / "ux_screenshots"
 
+        expected_cats = load_expected_categories(workspace_dir) if workspace_dir is not None else None
         if browser_audit_override is not None:
             browser_audit = browser_audit_override
         elif live_url:
-            browser_audit = audit_url_with_browser(live_url, screenshots_dir=screenshots_dir)
+            browser_audit = audit_url_with_browser(
+                live_url,
+                screenshots_dir=screenshots_dir,
+                expected_categories=expected_cats or None,
+            )
         elif workspace_dir is not None:
             with _serve_local_app(
                 workspace_dir, target_platform, code_runner=code_runner
             ) as local_url:
-                browser_audit = audit_url_with_browser(local_url, screenshots_dir=screenshots_dir)
+                browser_audit = audit_url_with_browser(
+                    local_url,
+                    screenshots_dir=screenshots_dir,
+                    expected_categories=expected_cats or None,
+                )
         else:
             raise ValueError("UXVisualReviewerAgent requires either `workspace_dir` or `live_url`.")
 
