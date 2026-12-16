@@ -102,7 +102,13 @@ class GoogleGenAIProviderClient:
         json_mode: bool = False,
     ) -> LLMResponse:
         start = time.perf_counter()
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(
+                timeout=max(5, int(self.timeout_seconds)) * 1000,
+                retry_options=genai_types.HttpRetryOptions(attempts=1),
+            ),
+        )
         config_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": temperature,

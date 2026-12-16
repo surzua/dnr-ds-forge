@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 from google import genai
+from google.genai import types as genai_types
 from pydantic import BaseModel, Field
 
 from dnr_ds_forge.config import CapabilityTier, ForgeSettings, ProviderSpec
@@ -198,7 +199,13 @@ class ModelDiscoveryService:
         )
 
     def _list_google_genai_models(self, api_key: str) -> list[str]:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(
+                timeout=25_000,
+                retry_options=genai_types.HttpRetryOptions(attempts=1),
+            ),
+        )
         discovered: list[str] = []
         for model in client.models.list():
             name = getattr(model, "name", None) or ""
