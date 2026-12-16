@@ -94,8 +94,8 @@ jobs:
           OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
           CEREBRAS_API_KEYS: ${{ secrets.CEREBRAS_API_KEYS }}
           DNR_GITHUB_REPO: ${{ vars.DNR_GITHUB_REPO || 'surzua/DNR' }}
-          GITHUB_OWNER: ${{ vars.GITHUB_OWNER || 'surzua' }}
-          GITHUB_PAT: ${{ secrets.GITHUB_PAT }}
+          GITHUB_OWNER: ${{ vars.FORGE_GH_OWNER || 'surzua' }}
+          GITHUB_PAT: ${{ secrets.FORGE_GH_PAT }}
           HF_USERNAME: ${{ vars.HF_USERNAME }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
