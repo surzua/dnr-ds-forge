@@ -225,6 +225,24 @@ class DNRBridge:
             parsed = json.loads(decoded)
             if isinstance(parsed, list):
                 return parsed
+        # Git Blobs API supports files > 1 MB without stale CDN caching on raw.githubusercontent.com
+        if isinstance(payload, dict) and payload.get("sha"):
+            blob_url = f"https://api.github.com/repos/{repo}/git/blobs/{payload['sha']}"
+            try:
+                if self._external_http_client is not None:
+                    blob_resp = self._external_http_client.get(blob_url, headers=headers, timeout=30)
+                else:
+                    with httpx.Client(timeout=30) as client:
+                        blob_resp = client.get(blob_url, headers=headers)
+                if blob_resp.status_code == 200:
+                    blob_data = blob_resp.json()
+                    if blob_data.get("encoding") == "base64" and blob_data.get("content"):
+                        decoded = base64.b64decode(blob_data["content"]).decode("utf-8")
+                        parsed = json.loads(decoded)
+                        if isinstance(parsed, list):
+                            return parsed
+            except Exception as exc:
+                logger.warning("Git Blobs API fallback failed for %s: %s", repo, exc)
         if isinstance(payload, dict) and payload.get("download_url"):
             download_url = str(payload["download_url"])
             if self._external_http_client is not None:
@@ -415,66 +433,85 @@ class DNRBridge:
             with httpx.Client(timeout=30) as client:
                 return client.request(method, req_url, headers=headers, **kwargs)
 
-        try:
-            resp = _req("GET", url)
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise DNRBridgeError(
-                f"Failed to fetch DNR history metadata from GitHub ({repo}): {exc}"
-            ) from exc
+        for attempt in range(3):
+            try:
+                resp = _req("GET", url)
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise DNRBridgeError(
+                    f"Failed to fetch DNR history metadata from GitHub ({repo}): {exc}"
+                ) from exc
 
-        payload = resp.json()
-        file_sha = str(payload.get("sha", "")).strip()
-        if not file_sha:
-            raise DNRBridgeError(f"Missing blob sha in GitHub response for {repo}/data/history.json")
+            payload = resp.json()
+            file_sha = str(payload.get("sha", "")).strip()
+            if not file_sha:
+                raise DNRBridgeError(
+                    f"Missing blob sha in GitHub response for {repo}/data/history.json"
+                )
 
-        raw_items: list[Any]
-        if payload.get("encoding") == "base64" and payload.get("content"):
-            decoded = base64.b64decode(payload["content"]).decode("utf-8")
-            raw_items = json.loads(decoded)
-        elif payload.get("download_url"):
-            dl_resp = _req("GET", str(payload["download_url"]))
-            dl_resp.raise_for_status()
-            raw_items = dl_resp.json()
-        else:
-            raise DNRBridgeError(f"Could not decode data/history.json content from {repo}.")
+            raw_items: list[Any]
+            if payload.get("encoding") == "base64" and payload.get("content"):
+                decoded = base64.b64decode(payload["content"]).decode("utf-8")
+                raw_items = json.loads(decoded)
+            else:
+                # Prefer Git Blobs API for > 1 MB files to avoid 5-min stale CDN cache
+                blob_resp = _req("GET", f"https://api.github.com/repos/{repo}/git/blobs/{file_sha}")
+                if blob_resp.status_code == 200 and blob_resp.json().get("content"):
+                    decoded = base64.b64decode(blob_resp.json()["content"]).decode("utf-8")
+                    raw_items = json.loads(decoded)
+                elif payload.get("download_url"):
+                    dl_resp = _req("GET", str(payload["download_url"]))
+                    dl_resp.raise_for_status()
+                    raw_items = dl_resp.json()
+                else:
+                    raise DNRBridgeError(f"Could not decode data/history.json content from {repo}.")
 
-        if not isinstance(raw_items, list):
-            raise DNRBridgeError(f"Expected JSON list in {repo}/data/history.json")
+            if not isinstance(raw_items, list):
+                raise DNRBridgeError(f"Expected JSON list in {repo}/data/history.json")
 
-        changed, already = _apply_mark_published_to_raw_list(
-            raw_items,
-            dnr_id=dnr_id,
-            product_url=product_url,
-            notes=notes,
-        )
-        if not changed:
-            return False, already, None
-
-        serialized = json.dumps(raw_items, indent=2, ensure_ascii=False) + "\n"
-        encoded = base64.b64encode(serialized.encode("utf-8")).decode("ascii")
-        put_body = {
-            "message": f"chore(ds-forge): mark {dnr_id} published [skip ci]",
-            "content": encoded,
-            "sha": file_sha,
-        }
-        try:
-            put_resp = _req("PUT", url, json=put_body)
-        except httpx.HTTPError as exc:
-            raise DNRBridgeError(
-                f"Failed to commit updated DNR history to GitHub ({repo}): {exc}"
-            ) from exc
-
-        if put_resp.status_code not in {200, 201}:
-            safe_msg = put_resp.text.replace(pat, "***REDACTED***")[:400]
-            raise DNRBridgeError(
-                f"GitHub PUT {repo}/data/history.json failed (HTTP {put_resp.status_code}): {safe_msg}"
+            changed, already = _apply_mark_published_to_raw_list(
+                raw_items,
+                dnr_id=dnr_id,
+                product_url=product_url,
+                notes=notes,
             )
+            if not changed:
+                return False, already, None
 
-        commit_obj = put_resp.json().get("commit") or {}
-        commit_sha = str(commit_obj.get("sha", "")) or None
-        logger.info("Marked DNR entry '%s' published on GitHub (%s).", dnr_id, repo)
-        return True, False, commit_sha
+            serialized = json.dumps(raw_items, indent=2, ensure_ascii=False) + "\n"
+            encoded = base64.b64encode(serialized.encode("utf-8")).decode("ascii")
+            put_body = {
+                "message": f"chore(ds-forge): mark {dnr_id} published [skip ci]",
+                "content": encoded,
+                "sha": file_sha,
+            }
+            try:
+                put_resp = _req("PUT", url, json=put_body)
+            except httpx.HTTPError as exc:
+                raise DNRBridgeError(
+                    f"Failed to commit updated DNR history to GitHub ({repo}): {exc}"
+                ) from exc
+
+            if put_resp.status_code == 409 and attempt < 2:
+                logger.warning(
+                    "GitHub PUT %s/data/history.json hit 409 Conflict (attempt %d/3); re-fetching latest SHA.",
+                    repo,
+                    attempt + 1,
+                )
+                continue
+
+            if put_resp.status_code not in {200, 201}:
+                safe_msg = put_resp.text.replace(pat, "***REDACTED***")[:400]
+                raise DNRBridgeError(
+                    f"GitHub PUT {repo}/data/history.json failed (HTTP {put_resp.status_code}): {safe_msg}"
+                )
+
+            commit_obj = put_resp.json().get("commit") or {}
+            commit_sha = str(commit_obj.get("sha", "")) or None
+            logger.info("Marked DNR entry '%s' published on GitHub (%s).", dnr_id, repo)
+            return True, False, commit_sha
+
+        raise DNRBridgeError(f"GitHub PUT {repo}/data/history.json failed after retries.")
 
     @staticmethod
     def _write_json_atomic(path: Path, data: Any) -> None:

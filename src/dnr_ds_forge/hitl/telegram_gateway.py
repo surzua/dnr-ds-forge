@@ -172,24 +172,55 @@ def parse_telegram_command(
     return None
 
 
+_HTML_TRACKED_TAGS = ("pre", "code", "b", "i")
+_HTML_TAG_TOKEN_RE = re.compile(r"<(/?)(pre|code|b|i)(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def _balance_html_chunks(raw_chunks: list[str]) -> list[str]:
+    """Close any unclosed `<pre>/<code>/<b>/<i>` tags at chunk end and reopen on next chunk."""
+    balanced: list[str] = []
+    carry_open: list[str] = []
+    for raw in raw_chunks:
+        prefix = "".join(f"<{tag}>" for tag in carry_open)
+        text = prefix + raw
+        stack = list(carry_open)
+        for match in _HTML_TAG_TOKEN_RE.finditer(raw):
+            is_close = bool(match.group(1))
+            tag = match.group(2).lower()
+            if not is_close:
+                stack.append(tag)
+            elif tag in stack:
+                # Pop last matching open tag
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx] == tag:
+                        stack.pop(idx)
+                        break
+        suffix = "".join(f"</{tag}>" for tag in reversed(stack))
+        balanced.append(text + suffix)
+        carry_open = stack
+    return balanced
+
+
 def _split_html_message(text: str, max_chars: int = TELEGRAM_MAX_MESSAGE_CHARS) -> list[str]:
-    """Split a long Telegram message along paragraph/line boundaries under Telegram's 4096-char cap."""
+    """Split a long Telegram HTML message along boundaries while keeping `<pre>/<code>/<b>` balanced."""
     if len(text) <= max_chars:
         return [text]
 
-    chunks: list[str] = []
+    # Reserve headroom for closing/reopening balanced tags (e.g. `</pre>` + `<pre>`)
+    effective_limit = max(200, max_chars - 64)
+    raw_chunks: list[str] = []
     remaining = text
-    while len(remaining) > max_chars:
-        split_at = remaining.rfind("\n\n", 0, max_chars)
-        if split_at == -1 or split_at < max_chars // 3:
-            split_at = remaining.rfind("\n", 0, max_chars)
-        if split_at == -1 or split_at < max_chars // 3:
-            split_at = max_chars
-        chunks.append(remaining[:split_at].rstrip())
+    while len(remaining) > effective_limit:
+        split_at = remaining.rfind("\n\n", 0, effective_limit)
+        if split_at == -1 or split_at < effective_limit // 3:
+            split_at = remaining.rfind("\n", 0, effective_limit)
+        if split_at == -1 or split_at < effective_limit // 3:
+            split_at = effective_limit
+        raw_chunks.append(remaining[:split_at].rstrip())
         remaining = remaining[split_at:].lstrip("\n")
     if remaining:
-        chunks.append(remaining)
-    return chunks
+        raw_chunks.append(remaining)
+    return _balance_html_chunks(raw_chunks)
 
 
 def _e(value: Any) -> str:

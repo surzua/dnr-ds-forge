@@ -116,12 +116,25 @@ export default {
       return new Response("OK", { status: 200 });
     }
 
-    // Note: Do not relay raw `/key` secrets through GitHub workflow inputs; trigger `poll_telegram`
-    // or handle locally on macOS LaunchAgent instead.
-    const inputs = { action: "poll_telegram" };
-    if (cmd === "approve" && rest.startsWith("run_")) {
-      inputs.action = "approve";
-      inputs.run_id = rest.split(/\s+/)[0];
+    // Dispatch direct workflow_dispatch inputs instead of `poll_telegram` (calling `getUpdates`
+    // while a Telegram webhook is active causes HTTP 409 Conflict and drops the consumed message).
+    if (cmd === "key") {
+      await sendTelegramMessage(
+        env,
+        "🔐 Por seguridad, <code>/key NOMBRE=VALOR</code> no se envía por GitHub Actions inputs. Ejecútalo localmente con <code>ds-forge poll-telegram --once</code> o el LaunchAgent."
+      );
+      return new Response("OK", { status: 200 });
+    }
+
+    const inputs = { action: cmd };
+    const firstToken = rest.split(/\s+/)[0] || "";
+    if (firstToken.startsWith("run_")) {
+      inputs.run_id = firstToken;
+      if (cmd === "revise") {
+        inputs.revise_instruction = rest.slice(firstToken.length).trim();
+      }
+    } else if (cmd === "revise") {
+      inputs.revise_instruction = rest;
     }
 
     try {

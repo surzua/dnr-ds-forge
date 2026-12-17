@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Operación a ejecutar: run | poll_telegram | resume | approve"
+        description: "Operación a ejecutar: run | poll_telegram | resume | approve | status | skip | discard | revise"
         type: choice
         required: true
         default: "run"
@@ -15,6 +15,10 @@ on:
           - poll_telegram
           - resume
           - approve
+          - status
+          - skip
+          - discard
+          - revise
       window_days:
         description: "Ventana de días de DNR a evaluar (lunes-domingo = 7)"
         type: string
@@ -72,15 +76,22 @@ jobs:
           pip install -e .
 
       - name: Install Chromium for Agent 7 UX Visual Audit
-        if: inputs.action == 'run' || inputs.action == 'resume'
+        if: inputs.action == 'run' || inputs.action == 'resume' || inputs.action == 'revise' || inputs.action == 'skip' || inputs.action == 'poll_telegram'
         run: playwright install chromium --with-deps
 
-      - name: Restore persisted forge state cache
+      - name: Cache uv package downloads (never cache workspace .venv)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-cache-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            uv-cache-${{ runner.os }}-
+
+      - name: Restore lightweight forge state (runs + state, excluding .venv)
         uses: actions/cache@v4
         with:
           path: |
             runs
-            workspaces
             state
           key: forge-state-${{ github.run_id }}
           restore-keys: |
@@ -150,6 +161,38 @@ jobs:
               ;;
             approve)
               CMD=(ds-forge approve)
+              if [ -n "$INPUT_RUN_ID" ]; then
+                CMD+=("$INPUT_RUN_ID")
+              fi
+              "${CMD[@]}"
+              ;;
+            status)
+              CMD=(ds-forge status)
+              if [ -n "$INPUT_RUN_ID" ]; then
+                CMD+=("$INPUT_RUN_ID")
+              fi
+              "${CMD[@]}"
+              ;;
+            skip)
+              CMD=(ds-forge skip)
+              if [ -n "$INPUT_RUN_ID" ]; then
+                CMD+=("$INPUT_RUN_ID")
+              fi
+              "${CMD[@]}"
+              ;;
+            discard)
+              CMD=(ds-forge discard)
+              if [ -n "$INPUT_RUN_ID" ]; then
+                CMD+=("$INPUT_RUN_ID")
+              fi
+              "${CMD[@]}"
+              ;;
+            revise)
+              if [ -z "$INPUT_REVISE" ]; then
+                echo "Error: revise_instruction es obligatoria cuando action=revise" >&2
+                exit 2
+              fi
+              CMD=(ds-forge revise --instruction "$INPUT_REVISE")
               if [ -n "$INPUT_RUN_ID" ]; then
                 CMD+=("$INPUT_RUN_ID")
               fi

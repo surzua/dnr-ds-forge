@@ -1102,6 +1102,29 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                     max_fix_attempts=max_ci_fix_attempts,
                     require_green=True,
                 )
+                # Re-sync preview deploy if Agent 8 patched the workspace so preview never drifts behind GitHub
+                if ci_report.fixes_applied:
+                    if target_platform == "hf_spaces":
+                        hf_resync = hf_deployer or self._build_hf_deployer()
+                        space_info = hf_resync.deploy_workspace(
+                            ws,
+                            slug=problem_spec.project_slug,
+                            title=problem_spec.title,
+                            private=True,
+                            commit_message="Sync HF Space preview after Agent 8 CI fix",
+                        )
+                        preview_app_url = space_info.space_url
+                    else:
+                        vc_resync = vercel_deployer or self._build_vercel_deployer()
+                        prv_name = preview_vercel_project or _ephemeral_vercel_preview_name(
+                            problem_spec.project_slug, self.ctx.run_id
+                        )
+                        deploy_info = vc_resync.deploy_directory(
+                            ws / "app",
+                            project_name=prv_name,
+                            target="preview",
+                        )
+                        preview_app_url = deploy_info.url
 
         linkedin_final = _replace_link_placeholders(
             editorial.linkedin_draft,
@@ -1198,7 +1221,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                 user_prompt=patch_prompt,
                 response_model=QualityGatePatchResponse,
                 temperature=0.1,
-                max_tokens=4096,
+                max_tokens=12288,
             )
             if not patch.files_to_patch:
                 break
@@ -1689,7 +1712,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                 user_prompt=patch_prompt,
                 response_model=QualityGatePatchResponse,
                 temperature=0.1,
-                max_tokens=4096,
+                max_tokens=12288,
             )
             if not patch.files_to_patch:
                 break

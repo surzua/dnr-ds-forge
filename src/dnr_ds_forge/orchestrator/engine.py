@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 import logging
 import os
+import shutil
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 from dnr_ds_forge.agents.base import AgentContext
 from dnr_ds_forge.agents.business_framing import BusinessFramingAgent
@@ -90,13 +97,16 @@ def _phase_reached(current: PipelinePhase, target: PipelinePhase | None) -> bool
 
 
 def _upsert_dotenv_secret(env_path: Path, key_name: str, key_value: str) -> None:
-    """Safely upsert `KEY=VALUE` into a local `.env` file atomically with 0600 permissions."""
+    """Safely upsert `KEY="VALUE"` into a local `.env` file atomically with 0600 permissions."""
+    if "\n" in key_value or "\r" in key_value:
+        raise ValueError("Credential value must be a single line without newlines.")
     existing_lines: list[str] = []
     if env_path.exists():
         existing_lines = env_path.read_text(encoding="utf-8").splitlines()
 
+    escaped_val = key_value.replace("\\", "\\\\").replace('"', '\\"')
     prefix = f"{key_name}="
-    new_line = f"{key_name}={key_value}"
+    new_line = f'{key_name}="{escaped_val}"'
     replaced = False
     updated_lines: list[str] = []
     for line in existing_lines:
@@ -161,6 +171,48 @@ class ForgeEngine:
         self.enable_ci_guardian = enable_ci_guardian
         self.telegram_gateway = telegram_gateway
         self.notify_telegram = notify_telegram or (telegram_gateway is not None)
+
+    @contextlib.contextmanager
+    def acquire_forge_lock(self) -> Iterator[None]:
+        """Acquire exclusive file lock (`runs/.forge.lock`) to prevent cron vs poll-telegram races."""
+        self.settings.runs_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.settings.runs_dir / ".forge.lock"
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def cleanup_stale_workspace_venvs(self, *, max_age_days: int = 14) -> list[Path]:
+        """Delete `.venv` folders inside discarded or stale workspaces to reclaim disk space."""
+        ws_root = self.settings.workspaces_dir
+        if not ws_root.exists():
+            return []
+        cutoff = datetime.now(UTC) - timedelta(days=max(1, max_age_days))
+        removed: list[Path] = []
+        active_ws_dirs: set[Path] = set()
+        for _, cp in self.list_runs():
+            if cp.status in {
+                RunStatus.RUNNING,
+                RunStatus.WAITING_HUMAN_INPUT,
+                RunStatus.WAITING_HUMAN_APPROVAL,
+            } and cp.workspace_dir:
+                active_ws_dirs.add(Path(cp.workspace_dir).resolve())
+
+        for venv_dir in ws_root.rglob(".venv"):
+            if not venv_dir.is_dir():
+                continue
+            parent_ws = venv_dir.parent.resolve()
+            if parent_ws in active_ws_dirs:
+                continue
+            mtime = datetime.fromtimestamp(venv_dir.stat().st_mtime, tz=UTC)
+            if mtime < cutoff:
+                shutil.rmtree(venv_dir, ignore_errors=True)
+                removed.append(venv_dir)
+        return removed
 
     def _allocate_workspace_dir(self, run_id: str, project_slug: str) -> Path:
         """Allocate an isolated per-run workspace directory `workspaces/<run_id>/<project_slug>`."""
@@ -1031,6 +1083,11 @@ class ForgeEngine:
 
         workspace_dir = self._resolve_workspace_dir(checkpoint, problem_spec.project_slug)
         checkpoint.workspace_dir = str(workspace_dir)
+        # Restore persisted token & per-phase call budget so resume doesn't reset caps to 0
+        self.router.budget_guard.restore_usage(
+            total_tokens=checkpoint.tokens_used,
+            calls_by_phase=checkpoint.llm_calls_by_phase,
+        )
         checkpoint.status = RunStatus.RUNNING
         checkpoint.last_error = None
         checkpoint.save_atomic(checkpoint_path)
@@ -1302,6 +1359,16 @@ class ForgeEngine:
             raise FileNotFoundError(f"No runs found under {self.settings.runs_dir}")
 
         if preferred_statuses:
+            # Safety guard: if the latest run is actively RUNNING and caller did not allow RUNNING
+            # (e.g. /approve or /discard without run_id), refuse to silently act on an older run!
+            if (
+                runs[0][1].status == RunStatus.RUNNING
+                and RunStatus.RUNNING not in preferred_statuses
+            ):
+                raise RuntimeError(
+                    f"Latest run '{runs[0][1].run_id}' is currently RUNNING. "
+                    "Wait for it to finish or pass an explicit `run_id`."
+                )
             for run_dir, cp in runs:
                 if cp.status in preferred_statuses:
                     return run_dir
@@ -1361,6 +1428,19 @@ class ForgeEngine:
         if checkpoint.status != RunStatus.WAITING_HUMAN_INPUT:
             raise ValueError(
                 f"Run '{checkpoint.run_id}' is not in WAITING_HUMAN_INPUT (status={checkpoint.status.value})."
+            )
+
+        # Security guard: only accept the exact credential_env_var requested by Agent 2 (never GITHUB_PAT/PATH)
+        _, _, data_manifest, _, _, _, _ = self._load_run_artifacts(run_dir / "artifacts")
+        expected_var = (
+            data_manifest.human_input_request.credential_env_var
+            if data_manifest is not None and data_manifest.human_input_request is not None
+            else None
+        )
+        if expected_var and key_name != expected_var:
+            raise ValueError(
+                f"Refusing unexpected credential key '{key_name}'; "
+                f"run '{checkpoint.run_id}' requested '{expected_var}'."
             )
 
         env_path = self.settings.root_dir / ".env"

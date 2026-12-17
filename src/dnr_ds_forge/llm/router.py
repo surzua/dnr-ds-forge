@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
-THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+# Match both closed `<think>...</think>` AND truncated unclosed `<think>...` tails
+THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", flags=re.DOTALL | re.IGNORECASE)
 FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE)
 
 
@@ -57,22 +58,21 @@ def extract_json_payload(raw_text: str) -> Any:
         except json.JSONDecodeError:
             continue
 
-    # 3. Outer JSON object or array extraction
-    first_obj = cleaned.find("{")
-    last_obj = cleaned.rfind("}")
-    if first_obj != -1 and last_obj > first_obj:
-        try:
-            return json.loads(cleaned[first_obj : last_obj + 1])
-        except json.JSONDecodeError:
-            pass
-
-    first_arr = cleaned.find("[")
-    last_arr = cleaned.rfind("]")
-    if first_arr != -1 and last_arr > first_arr:
-        try:
-            return json.loads(cleaned[first_arr : last_arr + 1])
-        except json.JSONDecodeError:
-            pass
+    # 3. Robust raw_decode scan for the first valid JSON object or array (avoids naive find/rfind brace collisions)
+    decoder = json.JSONDecoder()
+    for start_char in ("{", "["):
+        idx = 0
+        while True:
+            pos = cleaned.find(start_char, idx)
+            if pos == -1:
+                break
+            try:
+                parsed, _ = decoder.raw_decode(cleaned, pos)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+            idx = pos + 1
 
     raise json.JSONDecodeError("Could not locate valid JSON in model output", cleaned, 0)
 
@@ -148,9 +148,11 @@ class FreeLLMRouter:
         max_tokens: int = 4096,
         json_mode: bool = False,
         image_paths: list[Path] | None = None,
+        count_toward_phase_limit: bool = True,
     ) -> LLMResponse:
         """Execute a completion across the multi-provider pool with key rotation & failover."""
-        self.budget_guard.check_can_call(phase)
+        if count_toward_phase_limit:
+            self.budget_guard.check_can_call(phase)
         route = self.build_route_plan(tier)
         if not route:
             raise AllProvidersFailedError(
@@ -188,6 +190,7 @@ class FreeLLMRouter:
                         prompt_tokens=response.prompt_tokens,
                         completion_tokens=response.completion_tokens,
                         total_tokens=response.total_tokens,
+                        count_call=count_toward_phase_limit,
                     )
                     return response
                 except LLMRateLimitError as exc:
@@ -219,9 +222,14 @@ class FreeLLMRouter:
                     logger.warning("Rate limited on %s[k%d]/%s; rotating.", provider_name, key_index, model)
                     continue
                 except LLMAuthError as exc:
-                    self.health_tracker.mark_auth_error(provider_name, key_index, reason=str(exc))
+                    self.health_tracker.mark_auth_error(
+                        provider_name,
+                        key_index,
+                        reason=str(exc),
+                        status_code=exc.status_code,
+                    )
                     attempts.append(f"{provider_name}[k{key_index}]/{model}: auth error ({exc})")
-                    logger.warning("Auth error on %s[k%d]; disabling key.", provider_name, key_index)
+                    logger.warning("Auth error on %s[k%d] (HTTP %s).", provider_name, key_index, exc.status_code)
                     continue
                 except LLMModelUnavailableError as exc:
                     self.health_tracker.mark_model_unavailable(provider_name, model)
@@ -305,8 +313,10 @@ class FreeLLMRouter:
                     "Return ONLY the corrected, valid JSON object matching the schema. "
                     "Preserve all real content verbatim and NEVER insert placeholder text like 'Example ...'."
                 )
+                # Repair in the SAME capability tier so CODING/REASONING outputs aren't degraded by tiny 8B models,
+                # and don't consume the phase's call budget with JSON repair retries.
                 response = self.complete_text(
-                    tier=CapabilityTier.STRUCTURED_FAST,
+                    tier=tier,
                     system_prompt=(
                         "You are a strict JSON schema repair engine. Output ONLY valid JSON "
                         "matching the target schema without any markdown or explanations."
@@ -316,6 +326,7 @@ class FreeLLMRouter:
                     temperature=0.0,
                     max_tokens=max_tokens,
                     json_mode=True,
+                    count_toward_phase_limit=False,
                 )
                 last_raw = response.content
 

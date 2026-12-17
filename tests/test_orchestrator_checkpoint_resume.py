@@ -861,7 +861,7 @@ def test_inject_key_and_resume_persists_secret_and_resumes_data_scout(
     assert os.environ.get("TEST_CUSTOM_DATA_KEY") == "s3cr3t-token-xyz"
     env_file = tmp_path / ".env"
     assert env_file.is_file()
-    assert "TEST_CUSTOM_DATA_KEY=s3cr3t-token-xyz" in env_file.read_text(encoding="utf-8")
+    assert 'TEST_CUSTOM_DATA_KEY="s3cr3t-token-xyz"' in env_file.read_text(encoding="utf-8")
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     assert PipelinePhase.DATA_SCOUT in res.checkpoint.completed_phases
     assert res.checkpoint.status == RunStatus.STOPPED_EARLY

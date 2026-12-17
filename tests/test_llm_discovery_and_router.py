@@ -185,13 +185,19 @@ def test_health_tracker_rpm_vs_rpd_cooldowns() -> None:
     assert tracker.is_key_available("gemini", 0, now=t0 + timedelta(seconds=30)) is False
     assert tracker.is_key_available("gemini", 0, now=t0 + timedelta(seconds=66)) is True
 
-    # RPD daily limit puts key 1 on cooldown until 00:05 UTC next day
+    # RPD daily limit on Gemini resets at 00:05 America/Los_Angeles (08:05 UTC in Dec PST)
     until_rpd = tracker.mark_rate_limited(
         "gemini", 1, error_message="Quota exceeded: requests per day (RPD)", now=t0
     )
-    assert until_rpd == datetime(2026, 12, 16, 0, 5, 0, tzinfo=UTC)
+    assert until_rpd == datetime(2026, 12, 16, 8, 5, 0, tzinfo=UTC)
     assert tracker.is_key_available("gemini", 1, now=t0 + timedelta(hours=5)) is False
-    assert tracker.is_key_available("gemini", 1, now=datetime(2026, 12, 16, 0, 6, 0, tzinfo=UTC)) is True
+    assert tracker.is_key_available("gemini", 1, now=datetime(2026, 12, 16, 8, 6, 0, tzinfo=UTC)) is True
+
+    # Non-Gemini provider resets at 00:05 UTC next day
+    until_groq = tracker.mark_rate_limited(
+        "groq", 0, error_message="Quota exceeded: requests per day (RPD)", now=t0
+    )
+    assert until_groq == datetime(2026, 12, 16, 0, 5, 0, tzinfo=UTC)
 
 
 def test_token_budget_guard_enforces_limits() -> None:
@@ -282,7 +288,7 @@ def test_router_rotates_keys_on_429_and_repairs_invalid_json(tmp_path: Path) -> 
         }
     )
 
-    # First Gemini key returns 429; second Gemini key returns broken JSON; Groq fast tier repairs it!
+    # First Gemini key returns 429; second Gemini key returns broken JSON; same REASONING tier repairs it!
     google_stub = _FakeGoogleClient(
         [
             LLMRateLimitError("429 RPM limit"),
@@ -293,19 +299,16 @@ def test_router_rotates_keys_on_429_and_repairs_invalid_json(tmp_path: Path) -> 
                 total_tokens=150,
                 key_index=1,
             ),
-        ]
-    )
-    openai_stub = _FakeOpenAIClient(
-        [
             LLMResponse(
-                provider="groq",
-                model="openai/gpt-oss-20b",
+                provider="gemini",
+                model="gemini-4-hydrogen",
                 content='{"project_slug": "cortes-luz-chile", "score": 8.75}',
                 total_tokens=80,
-                key_index=0,
-            )
+                key_index=1,
+            ),
         ]
     )
+    openai_stub = _FakeOpenAIClient([])
 
     router = FreeLLMRouter(
         settings=settings,
@@ -324,11 +327,15 @@ def test_router_rotates_keys_on_429_and_repairs_invalid_json(tmp_path: Path) -> 
 
     assert parsed.project_slug == "cortes-luz-chile"
     assert parsed.score == 8.75
-    assert final_resp.provider == "groq"
-    # Key 0 got 429, immediately rotated to key 1 on same provider
-    assert google_stub.calls == [(0, "gemini-4-hydrogen"), (1, "gemini-4-hydrogen")]
-    # Repair call routed via STRUCTURED_FAST -> groq first
-    assert openai_stub.calls == [("groq", 0, "openai/gpt-oss-20b")]
+    assert final_resp.provider == "gemini"
+    # Key 0 got 429, immediately rotated to key 1; repair stayed in same REASONING tier (no 8B downgrade)
+    assert google_stub.calls == [
+        (0, "gemini-4-hydrogen"),
+        (1, "gemini-4-hydrogen"),
+        (1, "gemini-4-hydrogen"),
+    ]
+    assert openai_stub.calls == []
     assert router.budget_guard.total_tokens == 230
+    assert router.budget_guard.calls_by_phase["triage"] == 1  # repair didn't burn phase call cap
     assert router.health_tracker.is_key_available("gemini", 0) is False
     assert router.health_tracker.is_key_available("gemini", 1) is True

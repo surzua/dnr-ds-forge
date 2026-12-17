@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -34,6 +35,7 @@ class DiscoveryCachePayload(BaseModel):
     """On-disk cache stored at state/active_models_cache.json."""
 
     updated_at_utc: datetime
+    catalog_sha256: str | None = None
     providers: dict[str, ProviderDiscoveryResult] = Field(default_factory=dict)
 
 
@@ -88,11 +90,16 @@ def filter_and_rank_models(
                 tier_ranked.append(match)
                 used.add(match)
 
-        # Keep remaining valid models as deterministic fallbacks
-        for model_id in cleaned:
-            if model_id not in used:
-                tier_ranked.append(model_id)
-                used.add(model_id)
+        # For REASONING & CODING tiers, do NOT append an open tail of tiny/weak unpreferred models
+        # when preferred_models already matched >= 1 active model.
+        strict_preferred_only = tier in {CapabilityTier.REASONING, CapabilityTier.CODING} and bool(
+            preferences
+        ) and bool(tier_ranked)
+        if not strict_preferred_only:
+            for model_id in cleaned:
+                if model_id not in used:
+                    tier_ranked.append(model_id)
+                    used.add(model_id)
 
         ranked_by_tier[tier.value] = tier_ranked
 
@@ -283,6 +290,10 @@ class ModelDiscoveryService:
             response.raise_for_status()
             return response.json()
 
+    def _catalog_fingerprint(self) -> str:
+        raw = self.settings.providers_catalog.model_dump_json()
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     def _load_valid_cache(self) -> DiscoveryCachePayload | None:
         cache_path = self.settings.models_cache_path
         if not cache_path.exists():
@@ -292,6 +303,8 @@ class ModelDiscoveryService:
                 cache_path.read_text(encoding="utf-8")
             )
         except Exception:
+            return None
+        if payload.catalog_sha256 and payload.catalog_sha256 != self._catalog_fingerprint():
             return None
         ttl = timedelta(hours=self.settings.forge.llm.discovery_cache_ttl_hours)
         if datetime.now(UTC) - payload.updated_at_utc.astimezone(UTC) > ttl:
@@ -304,6 +317,7 @@ class ModelDiscoveryService:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             payload = DiscoveryCachePayload(
                 updated_at_utc=datetime.now(UTC),
+                catalog_sha256=self._catalog_fingerprint(),
                 providers=results,
             )
             cache_path.write_text(

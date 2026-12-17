@@ -3,20 +3,31 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 DAILY_LIMIT_PATTERNS = (
     "rpd",
     "per day",
-    "daily",
+    "daily limit",
+    "daily quota",
     "day limit",
     "requests per day",
     "tokens per day",
     "free-models-per-day",
     "quota exceeded for day",
 )
+
+GEMINI_TZ = ZoneInfo("America/Los_Angeles")
 
 
 class BudgetExceededError(RuntimeError):
@@ -36,6 +47,18 @@ def next_utc_reset(now: datetime | None = None) -> datetime:
     if candidate <= current:
         candidate += timedelta(days=1)
     return candidate
+
+
+def next_rpd_reset(provider: str, now: datetime | None = None) -> datetime:
+    """Return provider-accurate daily quota reset (Pacific midnight for Gemini, UTC midnight otherwise)."""
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    if provider.strip().lower() == "gemini":
+        local_now = current.astimezone(GEMINI_TZ)
+        candidate = local_now.replace(hour=0, minute=5, second=0, microsecond=0)
+        if candidate <= local_now:
+            candidate += timedelta(days=1)
+        return candidate.astimezone(UTC)
+    return next_utc_reset(current)
 
 
 @dataclass
@@ -107,7 +130,7 @@ class KeyHealthTracker:
         current = (now or datetime.now(UTC)).astimezone(UTC)
         daily = is_daily_limit if is_daily_limit is not None else is_daily_quota_error(error_message)
         if daily:
-            until = next_utc_reset(current)
+            until = next_rpd_reset(provider, current)
             reason = "rpd_daily_limit"
         else:
             wait_seconds = max(float(self.rpm_cooldown_seconds), float(retry_after_seconds or 0.0))
@@ -121,11 +144,26 @@ class KeyHealthTracker:
         self._persist()
         return until
 
-    def mark_auth_error(self, provider: str, key_index: int, reason: str = "auth_error") -> None:
+    def mark_auth_error(
+        self,
+        provider: str,
+        key_index: int,
+        reason: str = "auth_error",
+        *,
+        status_code: int | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Handle 401/403 without permanently killing valid keys on a single transient WAF 403."""
+        current = (now or datetime.now(UTC)).astimezone(UTC)
         state = self._key_states.setdefault((provider, key_index), KeyState())
-        state.permanently_disabled = True
         state.reason = reason
         state.consecutive_failures += 1
+        if status_code == 403:
+            state.cooldown_until = current + timedelta(seconds=300)
+        elif state.consecutive_failures >= 3:
+            state.permanently_disabled = True
+        else:
+            state.cooldown_until = current + timedelta(seconds=120)
         self._persist()
 
     def mark_transient_failure(
@@ -183,7 +221,30 @@ class KeyHealthTracker:
                     for (prov, model), until in self._model_cooldowns.items()
                 },
             }
-            self.state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            serialized = json.dumps(payload, indent=2)
+            lock_path = self.state_path.with_suffix(".lock")
+            with lock_path.open("a+", encoding="utf-8") as lock_fh:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=str(self.state_path.parent),
+                        prefix=".llm_health_",
+                        suffix=".tmp",
+                    )
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                            handle.write(serialized)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(tmp_name, self.state_path)
+                    except Exception:
+                        if os.path.exists(tmp_name):
+                            os.unlink(tmp_name)
+                        raise
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         except OSError:
             pass
 
@@ -247,15 +308,30 @@ class TokenBudgetGuard:
                 f"Phase '{phase}' reached max LLM calls ({phase_calls}/{self.max_llm_calls_per_phase})."
             )
 
+    def restore_usage(
+        self,
+        *,
+        total_tokens: int = 0,
+        calls_by_phase: dict[str, int] | None = None,
+    ) -> None:
+        """Restore persisted budget counters when resuming from a checkpoint."""
+        self.total_tokens = max(self.total_tokens, int(total_tokens))
+        if calls_by_phase:
+            for phase, count in calls_by_phase.items():
+                self.calls_by_phase[phase] = max(self.calls_by_phase.get(phase, 0), int(count))
+
     def record_usage(
         self,
         phase: str,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         total_tokens: int = 0,
+        *,
+        count_call: bool = True,
     ) -> None:
         effective_total = total_tokens or (prompt_tokens + completion_tokens)
         self.prompt_tokens += max(0, prompt_tokens)
         self.completion_tokens += max(0, completion_tokens)
         self.total_tokens += max(0, effective_total)
-        self.calls_by_phase[phase] = self.calls_by_phase.get(phase, 0) + 1
+        if count_call:
+            self.calls_by_phase[phase] = self.calls_by_phase.get(phase, 0) + 1

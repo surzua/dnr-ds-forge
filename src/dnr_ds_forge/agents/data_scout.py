@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -374,6 +375,17 @@ class OpenDataScoutAgent(BaseAgent):
                     if (raw_dir / candidate_filename).exists():
                         url_hash = hashlib.sha256(cand.download_url.encode("utf-8")).hexdigest()[:6]
                         candidate_filename = f"{slug_base[:40]}_{url_hash}{ext}"
+                    # If operator supplied the source's requested credential via `/key`, attach auth headers
+                    inferred_env = _infer_env_var_name(cand.organization or cand.title)
+                    injected_token = os.environ.get(inferred_env, "").strip()
+                    auth_headers = (
+                        {
+                            "Authorization": f"Bearer {injected_token}",
+                            "X-API-Key": injected_token,
+                        }
+                        if injected_token
+                        else None
+                    )
                     try:
                         vf = download_and_verify_dataset(
                             url=cand.download_url,
@@ -383,6 +395,7 @@ class OpenDataScoutAgent(BaseAgent):
                             min_rows=min_rows,
                             max_size_mb=max_size_mb,
                             filename_hint=candidate_filename,
+                            headers=auth_headers,
                             client=http_client,
                         )
                     except DataDownloadError:
@@ -431,7 +444,14 @@ class OpenDataScoutAgent(BaseAgent):
                 self.logger.warning("[%s] Unexpected download error: %s", self.name, msg)
 
         # 5. Build DataManifestArtifact honoring the strict Data Gate (always portable relative paths)
-        if verified_files:
+        # Do not silence WAITING_HUMAN_INPUT if primary pick (#0) hit an auth wall and only an auxiliary series succeeded
+        primary_blocked_by_auth = bool(
+            auth_failures
+            and ordered_candidates
+            and auth_failures[0][0].candidate_id == ordered_candidates[0].candidate_id
+            and all("mindicador" in vf.source_name.lower() for vf in verified_files)
+        )
+        if verified_files and not primary_blocked_by_auth:
             ws_resolved = resolved_workspace.resolve()
             for vf in verified_files:
                 with contextlib.suppress(ValueError):

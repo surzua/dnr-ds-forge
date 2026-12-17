@@ -272,7 +272,12 @@ class OpenAICompatibleProviderClient:
             if "chat_template_kwargs" in body and ("chat_template" in err_text or "thinking" in err_text or "extra" in err_text):
                 body.pop("chat_template_kwargs", None)
                 retry_clean = True
-            if json_mode and ("response_format" in err_text or "json_object" in err_text or "json" in err_text):
+            # Exclude Groq's `json_validate_failed` from stripping response_format (avoids burning 2x tokens)
+            if (
+                json_mode
+                and "json_validate_failed" not in err_text
+                and ("response_format" in err_text or "json_object" in err_text or "json" in err_text)
+            ):
                 body.pop("response_format", None)
                 retry_clean = True
             if retry_clean:
@@ -332,7 +337,10 @@ class OpenAICompatibleProviderClient:
         if code == 429:
             retry_after = _parse_retry_after(response.headers.get("Retry-After"))
             raise LLMRateLimitError(msg, retry_after_seconds=retry_after)
-        if code in (401, 402, 403):
+        if code == 402:
+            # Payment required on a single model (e.g. OpenRouter free model turned paid): disable model, not key
+            raise LLMModelUnavailableError(msg, status_code=402)
+        if code in (401, 403):
             raise LLMAuthError(msg, status_code=code)
         if code == 404:
             raise LLMModelUnavailableError(msg, status_code=404)

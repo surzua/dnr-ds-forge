@@ -136,15 +136,14 @@ def _validate_ci_patch_guardrails(files_to_patch: dict[str, str]) -> list[str]:
     for rel_path, content in files_to_patch.items():
         norm = rel_path.strip().lstrip("/")
         low = norm.lower()
-        if low == ".env" or low.startswith(".env."):
+        if low == ".env" or (low.startswith(".env.") and low != ".env.example"):
             violations.append(f"Refusing to patch forbidden env file: {norm}")
-        if norm == ".github/workflows/ci.yml":
-            if "|| true" in content or "continue-on-error: true" in content:
-                violations.append("Refusing to weaken CI workflow with `|| true` or `continue-on-error`.")
-            if "pytest" not in content or "ruff" not in content:
-                violations.append("Refusing to remove `ruff` or `pytest` from `.github/workflows/ci.yml`.")
-        if norm.startswith("tests/") and "pytest.skip(" in content:
-            violations.append(f"Refusing to skip tests in `{norm}`.")
+        if norm.startswith(".github/workflows/"):
+            violations.append(f"Refusing LLM edits to immutable CI workflow `{norm}`.")
+        if norm.startswith("tests/"):
+            violations.append(
+                f"Refusing LLM edits to immutable test suite `{norm}` (fix production code instead)."
+            )
         if HOST_ABS_PATH_RE.search(content):
             violations.append(f"Refusing patch containing non-portable host absolute path in `{norm}`.")
     return violations
@@ -210,7 +209,7 @@ class CIGuardianAgent(BaseAgent):
     """Agent 8: Monitors remote GitHub Actions CI after push and applies verified auto-fixes on failure."""
 
     name = "CIGuardianAgent"
-    phase = "ci_guardian"
+    phase_name = "ci_guardian"
 
     def run(
         self,
@@ -285,12 +284,39 @@ class CIGuardianAgent(BaseAgent):
                     ),
                 )
                 path = self.save_artifact("08_ci_guardian.json", artifact)
+                if require_green:
+                    raise CIGuardianFailureError(artifact)
                 return artifact, path
 
             last_run_id = int(wf_run["id"]) if wf_run.get("id") is not None else None
             last_run_url = str(wf_run.get("html_url", "")) or None
             status = str(wf_run.get("status", "")).lower()
             last_conclusion = str(wf_run.get("conclusion") or status or "unknown").lower()
+
+            # If workflow is still running/queued, extend wait instead of asking LLM to patch blindly
+            if status in {"in_progress", "queued", "requested", "waiting", "pending"}:
+                self.logger.info(
+                    "[%s] CI run %s still `%s`; extending wait before diagnosing...",
+                    self.name,
+                    last_run_id,
+                    status,
+                )
+                extended_run = github_manager.wait_for_ci_run(
+                    repo_info.name,
+                    head_sha=current_sha,
+                    appear_timeout_seconds=10,
+                    completion_timeout_seconds=completion_timeout_seconds,
+                    poll_interval_seconds=poll_interval_seconds,
+                )
+                if extended_run is not None:
+                    wf_run = extended_run
+                    status = str(wf_run.get("status", "")).lower()
+                    last_conclusion = str(wf_run.get("conclusion") or status or "unknown").lower()
+                if status != "completed":
+                    last_failure_summary = (
+                        f"GitHub Actions run {last_run_id} did not complete (status={status})."
+                    )
+                    break
 
             if status == "completed" and last_conclusion == "success":
                 decision = (
@@ -341,6 +367,8 @@ class CIGuardianAgent(BaseAgent):
                 break
 
             # Try deterministic zero-token fix first (e.g., host absolute path in manifest)
+            backup_before_patch: dict[str, str | None] = {}
+            patched_rel_paths: list[str] = []
             fix_summary = _try_deterministic_manifest_path_fix(ws, failure_log)
             if fix_summary is None:
                 # Fall back to LLM-powered root-cause diagnosis & patch
@@ -352,6 +380,7 @@ class CIGuardianAgent(BaseAgent):
                     f"=== LOGS DE FALLO DE GITHUB ACTIONS ===\n{failure_log[:8000]}\n\n"
                     f"=== ARCHIVOS RELEVANTES DEL REPOSITORIO ===\n"
                     f"{json.dumps(editable_context, ensure_ascii=False, indent=2)}\n\n"
+                    "REGLA CRÍTICA: `tests/` y `.github/workflows/` son INMUTABLES; corrige el código de producción (`src/`, `app/`, `pyproject.toml`, `data/02_data_manifest.json`).\n"
                     "Devuelve `root_cause_diagnosis`, `fix_summary` y `files_to_patch` con la solución exacta."
                 )
                 patch_resp, _ = self.call_structured(
@@ -360,7 +389,7 @@ class CIGuardianAgent(BaseAgent):
                     user_prompt=user_prompt,
                     response_model=CIFixPatchResponse,
                     temperature=0.1,
-                    max_tokens=4096,
+                    max_tokens=12288,
                 )
                 if not patch_resp.files_to_patch:
                     self.logger.warning(
@@ -380,8 +409,28 @@ class CIGuardianAgent(BaseAgent):
                     last_failure_summary = f"Unsafe CI patch rejected: {'; '.join(guardrail_errors)}"
                     break
 
+                # Snapshot existing files for clean rollback if local gates fail
+                for rel in patch_resp.files_to_patch:
+                    target = runner.safe_resolve(rel)
+                    backup_before_patch[rel] = (
+                        target.read_text(encoding="utf-8", errors="replace")
+                        if target.is_file()
+                        else None
+                    )
+                patched_rel_paths = [p.lstrip("./") for p in patch_resp.files_to_patch]
                 runner.write_files(patch_resp.files_to_patch)
                 fix_summary = patch_resp.fix_summary
+
+            # Rebuild Vercel bundle if data/features/models changed
+            if (
+                target_platform == "vercel"
+                and (ws / "src" / "app" / "build_bundle.py").is_file()
+                and any(
+                    p.startswith(("src/data/", "src/features/", "src/models/"))
+                    for p in patched_rel_paths
+                )
+            ):
+                runner.run_python_module("src.app.build_bundle", timeout_seconds=120)
 
             # Auto-format/lint Python edits if ruff is available
             ruff_bin = _find_ruff_executable(runner)
@@ -403,8 +452,15 @@ class CIGuardianAgent(BaseAgent):
                 max_repo_size_mb=float(sandbox_cfg.max_repo_size_mb),
             )
             if not local_gates.all_passed:
+                # Roll back workspace to pre-patch state so failed LLM edits don't pollute repo
+                for rel, prev_content in backup_before_patch.items():
+                    target = runner.safe_resolve(rel)
+                    if prev_content is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        target.write_text(prev_content, encoding="utf-8")
                 self.logger.error(
-                    "[%s] Proposed CI fix failed local 4 Quality Gates — aborting push:\n%s",
+                    "[%s] Proposed CI fix failed local 4 Quality Gates — rolled back & aborted push:\n%s",
                     self.name,
                     local_gates.summary_text(),
                 )
