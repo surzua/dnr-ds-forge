@@ -10,8 +10,16 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, Field
 
+from dnr_ds_forge.tools.chile_open_data import (
+    OpenMeteoChileConnector,
+    SincaAirQualityChileConnector,
+)
 from dnr_ds_forge.tools.ckan_chile import CKANChileConnector
-from dnr_ds_forge.tools.economic_chile import MINDICADOR_CATALOG, MindicadorChileConnector
+from dnr_ds_forge.tools.economic_chile import (
+    MINDICADOR_CATALOG,
+    MindicadorChileConnector,
+    default_mindicador_years,
+)
 from dnr_ds_forge.tools.http_data_inspector import DEFAULT_USER_AGENT
 
 logger = logging.getLogger(__name__)
@@ -332,7 +340,7 @@ class GlobalOpenDataConnector:
                     continue
                 tree_url = f"{HF_API_BASE}/datasets/{repo_id}/tree/main"
                 try:
-                    tree_resp = http_client.get(tree_url)
+                    tree_resp = http_client.get(tree_url, params={"recursive": "true"})
                     if tree_resp.status_code != 200:
                         continue
                     files = tree_resp.json()
@@ -344,7 +352,9 @@ class GlobalOpenDataConnector:
                     f
                     for f in files
                     if isinstance(f, dict)
-                    and str(f.get("path") or "").lower().endswith((".csv", ".tsv", ".json", ".jsonl"))
+                    and str(f.get("path") or "").lower().endswith(
+                        (".csv", ".tsv", ".json", ".jsonl", ".parquet")
+                    )
                     and (f.get("size") or 0) <= 20 * 1024 * 1024
                 ]
                 if not tabular_files:
@@ -384,10 +394,14 @@ class OpenDataToolkit:
         ckan: CKANChileConnector | None = None,
         mindicador: MindicadorChileConnector | None = None,
         global_connector: GlobalOpenDataConnector | None = None,
+        open_meteo_chile: OpenMeteoChileConnector | None = None,
+        sinca_chile: SincaAirQualityChileConnector | None = None,
     ) -> None:
         self.ckan = ckan or CKANChileConnector()
         self.mindicador = mindicador or MindicadorChileConnector()
         self.global_connector = global_connector or GlobalOpenDataConnector()
+        self.open_meteo_chile = open_meteo_chile or OpenMeteoChileConnector()
+        self.sinca_chile = sinca_chile or SincaAirQualityChileConnector()
 
     def discover_candidates(
         self,
@@ -446,8 +460,43 @@ class OpenDataToolkit:
                         )
                     )
 
+        # 2b. Zero-credential Chilean domain APIs (Open-Meteo ERA5 Chile + SINCA MMA air quality)
+        combined_topic_text = " ".join(
+            [*(ckan_queries or []), world_bank_query, *(owid_queries or [])]
+        )
+        if self.open_meteo_chile.matches_topic(combined_topic_text):
+            _add(
+                OpenDataCandidate(
+                    candidate_id="open_meteo_chile:daily_16_capitals",
+                    source_portal="open_meteo_chile",
+                    title="Open-Meteo ERA5: Clima Diario Comunas Chile (viento, rachas, lluvia, temp.)",
+                    description=(
+                        "Serie diaria real ERA5 para las 16 capitales regionales de Chile "
+                        "(con código CUT comunal, precipitación, viento y rachas máximas, $0 sin API key)."
+                    ),
+                    download_url="open-meteo-chile://daily/16-capitals/365d",
+                    format_hint="CSV",
+                    organization="Open-Meteo / Copernicus ERA5 (Chile)",
+                    license="CC BY 4.0",
+                    extra={"days_back": 365},
+                )
+            )
+        if self.sinca_chile.matches_topic(combined_topic_text):
+            _add(
+                OpenDataCandidate(
+                    candidate_id="sinca_chile:estaciones_aire",
+                    source_portal="sinca_chile",
+                    title="SINCA MMA: Estaciones de Calidad del Aire en Chile (PM2.5 / PM10)",
+                    description="Red oficial de monitoreo de calidad del aire del Ministerio del Medio Ambiente de Chile.",
+                    download_url="sinca-chile://estaciones/listadomapa2k19",
+                    format_hint="CSV",
+                    organization="Ministerio del Medio Ambiente (SINCA Chile)",
+                    license="Datos Públicos Chile (MMA)",
+                )
+            )
+
         # 3. Chile economic series (mindicador.cl)
-        years = mindicador_years or [2021, 2022, 2023, 2024, 2025]
+        years = mindicador_years or default_mindicador_years(span=5)
         for ind in (mindicador_indicators or [])[:4]:
             code = ind.strip().lower()
             if code not in MINDICADOR_CATALOG:

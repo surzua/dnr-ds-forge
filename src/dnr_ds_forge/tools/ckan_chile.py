@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import csv
 import logging
+import re
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
 
-from dnr_ds_forge.tools.http_data_inspector import DEFAULT_USER_AGENT
+from dnr_ds_forge.contracts.pipeline_contracts import VerifiedDataFile
+from dnr_ds_forge.tools.http_data_inspector import (
+    DEFAULT_USER_AGENT,
+    DataDownloadError,
+    compute_sha256,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +35,7 @@ class CKANResource(BaseModel):
     url: str
     size: int | None = None
     last_modified: str | None = None
+    datastore_active: bool = False
 
 
 class CKANDataset(BaseModel):
@@ -38,6 +48,20 @@ class CKANDataset(BaseModel):
     organization: str = "datos.gob.cl"
     license_title: str = "Datos Abiertos Gobierno de Chile"
     resources: list[CKANResource] = Field(default_factory=list)
+
+
+_YEAR_IN_TEXT_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+
+
+def _extract_latest_year(resource: CKANResource) -> int:
+    """Detect latest 4-digit year from resource name, URL, or last_modified so 2024-2026 beats 2010-2015."""
+    years: list[int] = []
+    for text in (resource.name, resource.url, resource.last_modified or ""):
+        for match in _YEAR_IN_TEXT_RE.findall(text):
+            yr = int(match)
+            if 1990 <= yr <= 2035:
+                years.append(yr)
+    return max(years) if years else 0
 
 
 def _format_priority(fmt: str, url: str) -> int:
@@ -169,6 +193,81 @@ class CKANChileConnector:
             resources=self._parse_resources(pkg.get("resources") or [], only_tabular=only_tabular),
         )
 
+    def fetch_datastore_csv(
+        self,
+        resource_id: str,
+        *,
+        dest_dir: Path,
+        source_name: str,
+        license_name: str = "Datos Abiertos Gobierno de Chile",
+        limit: int = 10000,
+        min_rows: int = 30,
+    ) -> VerifiedDataFile:
+        """Fallback to CKAN DataStore API (`/datastore_search`) when a direct resource URL is broken."""
+        rid = resource_id.strip()
+        if not rid:
+            raise ValueError("CKAN resource_id is required for DataStore fallback.")
+        url = f"{self.base_url}/datastore_search"
+        owns_client = self._external_client is None
+        http_client = self._external_client or httpx.Client(
+            timeout=self.timeout_seconds,
+            follow_redirects=True,
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+        )
+        try:
+            resp = http_client.get(url, params={"resource_id": rid, "limit": limit})
+            if resp.status_code != 200:
+                raise DataDownloadError(
+                    f"CKAN DataStore HTTP {resp.status_code} for resource_id={rid}",
+                    url=str(resp.url),
+                    http_status=resp.status_code,
+                )
+            payload = resp.json()
+            final_url = str(resp.url)
+        except DataDownloadError:
+            raise
+        except Exception as exc:
+            raise DataDownloadError(
+                f"CKAN DataStore error for resource_id={rid}: {exc}",
+                url=f"{url}?resource_id={rid}",
+            ) from exc
+        finally:
+            if owns_client:
+                http_client.close()
+
+        result = payload.get("result") if isinstance(payload, dict) else None
+        records = result.get("records") if isinstance(result, dict) else None
+        if not payload.get("success") or not isinstance(records, list) or len(records) < min_rows:
+            count = len(records) if isinstance(records, list) else 0
+            raise DataDownloadError(
+                f"CKAN DataStore resource_id={rid} returned only {count} rows (< min_rows={min_rows})",
+                url=final_url,
+            )
+
+        fieldnames = [k for k in records[0] if k != "_id"]
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        safe_rid = re.sub(r"[^a-zA-Z0-9_-]+", "_", rid)[:40]
+        out_path = dest_dir / f"ckan_datastore_{safe_rid}.csv"
+        with out_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(records)
+
+        return VerifiedDataFile(
+            local_path=str(out_path),
+            source_name=source_name,
+            source_url=final_url,
+            downloaded_at_utc=datetime.now(UTC),
+            http_status=200,
+            content_type="text/csv; charset=utf-8",
+            sha256=compute_sha256(out_path),
+            size_bytes=out_path.stat().st_size,
+            row_count=len(records),
+            column_names=fieldnames,
+            license=license_name,
+            encoding="utf-8",
+        )
+
     @staticmethod
     def _parse_resources(raw_resources: list[Any], *, only_tabular: bool) -> list[CKANResource]:
         parsed: list[CKANResource] = []
@@ -195,7 +294,17 @@ class CKANChileConnector:
                     url=url,
                     size=size_int,
                     last_modified=item.get("last_modified") or item.get("created"),
+                    datastore_active=bool(item.get("datastore_active", False)),
                 )
             )
-        parsed.sort(key=lambda r: _format_priority(r.format, r.url))
+        # Rank by format priority, then newest detected year descending, then last_modified descending
+        parsed.sort(
+            key=lambda r: (
+                _format_priority(r.format, r.url),
+                -_extract_latest_year(r),
+                -(
+                    int(re.sub(r"\D+", "", (r.last_modified or "")[:10]) or "0")
+                ),
+            )
+        )
         return parsed

@@ -35,7 +35,7 @@ from dnr_ds_forge.sandbox.quality_gates import _find_free_port
 logger = logging.getLogger(__name__)
 
 # Matches ugly raw multi-underscore technical column names (e.g. eg_elc_accs_zs_without_number_region, ic_elc_outg)
-RAW_SNAKE_ID_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+){2,}\b")
+RAW_SNAKE_ID_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+){1,}\b")
 # Also catches 2-segment coded metrics like ic_elc or eg_elc when mixed with technical prefixes
 TECHNICAL_PREFIX_ID_RE = re.compile(r"\b(?:ic|eg|sp|ny|sh|se|sl|ag|en|er|fp|gc|ne|nv|tx)_[a-z0-9_]+\b")
 
@@ -54,6 +54,18 @@ DOM_AUDIT_JS = """
   const vw = window.innerWidth;
   const scrollWidth = document.documentElement.scrollWidth;
   const horizontalOverflow = scrollWidth > vw + 4;
+
+  // 0. Tables whose content is clipped inside its wrapper without a mobile card layout
+  const clippedTables = [];
+  for (const table of document.querySelectorAll('table')) {
+    const wrap = table.parentElement;
+    if (!wrap) continue;
+    const display = window.getComputedStyle(table).display;
+    if (display === 'block') continue; // stacked-card layout
+    if (table.scrollWidth > wrap.clientWidth + 4 && vw < 640) {
+      clippedTables.push(table.id || 'table');
+    }
+  }
 
   // 1. Detect overlapping sibling elements inside layout containers
   const overlaps = [];
@@ -154,6 +166,7 @@ DOM_AUDIT_JS = """
     viewportWidth: vw,
     scrollWidth,
     horizontalOverflow,
+    clippedTables,
     overlaps: overlaps.slice(0, 10),
     textOverflows: textOverflows.slice(0, 10),
     uiLabels,
@@ -487,6 +500,20 @@ def audit_url_with_browser(
                         )
                     )
 
+                for tbl in metrics.get("clippedTables", []):
+                    result.findings.append(
+                        UXFinding(
+                            code="TABLE_CLIPPED_ON_MOBILE",
+                            severity="critical",
+                            viewport=vp_name,
+                            location=f"#{tbl}",
+                            message=(
+                                f"Table `{tbl}` is clipped horizontally on {vp_name} without a stacked-card "
+                                "layout; metric columns are hidden from the user."
+                            ),
+                        )
+                    )
+
                 for ov in metrics.get("overlaps", []):
                     result.overlap_count += 1
                     result.findings.append(
@@ -650,6 +677,11 @@ def _enforce_ux_policy(
     return decision, ux_score, combined_findings, fix_instructions
 
 
+def _response_used_images(response: Any) -> bool:
+    """Only claim vision usage when the provider did not strip image blocks."""
+    return not bool(getattr(response, "images_stripped", False))
+
+
 class UXVisualReviewerAgent(BaseAgent):
     """Agent 7: Audits rendered app UX via headless Chrome + multimodal visual inspection."""
 
@@ -711,7 +743,7 @@ class UXVisualReviewerAgent(BaseAgent):
         )
 
         valid_shots = [p for p in browser_audit.screenshot_paths if p.is_file()]
-        llm_review, _ = self.call_structured(
+        llm_review, llm_response = self.call_structured(
             tier=CapabilityTier.REASONING,
             system_prompt=UX_REVIEWER_SYSTEM_PROMPT,
             user_prompt=user_prompt,
@@ -743,7 +775,7 @@ class UXVisualReviewerAgent(BaseAgent):
             visual_strengths=llm_review.visual_strengths,
             fix_instructions=fix_instructions,
             screenshot_paths=[str(p) for p in browser_audit.screenshot_paths],
-            used_vision_model=bool(valid_shots),
+            used_vision_model=bool(valid_shots) and _response_used_images(llm_response),
         )
         artifact_path = self.save_artifact("07_ux_review.json", artifact)
         return artifact, artifact_path

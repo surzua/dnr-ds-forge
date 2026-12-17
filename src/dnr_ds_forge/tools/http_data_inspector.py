@@ -379,6 +379,76 @@ def _extract_json_records(payload: Any) -> tuple[list[dict[str, Any]], list[str]
     return [], ["Could not locate a tabular record array in JSON payload"]
 
 
+def _inspect_xlsx_openpyxl(file_path: Path, max_sample_rows: int = 5) -> TabularInspection | None:
+    """Inspect `.xlsx` via `openpyxl` (`read_only=True`), choosing the densest tabular sheet."""
+    try:
+        import openpyxl  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+    best_sheet_rows: list[list[Any]] = []
+    best_score = -1
+    best_sheet_name = ""
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            non_empty_rows: list[list[Any]] = []
+            for row_vals in ws.iter_rows(values_only=True):
+                cleaned = ["" if v is None else str(v).strip() for v in row_vals]
+                # Trim trailing empty cells
+                while cleaned and cleaned[-1] == "":
+                    cleaned.pop()
+                if any(cleaned):
+                    non_empty_rows.append(cleaned)
+            if len(non_empty_rows) < 2:
+                continue
+            # Detect first row with >= 2 non-empty cells as header (skips ministry cover title lines)
+            header_idx = 0
+            for idx, r in enumerate(non_empty_rows[:15]):
+                if sum(1 for cell in r if cell) >= 2:
+                    header_idx = idx
+                    break
+            candidate_rows = non_empty_rows[header_idx:]
+            if len(candidate_rows) < 2:
+                continue
+            col_count = len(candidate_rows[0])
+            row_count = len(candidate_rows) - 1
+            # Prefer wider multi-column tables over single-column institutional cover sheets
+            density_score = row_count * col_count if col_count >= 2 else row_count // 10
+            if density_score > best_score:
+                best_score = density_score
+                best_sheet_rows = candidate_rows
+                best_sheet_name = sheet_name
+    finally:
+        wb.close()
+
+    if not best_sheet_rows:
+        return TabularInspection(
+            file_format="xlsx",
+            encoding="binary",
+            row_count=0,
+            column_names=[],
+            warnings=["Workbook contains no populated tabular worksheets"],
+        )
+
+    columns = [c.strip() or f"col_{idx}" for idx, c in enumerate(best_sheet_rows[0])]
+    data_rows = best_sheet_rows[1:]
+    samples = [
+        {columns[idx]: (row[idx] if idx < len(row) else "") for idx in range(len(columns))}
+        for row in data_rows[:max_sample_rows]
+    ]
+    warnings = [f"Selected densest worksheet: {best_sheet_name}"] if best_sheet_name else []
+    return TabularInspection(
+        file_format="xlsx",
+        encoding="binary",
+        row_count=len(data_rows),
+        column_names=columns,
+        sample_rows=samples,
+        warnings=warnings,
+    )
+
+
 def _inspect_xlsx_stdlib(file_path: Path, max_sample_rows: int = 5) -> TabularInspection:
     """Pure-Python `.xlsx` inspector using stdlib zipfile + ElementTree (no external deps needed)."""
     ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
@@ -484,12 +554,15 @@ def inspect_tabular_file(
                 warnings=["pyarrow not installed in host environment; inspect parquet inside workspace .venv"],
             )
 
-    # XLSX check
+    # XLSX check (prefer openpyxl read_only multi-sheet selector, fallback to stdlib XML)
     if (
         suffix == ".xlsx"
         or "spreadsheetml" in ct_lower
         or (raw_bytes[:4] == b"PK\x03\x04" and suffix != ".zip")
     ):
+        openpyxl_result = _inspect_xlsx_openpyxl(file_path, max_sample_rows=max_sample_rows)
+        if openpyxl_result is not None:
+            return openpyxl_result
         return _inspect_xlsx_stdlib(file_path, max_sample_rows=max_sample_rows)
 
     encoding = detect_encoding(raw_bytes)
@@ -604,40 +677,67 @@ def _maybe_extract_tabular_from_zip(
     *,
     max_uncompressed_bytes: int = MAX_ZIP_UNCOMPRESSED_BYTES,
 ) -> Path:
-    """Extract tabular files from a ZIP archive with zip-bomb protection and return the primary one."""
+    """Extract all tabular + dictionary files from a ZIP (with zip-bomb cap) and return primary file."""
+    tabular_exts = {".csv", ".tsv", ".json", ".xlsx"}
+    aux_exts = {".txt", ".md"}
     with zipfile.ZipFile(zip_path, "r") as zf:
-        candidates = [
+        tabular_candidates = [
             info
             for info in zf.infolist()
             if not info.is_dir()
             and not info.filename.startswith("__MACOSX")
-            and Path(info.filename).suffix.lower() in {".csv", ".tsv", ".json", ".xlsx"}
+            and Path(info.filename).suffix.lower() in tabular_exts
         ]
-        if not candidates:
+        if not tabular_candidates:
             raise ValueError("ZIP archive contains no supported tabular files (csv/tsv/json/xlsx)")
-        best = max(candidates, key=lambda item: item.file_size)
-        if best.file_size > max_uncompressed_bytes:
+
+        aux_candidates = [
+            info
+            for info in zf.infolist()
+            if not info.is_dir()
+            and not info.filename.startswith("__MACOSX")
+            and Path(info.filename).suffix.lower() in aux_exts
+            and info.file_size <= 2 * 1024 * 1024
+        ]
+        ordered = sorted(tabular_candidates, key=lambda item: item.file_size, reverse=True)
+        primary_info = ordered[0]
+        if primary_info.file_size > max_uncompressed_bytes:
             raise ValueError(
-                f"ZIP member '{best.filename}' declares {best.file_size} uncompressed bytes "
+                f"ZIP member '{primary_info.filename}' declares {primary_info.file_size} uncompressed bytes "
                 f"(exceeds limit {max_uncompressed_bytes})"
             )
-        safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(best.filename).name)
-        extracted_path = dest_dir / safe_name
-        written = 0
-        with zf.open(best, "r") as src, extracted_path.open("wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > max_uncompressed_bytes:
-                    dst.close()
-                    extracted_path.unlink(missing_ok=True)
+
+        cumulative_written = 0
+        primary_extracted: Path | None = None
+        for member in [*ordered, *aux_candidates[:4]]:
+            if cumulative_written + member.file_size > max_uncompressed_bytes:
+                if member is primary_info:
                     raise ValueError(
-                        f"ZIP member '{best.filename}' exceeded uncompressed cap ({max_uncompressed_bytes} bytes)"
+                        f"ZIP member '{member.filename}' exceeded uncompressed cap ({max_uncompressed_bytes} bytes)"
                     )
-                dst.write(chunk)
-        return extracted_path
+                continue
+            safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(member.filename).name)
+            extracted_path = dest_dir / safe_name
+            with zf.open(member, "r") as src, extracted_path.open("wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    cumulative_written += len(chunk)
+                    if cumulative_written > max_uncompressed_bytes:
+                        dst.close()
+                        extracted_path.unlink(missing_ok=True)
+                        if member is primary_info:
+                            raise ValueError(
+                                f"ZIP member '{member.filename}' exceeded uncompressed cap ({max_uncompressed_bytes} bytes)"
+                            )
+                        break
+                    dst.write(chunk)
+            if member is primary_info:
+                primary_extracted = extracted_path
+
+        assert primary_extracted is not None
+        return primary_extracted
 
 
 def download_and_verify_dataset(

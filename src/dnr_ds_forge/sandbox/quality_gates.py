@@ -635,6 +635,25 @@ def _smoke_test_vercel(workspace_dir: Path) -> QualityGateResult:
             details=f"Invalid app/vercel.json: {exc}",
         )
 
+    # Validate app/app.js syntax with `node --check` when Node.js is available
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_check = subprocess.run(
+            [node_bin, "--check", str(app_dir / "app.js")],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if js_check.returncode != 0:
+            err_msg = (js_check.stderr or js_check.stdout).strip()[:400]
+            return QualityGateResult(
+                gate_name="gate_4_ui_smoke_test",
+                passed=False,
+                details=f"JavaScript syntax error in app/app.js (`node --check`): {err_msg}",
+            )
+
     # Validate exported JSON files under app/data/
     data_dir = app_dir / "data"
     json_files = sorted(data_dir.glob("*.json")) if data_dir.exists() else []

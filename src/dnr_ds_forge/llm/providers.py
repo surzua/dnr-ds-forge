@@ -60,6 +60,7 @@ class LLMResponse(BaseModel):
     total_tokens: int = 0
     latency_ms: int = 0
     key_index: int = 0
+    images_stripped: bool = False
 
 
 def _parse_retry_after(value: str | None) -> float | None:
@@ -251,6 +252,7 @@ class OpenAICompatibleProviderClient:
         start = time.perf_counter()
         response = self._post(url, headers=headers, json_body=body)
 
+        images_stripped = False
         # Some free endpoints reject multimodal content, response_format, or chat_template_kwargs with HTTP 400/422; retry cleanly.
         if response.status_code in {400, 422} and (
             valid_images or json_mode or "chat_template_kwargs" in body
@@ -265,6 +267,7 @@ class OpenAICompatibleProviderClient:
                 or "string" in err_text
             ):
                 body["messages"][1]["content"] = user_prompt
+                images_stripped = True
                 retry_clean = True
             if "chat_template_kwargs" in body and ("chat_template" in err_text or "thinking" in err_text or "extra" in err_text):
                 body.pop("chat_template_kwargs", None)
@@ -301,6 +304,7 @@ class OpenAICompatibleProviderClient:
             total_tokens=total_tokens,
             latency_ms=elapsed_ms,
             key_index=key_index,
+            images_stripped=images_stripped,
         )
 
     def _post(

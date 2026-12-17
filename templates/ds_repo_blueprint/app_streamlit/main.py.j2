@@ -18,6 +18,7 @@ BASELINE_SUMMARY = {{ baseline_comparison_summary | tojson }}
 SPLIT_STRATEGY = {{ split_strategy | tojson }}
 TASK_FAMILY = {{ ds_task_family | tojson }}
 PRIMARY_METRIC_NAME = {{ primary_metric_name | tojson }}
+HIGHER_IS_BETTER = {{ "True" if higher_is_better else "False" }}
 BASELINE_METRIC_VALUE = {{ baseline_metric_value }}
 BEST_MODEL_NAME = {{ best_model_name | tojson }}
 BEST_MODEL_METRIC_VALUE = {{ best_model_metric_value }}
@@ -162,8 +163,11 @@ def compute_kpi_summary(
 
     baseline_val = float(modeling.get("baseline_metric_value", BASELINE_METRIC_VALUE))
     best_val = float(modeling.get("best_model_metric_value", BEST_MODEL_METRIC_VALUE))
-    denom = max(abs(baseline_val), 1e-9)
-    delta_pct = round(((best_val - baseline_val) / denom) * 100.0, 2)
+    # Safe relative change: absolute difference when |baseline| is ~0 (avoids 1e-9 blow-ups)
+    if abs(baseline_val) < 0.05:
+        delta_pct = round((best_val - baseline_val) * 100.0, 2)
+    else:
+        delta_pct = round(((best_val - baseline_val) / abs(baseline_val)) * 100.0, 2)
 
     return {
         "rows_filtered": len(filtered_records),
@@ -296,6 +300,7 @@ def main() -> None:
         f"Mejor Enfoque ({PRIMARY_METRIC_NAME})",
         f"{kpis['best_model_value']:.4f}",
         f"{kpis['delta_pct']:+.2f}%",
+        delta_color="normal" if HIGHER_IS_BETTER else "inverse",
     )
     col4.metric("Fuentes Abiertas SHA-256", str(kpis["verified_sources"]))
 
@@ -318,15 +323,17 @@ def main() -> None:
                 summary_rows = build_group_summary(filtered, category_col, metric_choice, top_n=12)
                 if summary_rows:
                     summary_df = pd.DataFrame(summary_rows)
-                    st.subheader(f"Top categorías por promedio de `{metric_choice}`")
+                    st.subheader(f"Top categorías por promedio de {humanize_column(metric_choice)}")
                     st.bar_chart(summary_df.set_index(category_col)["mean"])
                     st.dataframe(summary_df, use_container_width=True)
-            elif roles["temporal"]:
+            if roles["temporal"]:
                 t_col = roles["temporal"][0]
                 trend_rows = build_group_summary(filtered, t_col, metric_choice, top_n=50)
                 if trend_rows:
                     trend_df = pd.DataFrame(trend_rows).sort_values(by=t_col)
-                    st.subheader(f"Evolución de `{metric_choice}` por `{t_col}`")
+                    st.subheader(
+                        f"Evolución de {humanize_column(metric_choice)} por {humanize_column(t_col)}"
+                    )
                     st.line_chart(trend_df.set_index(t_col)["mean"])
         else:
             st.warning("No hay registros que cumplan los filtros actuales.")

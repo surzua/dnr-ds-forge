@@ -21,7 +21,7 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     ProblemSpecArtifact,
     VerifiedDataFile,
 )
-from dnr_ds_forge.tools.economic_chile import MINDICADOR_CATALOG
+from dnr_ds_forge.tools.economic_chile import MINDICADOR_CATALOG, default_mindicador_years
 from dnr_ds_forge.tools.global_open_data import OpenDataCandidate, OpenDataToolkit
 from dnr_ds_forge.tools.http_data_inspector import (
     DataDownloadError,
@@ -61,7 +61,7 @@ class DataSearchPlan(BaseModel):
 
     ckan_queries: list[str] = Field(default_factory=list, max_length=4)
     mindicador_indicators: list[str] = Field(default_factory=list, max_length=4)
-    mindicador_years: list[int] = Field(default_factory=lambda: [2021, 2022, 2023, 2024, 2025])
+    mindicador_years: list[int] = Field(default_factory=lambda: default_mindicador_years(span=5))
     owid_queries: list[str] = Field(default_factory=list, max_length=3)
     world_bank_codes: list[str] = Field(default_factory=list, max_length=4)
     hf_queries: list[str] = Field(default_factory=list, max_length=2)
@@ -347,12 +347,23 @@ class OpenDataScoutAgent(BaseAgent):
             try:
                 if cand.source_portal == "mindicador_cl":
                     indicator = str(cand.extra.get("indicator") or "")
-                    years = list(cand.extra.get("years") or [2021, 2022, 2023, 2024, 2025])
+                    years = list(cand.extra.get("years") or default_mindicador_years(span=5))
                     vf = data_toolkit.mindicador.fetch_multi_year_csv(
                         indicator,
                         years=years,
                         dest_dir=raw_dir,
                         min_rows=min_rows,
+                    )
+                elif cand.source_portal == "open_meteo_chile":
+                    vf = data_toolkit.open_meteo_chile.fetch_chile_daily_weather_csv(
+                        dest_dir=raw_dir,
+                        days_back=int(cand.extra.get("days_back") or 365),
+                        min_rows=min_rows,
+                    )
+                elif cand.source_portal == "sinca_chile":
+                    vf = data_toolkit.sinca_chile.fetch_sinca_stations_csv(
+                        dest_dir=raw_dir,
+                        min_rows=min(15, min_rows),
                     )
                 else:
                     slug_base = re.sub(r"[^a-zA-Z0-9]+", "_", cand.candidate_id).strip("_")[:48]
@@ -363,21 +374,35 @@ class OpenDataScoutAgent(BaseAgent):
                     if (raw_dir / candidate_filename).exists():
                         url_hash = hashlib.sha256(cand.download_url.encode("utf-8")).hexdigest()[:6]
                         candidate_filename = f"{slug_base[:40]}_{url_hash}{ext}"
-                    vf = download_and_verify_dataset(
-                        url=cand.download_url,
-                        dest_dir=raw_dir,
-                        source_name=f"{cand.source_portal}: {cand.title[:90]}",
-                        license_name=cand.license,
-                        min_rows=min_rows,
-                        max_size_mb=max_size_mb,
-                        filename_hint=candidate_filename,
-                        client=http_client,
-                    )
+                    try:
+                        vf = download_and_verify_dataset(
+                            url=cand.download_url,
+                            dest_dir=raw_dir,
+                            source_name=f"{cand.source_portal}: {cand.title[:90]}",
+                            license_name=cand.license,
+                            min_rows=min_rows,
+                            max_size_mb=max_size_mb,
+                            filename_hint=candidate_filename,
+                            client=http_client,
+                        )
+                    except DataDownloadError:
+                        # Automatic CKAN DataStore fallback when external ministerial link is down
+                        ckan_rid = str(cand.extra.get("resource_id") or "").strip()
+                        if cand.source_portal == "datos_gob_cl" and ckan_rid:
+                            vf = data_toolkit.ckan.fetch_datastore_csv(
+                                ckan_rid,
+                                dest_dir=raw_dir,
+                                source_name=f"{cand.source_portal}: {cand.title[:90]} (DataStore)",
+                                license_name=cand.license,
+                                min_rows=min_rows,
+                            )
+                        else:
+                            raise
                 verified_files.append(vf)
                 # Persist OWID official column metadata sidecar so Agent 3 never hallucinates units
                 if cand.source_portal == "owid" and cand.extra.get("slug"):
                     with contextlib.suppress(Exception):
-                        meta_cols = data_toolkit.global_conn.fetch_owid_metadata(
+                        meta_cols = data_toolkit.global_connector.fetch_owid_metadata(
                             str(cand.extra["slug"])
                         )
                         if meta_cols:

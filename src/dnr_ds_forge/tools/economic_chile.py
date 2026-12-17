@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,12 @@ MINDICADOR_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 
+def default_mindicador_years(*, span: int = 5) -> list[int]:
+    """Return dynamic rolling window ending in the current UTC year (never stale hardcoded years)."""
+    now_year = datetime.now(UTC).year
+    return list(range(now_year - max(1, span) + 1, now_year + 1))
+
+
 class MindicadorChileConnector:
     """Queries and downloads real historical Chilean economic indicators from mindicador.cl."""
 
@@ -103,11 +110,12 @@ class MindicadorChileConnector:
         return dict(MINDICADOR_CATALOG)
 
     def match_indicators(self, text: str) -> list[str]:
-        """Match relevant Chilean economic series codes from free-text topic/queries."""
+        """Match relevant Chilean economic series codes using word boundaries (avoids 'uf' in 'sufre')."""
         lower = text.lower()
         matches: list[str] = []
         for code, meta in MINDICADOR_CATALOG.items():
-            if code in lower or any(kw in lower for kw in meta["keywords"]):
+            terms = [code, *meta["keywords"]]
+            if any(re.search(rf"\b{re.escape(term)}\b", lower) for term in terms):
                 matches.append(code)
         return matches
 
@@ -198,11 +206,8 @@ class MindicadorChileConnector:
             writer.writerows(ordered_rows)
 
         sha256_hex = compute_sha256(out_path)
-        primary_url = (
-            f"{self.base_url}/{code}/{sorted_years[0]}..{sorted_years[-1]}"
-            if len(sorted_years) > 1
-            else queried_urls[0]
-        )
+        # Always persist a real, HTTP-valid endpoint URL (never synthetic `2021..2025` range syntax)
+        primary_url = queried_urls[-1] if queried_urls else self.build_year_url(code, sorted_years[-1])
         return VerifiedDataFile(
             local_path=str(out_path),
             source_name=f"mindicador.cl — {meta['name']}",

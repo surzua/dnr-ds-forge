@@ -27,7 +27,8 @@
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; overflow-x: clip; }
+    html { scroll-behavior: smooth; }
+    section[id], header[id] { scroll-margin-top: 4.5rem; }
     body {
       margin: 0;
       font-family: var(--font-sans);
@@ -36,7 +37,6 @@
         var(--bg);
       color: var(--text);
       line-height: 1.6;
-      overflow-x: clip;
     }
     .topbar {
       position: sticky;
@@ -428,6 +428,34 @@
     a { color: var(--info); }
 
     @media (max-width: 640px) {
+      /* Stacked cards: no metric column is ever clipped off-screen on mobile */
+      .table-wrap { border: none; background: transparent; overflow-x: visible; }
+      table, thead, tbody, tr, th, td { display: block; width: 100%; }
+      thead { position: absolute; left: -9999px; }
+      tbody tr {
+        background: var(--surface-alt);
+        border: 1px solid var(--border);
+        border-radius: 0.6rem;
+        margin-bottom: 0.75rem;
+        padding: 0.4rem 0.2rem;
+      }
+      td {
+        display: flex;
+        justify-content: space-between;
+        gap: 0.75rem;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        border-bottom: 1px solid var(--border);
+        text-align: right;
+      }
+      td::before {
+        content: attr(data-label);
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 0.76rem;
+        text-align: left;
+        flex: 0 0 42%;
+      }
       .container { padding: 1.25rem 0.9rem 3rem; }
       .card { padding: 1.05rem; }
       .controls input, .controls select { max-width: none; }
@@ -474,16 +502,16 @@
       <div class="card kpi-card">
         <div class="kpi-label">Observaciones Verificadas</div>
         <div class="kpi-value" id="kpi-rows">{{ "{:,}".format(row_count_clean).replace(",", ".") }}</div>
-        <div class="kpi-sub">{{ temporal_coverage or "Datos abiertos reproducibles" }}</div>
+        <div class="kpi-sub" id="kpi-rows-sub">{{ temporal_coverage or "Datos abiertos reproducibles" }}</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Baseline Honesto ({{ primary_metric_name }})</div>
-        <div class="kpi-value" id="kpi-baseline">{{ "%.4f"|format(baseline_metric_value) }}</div>
+        <div class="kpi-value" id="kpi-baseline">{{ ("%.4f"|format(baseline_metric_value)).replace(".", ",") }}</div>
         <div class="kpi-sub">Referencia sin complejidad adicional</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Mejor Enfoque ({{ primary_metric_name }})</div>
-        <div class="kpi-value" id="kpi-best">{{ "%.4f"|format(best_model_metric_value) }}</div>
+        <div class="kpi-value" id="kpi-best">{{ ("%.4f"|format(best_model_metric_value)).replace(".", ",") }}</div>
         <div class="kpi-sub" id="kpi-best-name">{{ best_model_name }}</div>
       </div>
       <div class="card kpi-card">
@@ -538,6 +566,16 @@
         </div>
       </div>
       <div id="features-chart" class="bar-list"></div>
+    </section>
+
+    <section class="card" id="vista-especifica" style="display:none;">
+      <div class="section-head">
+        <div>
+          <h2 id="polymorphic-title">Diagnóstico Específico de la Familia Analítica</h2>
+          <p class="section-desc" id="polymorphic-desc"></p>
+        </div>
+      </div>
+      <div id="polymorphic-chart"></div>
     </section>
 
     <section class="card" id="ranking">

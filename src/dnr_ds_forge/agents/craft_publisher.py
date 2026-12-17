@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from dnr_ds_forge.agents.base import BaseAgent
 from dnr_ds_forge.agents.ci_guardian import CIGuardianAgent
+from dnr_ds_forge.agents.feature_modeler import is_higher_better_metric
 from dnr_ds_forge.agents.ux_reviewer import BrowserUXAuditResult, UXVisualReviewerAgent
 from dnr_ds_forge.config import CapabilityTier
 from dnr_ds_forge.contracts.pipeline_contracts import (
@@ -157,6 +158,17 @@ def _ephemeral_vercel_preview_name(project_slug: str, run_id: str) -> str:
     clean_slug = re.sub(r"[^a-z0-9-]+", "-", project_slug.lower()).strip("-")[:36].rstrip("-")
     short_run = re.sub(r"[^a-z0-9]+", "", run_id.lower())[-6:] or "prv"
     return f"prv-{clean_slug}-{short_run}"
+
+
+class UXReviewBlockedError(RuntimeError):
+    """Raised when Agent 7 still reports critical UX findings after exhausting revisions."""
+
+    def __init__(self, review: UXReviewArtifact) -> None:
+        self.review = review
+        crit = [f.message for f in review.findings if f.severity == "critical"]
+        super().__init__(
+            "UX review blocked publishing (REVISE_UX with critical findings): " + "; ".join(crit[:4])
+        )
 
 
 class QualityGateFailureError(RuntimeError):
@@ -1014,6 +1026,17 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                     )
                     if not report.all_passed:
                         raise QualityGateFailureError(report) from exc
+                    # Mandatory Agent 7 UX audit on the newly rendered Vercel fallback app
+                    if run_ux_review:
+                        ux_review, report = self._run_ux_review_loop(
+                            workspace_dir=ws,
+                            problem_spec=problem_spec,
+                            target_platform="vercel",
+                            runner=runner,
+                            quality_report=report,
+                            max_ux_revisions=max_ux_revisions,
+                            browser_audit_override=ux_browser_audit_override,
+                        )
                     vc = vercel_deployer or self._build_vercel_deployer()
                     preview_vercel_project = _ephemeral_vercel_preview_name(
                         problem_spec.project_slug, self.ctx.run_id
@@ -1189,6 +1212,10 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                 raise QualityGateFailureError(current_report)
 
         assert last_review is not None
+        if last_review.decision == UXReviewDecision.REVISE_UX and any(
+            f.severity == "critical" for f in last_review.findings
+        ):
+            raise UXReviewBlockedError(last_review)
         return last_review, current_report
 
     @staticmethod
@@ -1345,6 +1372,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             ),
             "column_labels": editorial.column_labels,
             "primary_metric_name": primary_metric_name,
+            "higher_is_better": is_higher_better_metric(primary_metric_name),
             "baseline_metric_value": modeling_result.baseline_metric_value,
             "best_model_name": modeling_result.best_model_name,
             "best_model_metric_value": modeling_result.best_model_metric_value,
@@ -1361,7 +1389,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             "processed_dataset_path": eda_report.processed_dataset_path,
             "row_count_clean": eda_report.row_count_clean,
             "column_count": eda_report.column_count,
-            "temporal_coverage": eda_report.temporal_coverage,
+            "temporal_coverage": (eda_report.temporal_coverage or "").replace(" to ", "\u2013") or None,
             "missingness_summary": eda_report.missingness_summary,
             "outlier_notes": eda_report.outlier_notes,
             "preliminary_findings": eda_report.preliminary_findings,
@@ -1523,6 +1551,21 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             }
             (app_dir / "data" / "bundle_meta.json").write_text(
                 json.dumps(bundle_meta, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            ranking_keys = list((bundle.get("precomputed_rankings") or {}).keys())
+            app_spec = {
+                "ds_task_family": problem_spec.ds_task_family.value,
+                "primary_view": (
+                    "predicted_vs_observed"
+                    if bundle.get("predictions")
+                    else ("time_series" if eda_report.temporal_coverage else "ranking")
+                ),
+                "default_metric": ranking_keys[0] if ranking_keys else "",
+                "highlighted_entity": "Chile" if "Chile" in (bundle.get("categories") or []) else "",
+            }
+            (app_dir / "data" / "app_spec.json").write_text(
+                json.dumps(app_spec, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
             src_app_dir = workspace_dir / "src" / "app"
