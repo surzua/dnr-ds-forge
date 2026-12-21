@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import json
 import math
@@ -86,6 +87,34 @@ class DataPrepCodeBundle(BaseModel):
     test_data_schema_py: str = Field(min_length=80)
     fetch_py: str = ""
     extra_packages: list[str] = Field(default_factory=list, max_length=5)
+
+
+def _ensure_clean_main_guard(source: str) -> str:
+    """Append `if __name__ == '__main__': run_cleaning_pipeline()` if defined without a main guard."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    has_fn = any(
+        isinstance(node, ast.FunctionDef) and node.name == "run_cleaning_pipeline"
+        for node in tree.body
+    )
+    if not has_fn:
+        return source
+    for node in tree.body:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and len(node.test.ops) == 1
+            and isinstance(node.test.ops[0], ast.Eq)
+            and len(node.test.comparators) == 1
+        ):
+            pair = (node.test.left, node.test.comparators[0])
+            if any(isinstance(x, ast.Name) and x.id == "__name__" for x in pair) and any(
+                isinstance(x, ast.Constant) and x.value == "__main__" for x in pair
+            ):
+                return source
+    return source.rstrip() + '\n\n\nif __name__ == "__main__":\n    run_cleaning_pipeline()\n'
 
 
 def _render_deterministic_fetch_py() -> str:
@@ -636,7 +665,7 @@ class DataPrepEDAAgent(BaseAgent):
             "src/__init__.py": "",
             "src/data/__init__.py": "",
             "src/data/fetch.py": _render_deterministic_fetch_py(),
-            "src/data/clean.py": bundle.clean_py,
+            "src/data/clean.py": _ensure_clean_main_guard(bundle.clean_py),
             "tests/test_data_schema.py": bundle.test_data_schema_py,
         }
 
@@ -669,19 +698,29 @@ class DataPrepEDAAgent(BaseAgent):
 
             # Verify expected artifacts exist and eda_summary.json is valid JSON
             if not processed_csv.exists() or processed_csv.stat().st_size == 0:
+                existing_proc = sorted(p.name for p in (resolved_workspace / "data" / "processed").glob("*"))
                 return CommandResult(
                     command=clean_res.command,
                     returncode=1,
                     stdout=clean_res.stdout,
-                    stderr="src.data.clean did not create a non-empty data/processed/dataset_clean.csv",
+                    stderr=(
+                        "src.data.clean exited 0 but did not create a non-empty data/processed/dataset_clean.csv. "
+                        f"Files in data/processed/: {existing_proc}. "
+                        f"stderr: {clean_res.stderr.strip()}"
+                    ),
                     duration_seconds=clean_res.duration_seconds,
                 )
             if not eda_summary_path.exists():
+                existing_proc = sorted(p.name for p in (resolved_workspace / "data" / "processed").glob("*"))
                 return CommandResult(
                     command=clean_res.command,
                     returncode=1,
                     stdout=clean_res.stdout,
-                    stderr="src.data.clean did not create data/processed/eda_summary.json",
+                    stderr=(
+                        "src.data.clean exited 0 but did not create data/processed/eda_summary.json. "
+                        f"Files in data/processed/: {existing_proc}. "
+                        f"stderr: {clean_res.stderr.strip()}"
+                    ),
                     duration_seconds=clean_res.duration_seconds,
                 )
             try:
@@ -759,7 +798,7 @@ class DataPrepEDAAgent(BaseAgent):
                 max_tokens=8192,
             )
             return {
-                "src/data/clean.py": repaired.clean_py,
+                "src/data/clean.py": _ensure_clean_main_guard(repaired.clean_py),
                 "tests/test_data_schema.py": repaired.test_data_schema_py,
             }
 

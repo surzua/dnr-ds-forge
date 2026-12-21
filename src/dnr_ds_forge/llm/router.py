@@ -189,7 +189,11 @@ class FreeLLMRouter:
             )
 
         attempts: list[str] = []
+        provider_outage_counts: dict[str, int] = {}
+        skipped_outage_providers: set[str] = set()
         for provider_name, model in route:
+            if provider_name in skipped_outage_providers:
+                continue
             spec = self.settings.providers_catalog.providers[provider_name]
             keys = self.settings.provider_api_keys.get(provider_name, [])
             key_indices = self.health_tracker.select_available_keys(provider_name, len(keys))
@@ -239,6 +243,30 @@ class FreeLLMRouter:
                             model,
                         )
                         break
+                    # Groq enforces RPM/TPM buckets per model; with a single available key,
+                    # cool down just this model so sibling Groq models remain immediately usable.
+                    if (
+                        provider_name == "groq"
+                        and not exc.is_daily_limit
+                        and len(key_indices) == 1
+                    ):
+                        model_cd = int(
+                            max(
+                                float(self.settings.forge.llm.rpm_cooldown_seconds),
+                                float(exc.retry_after_seconds or 0.0),
+                            )
+                        )
+                        self.health_tracker.mark_model_unavailable(
+                            provider_name, model, cooldown_seconds=model_cd
+                        )
+                        attempts.append(f"{provider_name}[k{key_index}]/{model}: model 429 ({exc})")
+                        logger.warning(
+                            "Rate limited on %s/%s (cooldown=%ds); trying next model on provider.",
+                            provider_name,
+                            model,
+                            model_cd,
+                        )
+                        break
                     self.health_tracker.mark_rate_limited(
                         provider=provider_name,
                         key_index=key_index,
@@ -267,7 +295,7 @@ class FreeLLMRouter:
                 except LLMProviderError as exc:
                     # Scope transient 503/504/empty-content/timeout failures to this model so sibling
                     # healthy models on the same provider can still be tried immediately, while
-                    # avoiding slamming 503/504 outages every 45s within the same run.
+                    # circuit-breaking provider-wide 503/504/timeout outages after 2 consecutive hits.
                     cooldown = _provider_error_cooldown_seconds(exc)
                     self.health_tracker.mark_model_unavailable(
                         provider_name, model, cooldown_seconds=cooldown
@@ -280,6 +308,24 @@ class FreeLLMRouter:
                         cooldown,
                         exc,
                     )
+                    if cooldown >= 300:
+                        provider_outage_counts[provider_name] = (
+                            provider_outage_counts.get(provider_name, 0) + 1
+                        )
+                        if provider_outage_counts[provider_name] >= 2:
+                            skipped_outage_providers.add(provider_name)
+                            for sib_prov, sib_model in route:
+                                if sib_prov == provider_name and sib_model != model:
+                                    self.health_tracker.mark_model_unavailable(
+                                        sib_prov, sib_model, cooldown_seconds=cooldown
+                                    )
+                            logger.warning(
+                                "Provider %s hit %d consecutive outage/timeout errors; "
+                                "circuit-breaking remaining models for %ds.",
+                                provider_name,
+                                provider_outage_counts[provider_name],
+                                cooldown,
+                            )
                     break
 
         raise AllProvidersFailedError(

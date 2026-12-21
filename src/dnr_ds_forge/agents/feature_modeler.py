@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 from pathlib import Path
@@ -135,7 +136,8 @@ GUARDARRAÍLES INQUEBRANTABLES:
      * Expone funciones puras y deterministas para cargar `data/processed/dataset_clean.csv`, filtrar primero filas con target nulo (`dropna(subset=[target])`), derivar features seguras (sin leakage), descartar columnas de `X` (NUNCA el target) con >80% nulos, y construir el `ColumnTransformer` con `SimpleImputer` (sin ajustarlo aún) + separar `X, y` (y `groups` si aplica).
    - `train_py` (`src/models/train.py`, máx ~130 líneas):
      * Define `PROJECT_ROOT = Path(__file__).resolve().parents[2]`.
-     * Ejecutable con `python -m src.models.train` y función `run_training_pipeline() -> dict`.
+     * Ejecutable con `python -m src.models.train` y función `run_training_pipeline() -> dict`. DEBE incluir al final `if __name__ == "__main__": run_training_pipeline()` y JAMÁS silenciar excepciones con `try/except` que salgan con código 0 sin escribir `models/modeling_metrics.json`.
+     * **DATASETS PEQUEÑOS O SERIES UNIVARIADAS (`< 100` filas o solo fecha + 1 columna numérica + columnas constantes):** descarta columnas constantes, deriva features estrictamente causales del pasado (`lag_1 = s.shift(1)`, `lag_2 = s.shift(2)`, `lag_3 = s.shift(3)`, `rolling_mean_3 = s.shift(1).rolling(3).mean()`, `month_sin`, `month_cos`, `time_idx` — JAMÁS `shift(-k)` ni `bfill`), usa `n_splits = min(3, max(2, len(X) // 8))`, y prefiere modelos livianos regularizados (`Ridge`, `HuberRegressor`, `RandomForestRegressor(max_depth=4, random_state=42)`) en lugar de `LightGBM`.
      * Crea `models/` y guarda:
        1. `models/best_model.joblib` (modelo/pipeline `sklearn` ajustado con `joblib.dump`, o dict estadístico si `descriptive_inference`).
        2. `data/processed/predictions.csv` (predicciones out-of-fold / test o tabla de hallazgos reales por fila).
@@ -161,8 +163,9 @@ HEAL_SYSTEM_PROMPT = """\
 Eres un Staff Python & ML Debugger reparando SOLO `src/features/build_features.py` y/o `src/models/train.py` que fallaron en la fase 4.
 
 REGLAS ESTRICTAS:
-- Analiza el traceback real y corrige la causa raíz (NaNs -> `SimpleImputer` en `Pipeline`, categorías no vistas -> `handle_unknown="ignore"`, cardinalidad, tamaños de fold, o rutas `parents[2]`).
+- Analiza el traceback real y corrige la causa raíz (NaNs -> `SimpleImputer` en `Pipeline`, categorías no vistas -> `handle_unknown="ignore"`, cardinalidad, tamaños de fold, datasets pequeños/univariados, ausencia de `if __name__ == "__main__": run_training_pipeline()`, o rutas `parents[2]`).
 - RUTAS EXACTAS: `src/features/*.py` y `src/models/*.py` usan SIEMPRE `Path(__file__).resolve().parents[2]`.
+- `src/models/train.py` DEBE terminar con `if __name__ == "__main__": run_training_pipeline()` y crear realmente `models/modeling_metrics.json`, `models/best_model.joblib` y `data/processed/predictions.csv`.
 - JAMÁS inventes datos sintéticos ni introduzcas data leakage.
 - En `ModelingHealPatch`, devuelve el código COMPLETO (no truncado) SOLO para los archivos que necesites cambiar; deja `""` en los demás.
 """
@@ -187,6 +190,480 @@ class ModelingHealPatch(BaseModel):
     test_features_and_model_py: str = ""
     inference_py: str = ""
     evaluate_py: str = ""
+
+
+def _has_main_guard(source: str) -> bool:
+    """Return True if a Python module contains a top-level `if __name__ == '__main__':` block."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and len(test.comparators) == 1
+        ):
+            left, right = test.left, test.comparators[0]
+            pair = (left, right)
+            if any(isinstance(x, ast.Name) and x.id == "__name__" for x in pair) and any(
+                isinstance(x, ast.Constant) and x.value == "__main__" for x in pair
+            ):
+                return True
+    return False
+
+
+def _ensure_module_main_guard(source: str, entrypoint_fn: str) -> str:
+    """Append `if __name__ == '__main__': <entrypoint_fn>()` if missing from a valid module."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    has_entrypoint = any(
+        isinstance(node, ast.FunctionDef) and node.name == entrypoint_fn for node in tree.body
+    )
+    if not has_entrypoint or _has_main_guard(source):
+        return source
+    return source.rstrip() + f'\n\n\nif __name__ == "__main__":\n    {entrypoint_fn}()\n'
+
+
+def _render_deterministic_fallback_features_py(
+    *,
+    processed_dataset_path: str,
+    effective_split: str,
+) -> str:
+    """Render a leak-free, zero-synthetic-data deterministic `src/features/build_features.py`."""
+    return f'''"""Deterministic leak-free feature engineering module (real open data only)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_PATH = PROJECT_ROOT / {processed_dataset_path!r}
+DEFAULT_SPLIT_STRATEGY = {effective_split!r}
+
+_DATE_HINTS = ("fecha", "date", "period", "periodo", "timestamp", "time", "mes", "year", "anio", "ano")
+_ID_HINTS = ("id", "code", "codigo", "iso", "url", "fuente", "source", "indicador", "unidad")
+_GROUP_HINTS = ("comuna", "region", "country", "pais", "entity", "estacion", "station", "empresa")
+
+
+def _detect_date_column(df: pd.DataFrame) -> str | None:
+    for col in df.columns:
+        low = col.lower()
+        if any(tok in low for tok in _DATE_HINTS):
+            parsed = pd.to_datetime(df[col], errors="coerce", utc=True)
+            if (
+                pd.api.types.is_datetime64_any_dtype(parsed)
+                and parsed.notna().mean() >= 0.7
+                and parsed.nunique(dropna=True) >= 4
+            ):
+                return col
+    return None
+
+
+def _select_target_column(df: pd.DataFrame, date_col: str | None) -> str:
+    candidates: list[tuple[int, int, str]] = []
+    for col in df.columns:
+        if col == date_col or col.startswith("_"):
+            continue
+        if pd.api.types.is_datetime64_any_dtype(df[col]):
+            continue
+        series = pd.to_numeric(df[col], errors="coerce")
+        valid_ratio = float(series.notna().mean())
+        n_unique = int(series.nunique(dropna=True))
+        if valid_ratio < 0.5 or n_unique < 2:
+            continue
+        low = col.lower()
+        is_id_or_date = any(tok == low or low.endswith(f"_{{tok}}") for tok in (*_ID_HINTS, *_DATE_HINTS))
+        priority = 0 if is_id_or_date else 1
+        candidates.append((priority, n_unique, col))
+    if not candidates:
+        raise ValueError("No non-constant numeric target column found in processed dataset.")
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
+def _detect_group_column(df: pd.DataFrame, exclude: set[str]) -> str | None:
+    for col in df.columns:
+        if col in exclude:
+            continue
+        low = col.lower()
+        if any(tok in low for tok in _GROUP_HINTS):
+            n_groups = int(df[col].dropna().nunique())
+            if 2 <= n_groups < len(df):
+                return col
+    return None
+
+
+def load_and_prepare_features(
+    data_path: Path = DATA_PATH,
+    split_strategy: str = DEFAULT_SPLIT_STRATEGY,
+) -> tuple[pd.DataFrame, pd.Series, pd.Series | None, dict[str, Any]]:
+    """Load clean CSV, derive causal features without leakage, and return X, y, groups, metadata."""
+    df = pd.read_csv(data_path)
+    if df.empty:
+        raise ValueError(f"Processed dataset is empty: {{data_path}}")
+
+    date_col = _detect_date_column(df)
+    if date_col is not None:
+        df["_parsed_date"] = pd.to_datetime(df[date_col], errors="coerce", utc=True)
+        df = df.sort_values("_parsed_date", kind="mergesort").reset_index(drop=True)
+
+    target_col = _select_target_column(df, date_col)
+    df[target_col] = pd.to_numeric(df[target_col], errors="coerce")
+    df = df.dropna(subset=[target_col]).reset_index(drop=True)
+    if len(df) < 8:
+        raise ValueError(f"Insufficient non-null target rows ({{len(df)}}) for modeling.")
+
+    group_col = _detect_group_column(df, exclude={{target_col, date_col or "", "_parsed_date"}})
+    groups = df[group_col].astype(str) if (split_strategy == "grouped" and group_col) else None
+
+    feature_df = pd.DataFrame(index=df.index)
+
+    # 1. Include non-constant, non-URL, non-target original features
+    for col in df.columns:
+        if col in {{target_col, date_col, "_parsed_date"}}:
+            continue
+        low = col.lower()
+        if "url" in low or "fuente" in low:
+            continue
+        if df[col].isna().mean() > 0.80 or df[col].nunique(dropna=True) < 2:
+            continue
+        num_s = pd.to_numeric(df[col], errors="coerce")
+        if num_s.notna().mean() >= 0.80:
+            # Exclude near-perfect univariate proxy features (|r| > 0.98)
+            valid_mask = num_s.notna() & df[target_col].notna()
+            if valid_mask.sum() >= 10:
+                corr = float(num_s[valid_mask].corr(df.loc[valid_mask, target_col]))
+                if math.isfinite(corr) and abs(corr) > 0.98:
+                    continue
+            feature_df[col] = num_s
+        elif df[col].nunique(dropna=True) <= 30:
+            feature_df[col] = df[col].astype(str)
+
+    # 2. Derive strictly causal temporal / lag features when a date column exists
+    if date_col is not None:
+        dt = pd.to_datetime(df["_parsed_date"], errors="coerce", utc=True)
+        feature_df["time_index"] = np.arange(len(df), dtype=float)
+        if pd.api.types.is_datetime64_any_dtype(dt):
+            if dt.dt.month.nunique(dropna=True) >= 2:
+                months = dt.dt.month.fillna(1).astype(float)
+                feature_df["month_sin"] = np.sin(2.0 * np.pi * months / 12.0)
+                feature_df["month_cos"] = np.cos(2.0 * np.pi * months / 12.0)
+            if dt.dt.year.nunique(dropna=True) >= 2:
+                feature_df["year_num"] = dt.dt.year.astype(float)
+
+        y_series = df[target_col].astype(float)
+        feature_df["target_lag_1"] = y_series.shift(1)
+        feature_df["target_lag_2"] = y_series.shift(2)
+        if len(df) >= 15:
+            feature_df["target_lag_3"] = y_series.shift(3)
+            feature_df["target_roll_mean_3"] = y_series.shift(1).rolling(3, min_periods=2).mean()
+            feature_df["target_roll_std_3"] = y_series.shift(1).rolling(3, min_periods=2).std()
+
+        valid_rows = feature_df["target_lag_2"].notna()
+        if valid_rows.sum() >= 8:
+            feature_df = feature_df.loc[valid_rows].reset_index(drop=True)
+            df = df.loc[valid_rows].reset_index(drop=True)
+            if groups is not None:
+                groups = groups.loc[valid_rows].reset_index(drop=True)
+
+    # Ensure at least one usable feature column remains
+    keep_cols = [
+        c for c in feature_df.columns
+        if feature_df[c].isna().mean() <= 0.80 and feature_df[c].nunique(dropna=True) >= 2
+    ]
+    feature_df = feature_df[keep_cols].copy()
+    if feature_df.shape[1] == 0:
+        feature_df["row_order_index"] = np.arange(len(df), dtype=float)
+
+    y = df[target_col].astype(float).reset_index(drop=True)
+    meta = {{
+        "target_column": target_col,
+        "date_column": date_col,
+        "group_column": group_col,
+        "row_count": len(df),
+        "feature_names": list(feature_df.columns),
+    }}
+    return feature_df, y, groups, meta
+
+
+def build_preprocessor(X: pd.DataFrame) -> ColumnTransformer:
+    """Return an unfitted ColumnTransformer with median/most-frequent imputation."""
+    num_cols = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c])]
+    cat_cols = [c for c in X.columns if c not in num_cols]
+    transformers: list[tuple[str, Any, list[str]]] = []
+    if num_cols:
+        transformers.append(
+            (
+                "num",
+                Pipeline(
+                    [
+                        ("imputer", SimpleImputer(strategy="median")),
+                        ("scaler", StandardScaler()),
+                    ]
+                ),
+                num_cols,
+            )
+        )
+    if cat_cols:
+        transformers.append(
+            (
+                "cat",
+                Pipeline(
+                    [
+                        ("imputer", SimpleImputer(strategy="most_frequent")),
+                        ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+                    ]
+                ),
+                cat_cols,
+            )
+        )
+    return ColumnTransformer(transformers=transformers, remainder="drop")
+'''
+
+
+def _render_deterministic_fallback_train_py(
+    *,
+    effective_split: str,
+) -> str:
+    """Render a leak-free, ruff-clean, reproducible deterministic `src/models/train.py`."""
+    if effective_split == "grouped":
+        splitter_import = "from sklearn.model_selection import GroupKFold"
+        splitter_body = '''    n_samples = len(X)
+    if groups is not None and groups.nunique() >= 2:
+        effective_groups = groups
+    else:
+        block_size = max(1, n_samples // 4)
+        effective_groups = pd.Series(np.arange(n_samples) // block_size)
+    n_splits = min(5, max(2, int(effective_groups.nunique())))
+    splitter = GroupKFold(n_splits=n_splits)
+    return list(splitter.split(X, groups=effective_groups)), "grouped"'''
+    elif effective_split == "stratified":
+        splitter_import = "from sklearn.model_selection import KFold"
+        splitter_body = '''    n_splits = min(5, max(2, len(X) // 6))
+    splitter = KFold(n_splits=n_splits, shuffle=True, random_state=42)
+    return list(splitter.split(X)), "stratified"'''
+    else:
+        splitter_import = "from sklearn.model_selection import TimeSeriesSplit"
+        splitter_body = f'''    n_splits = min(4, max(2, len(X) // 8))
+    splitter = TimeSeriesSplit(n_splits=n_splits)
+    return list(splitter.split(X)), {effective_split!r}'''
+
+    return f'''"""Deterministic leak-free training & evaluation pipeline (real open data only)."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+{splitter_import}
+from sklearn.pipeline import Pipeline
+
+from src.features.build_features import build_preprocessor, load_and_prepare_features
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+MODELS_DIR = PROJECT_ROOT / "models"
+PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
+SPLIT_STRATEGY = {effective_split!r}
+
+
+def _build_splits(
+    X: pd.DataFrame,
+    groups: pd.Series | None,
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], str]:
+{splitter_body}
+
+
+def _evaluate_candidate(
+    name: str,
+    estimator: Any,
+    X: pd.DataFrame,
+    y: pd.Series,
+    splits: list[tuple[np.ndarray, np.ndarray]],
+    is_baseline: bool,
+) -> tuple[dict[str, Any], np.ndarray]:
+    oof_preds = np.full(len(y), np.nan, dtype=float)
+    y_true_parts: list[np.ndarray] = []
+    y_pred_parts: list[np.ndarray] = []
+
+    for train_idx, test_idx in splits:
+        pipe = Pipeline([("prep", build_preprocessor(X)), ("model", estimator)])
+        pipe.fit(X.iloc[train_idx], y.iloc[train_idx])
+        preds = np.asarray(pipe.predict(X.iloc[test_idx]), dtype=float)
+        oof_preds[test_idx] = preds
+        y_true_parts.append(y.iloc[test_idx].to_numpy(dtype=float))
+        y_pred_parts.append(preds)
+
+    y_eval = np.concatenate(y_true_parts)
+    p_eval = np.concatenate(y_pred_parts)
+    mae = float(mean_absolute_error(y_eval, p_eval))
+    rmse = float(root_mean_squared_error(y_eval, p_eval))
+    r2 = float(r2_score(y_eval, p_eval)) if len(y_eval) >= 2 and np.std(y_eval) > 0 else 0.0
+    if not math.isfinite(r2):
+        r2 = 0.0
+
+    row = {{
+        "model_name": name,
+        "is_baseline": is_baseline,
+        "primary_metric_name": "MAE",
+        "primary_metric_value": round(mae, 6),
+        "secondary_metrics": {{
+            "RMSE": round(rmse, 6),
+            "R2": round(r2, 6),
+        }},
+    }}
+    return row, oof_preds
+
+
+def run_training_pipeline() -> dict[str, Any]:
+    """Train honest baseline + candidate models, export joblib/predictions/metrics."""
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+
+    X, y, groups, meta = load_and_prepare_features(split_strategy=SPLIT_STRATEGY)
+    splits, effective_split = _build_splits(X, groups)
+
+    candidates: list[tuple[str, Any, bool]] = [
+        ("DummyMeanBaseline", DummyRegressor(strategy="mean"), True),
+        ("Ridge_L2_alpha1", Ridge(alpha=1.0), False),
+        ("Ridge_L2_alpha10", Ridge(alpha=10.0), False),
+        (
+            "RandomForestRegressor",
+            RandomForestRegressor(
+                n_estimators=80,
+                max_depth=4,
+                min_samples_leaf=2,
+                random_state=42,
+            ),
+            False,
+        ),
+    ]
+
+    comparisons: list[dict[str, Any]] = []
+    oof_map: dict[str, np.ndarray] = {{}}
+    estimator_map: dict[str, Any] = {{}}
+
+    for name, est, is_base in candidates:
+        row, oof = _evaluate_candidate(name, est, X, y, splits, is_base)
+        comparisons.append(row)
+        oof_map[name] = oof
+        estimator_map[name] = est
+
+    baseline_row = next(r for r in comparisons if r["is_baseline"])
+    candidate_rows = [r for r in comparisons if not r["is_baseline"]]
+    best_row = min(candidate_rows, key=lambda r: r["primary_metric_value"])
+    best_name = str(best_row["model_name"])
+    baseline_val = float(baseline_row["primary_metric_value"])
+    best_val = float(best_row["primary_metric_value"])
+    beats_baseline = bool(best_val < baseline_val)
+
+    last_train_idx, last_test_idx = splits[-1]
+    eval_pipe = Pipeline([("prep", build_preprocessor(X)), ("model", estimator_map[best_name])])
+    eval_pipe.fit(X.iloc[last_train_idx], y.iloc[last_train_idx])
+
+    perm = permutation_importance(
+        eval_pipe,
+        X.iloc[last_test_idx],
+        y.iloc[last_test_idx],
+        n_repeats=5,
+        random_state=42,
+        scoring="neg_mean_absolute_error",
+    )
+    top_features: list[dict[str, Any]] = []
+    for fname, imp in sorted(
+        zip(X.columns, perm.importances_mean, strict=False),
+        key=lambda kv: abs(float(kv[1])),
+        reverse=True,
+    )[:10]:
+        val = float(imp)
+        if not math.isfinite(val):
+            val = 0.0
+        top_features.append(
+            {{
+                "feature": str(fname),
+                "importance": round(abs(val), 6),
+                "method": "permutation_importance",
+            }}
+        )
+
+    final_pipe = Pipeline([("prep", build_preprocessor(X)), ("model", estimator_map[best_name])])
+    final_pipe.fit(X, y)
+
+    model_path = MODELS_DIR / "best_model.joblib"
+    joblib.dump(final_pipe, model_path)
+
+    best_oof = oof_map[best_name]
+    full_preds = np.asarray(final_pipe.predict(X), dtype=float)
+    pred_df = pd.DataFrame(
+        {{
+            "row_index": np.arange(len(y)),
+            "actual": y.to_numpy(dtype=float),
+            "prediction": np.where(np.isfinite(best_oof), best_oof, full_preds),
+            "is_out_of_fold": np.isfinite(best_oof),
+        }}
+    )
+    pred_path = PROCESSED_DIR / "predictions.csv"
+    pred_df.to_csv(pred_path, index=False)
+
+    metrics_payload: dict[str, Any] = {{
+        "split_strategy": effective_split,
+        "primary_metric_name": "MAE",
+        "higher_is_better": False,
+        "baseline_metric_value": round(baseline_val, 6),
+        "best_model_name": best_name,
+        "best_model_metric_value": round(best_val, 6),
+        "beats_baseline": beats_baseline,
+        "target_column": str(meta["target_column"]),
+        "sample_size": len(y),
+        "n_features": int(X.shape[1]),
+        "comparisons": comparisons,
+        "top_features_or_shap": top_features,
+        "exported_artifacts": [
+            "models/best_model.joblib",
+            "models/modeling_metrics.json",
+            "data/processed/predictions.csv",
+        ],
+    }}
+    metrics_path = MODELS_DIR / "modeling_metrics.json"
+    metrics_path.write_text(
+        json.dumps(metrics_payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return metrics_payload
+
+
+if __name__ == "__main__":
+    summary = run_training_pipeline()
+    print(
+        f"Trained {{summary['best_model_name']}} | MAE={{summary['best_model_metric_value']:.4f}} "
+        f"vs baseline={{summary['baseline_metric_value']:.4f}}"
+    )
+'''
 
 
 def _render_deterministic_inference_py() -> str:
@@ -726,13 +1203,17 @@ class FeatureAndModelingAgent(BaseAgent):
             "src/features/__init__.py": "",
             "src/features/build_features.py": bundle.build_features_py,
             "src/models/__init__.py": "",
-            "src/models/train.py": bundle.train_py,
+            "src/models/train.py": _ensure_module_main_guard(
+                bundle.train_py, "run_training_pipeline"
+            ),
             "src/models/evaluate.py": evaluate_source,
             "src/models/inference.py": inference_source,
             "tests/test_features_and_model.py": tests_source,
         }
 
         metrics_path = resolved_workspace / "models" / "modeling_metrics.json"
+        best_model_path = resolved_workspace / "models" / "best_model.joblib"
+        predictions_path = resolved_workspace / "data" / "processed" / "predictions.csv"
 
         def _verify_modeling() -> CommandResult:
             train_res = runner.run_python_module("src.models.train")
@@ -746,13 +1227,51 @@ class FeatureAndModelingAgent(BaseAgent):
                     duration_seconds=train_res.duration_seconds,
                 )
 
+            missing_artifacts = [
+                rel
+                for rel, path in (
+                    ("models/modeling_metrics.json", metrics_path),
+                    ("models/best_model.joblib", best_model_path),
+                    ("data/processed/predictions.csv", predictions_path),
+                )
+                if not path.exists() or path.stat().st_size == 0
+            ]
+            if missing_artifacts:
+                train_py_path = resolved_workspace / "src" / "models" / "train.py"
+                train_src = train_py_path.read_text(encoding="utf-8", errors="replace") if train_py_path.exists() else ""
+                models_listing = sorted(p.name for p in (resolved_workspace / "models").glob("*"))
+                diag_lines = [
+                    "[src.models.train exited 0 WITHOUT creating required artifacts]",
+                    f"Missing or empty: {missing_artifacts}",
+                    f"Files currently in models/: {models_listing}",
+                    f"train.py has `if __name__ == '__main__'`: {_has_main_guard(train_src)}",
+                    "Ensure `PROJECT_ROOT = Path(__file__).resolve().parents[2]`, "
+                    "`if __name__ == '__main__': run_training_pipeline()` executes without silent early return, "
+                    "and all three artifacts are written to disk.",
+                ]
+                if train_res.stderr.strip():
+                    diag_lines.append(f"train.py stderr:\n{train_res.stderr.strip()}")
+                return CommandResult(
+                    command=train_res.command,
+                    returncode=1,
+                    stdout=train_res.stdout,
+                    stderr="\n".join(diag_lines),
+                    timed_out=False,
+                    duration_seconds=train_res.duration_seconds,
+                )
+
             eval_res = runner.run_python_module("src.models.evaluate")
             if not eval_res.succeeded:
+                extra_train_out = (
+                    f"\n--- src.models.train stdout ---\n{train_res.stdout.strip()[:800]}"
+                    if train_res.stdout.strip()
+                    else ""
+                )
                 return CommandResult(
                     command=eval_res.command,
                     returncode=eval_res.returncode,
                     stdout=eval_res.stdout,
-                    stderr=f"[src.models.evaluate failed]\n{eval_res.stderr}",
+                    stderr=f"[src.models.evaluate failed]\n{eval_res.stderr}{extra_train_out}",
                     timed_out=eval_res.timed_out,
                     duration_seconds=eval_res.duration_seconds,
                 )
@@ -777,8 +1296,11 @@ class FeatureAndModelingAgent(BaseAgent):
             heal_prompt = (
                 f"Intento fallido #{attempt_num}. Comando: {' '.join(failed_result.command)}\n"
                 f"Exit code: {failed_result.returncode} | Timed out: {failed_result.timed_out}\n\n"
-                f"Salida de error:\n{failed_result.combined_output(max_chars=2200)}\n\n"
+                f"Salida de error:\n{failed_result.combined_output(max_chars=2400)}\n\n"
+                f"Filas del dataset limpio: {dataset_preview['row_count']}\n"
                 f"Columnas reales del dataset: {dataset_preview['column_names']}\n"
+                f"Estadísticas de columnas: {json.dumps(dataset_preview['columns_stats'], ensure_ascii=False)}\n"
+                f"Muestra de filas: {json.dumps(dataset_preview['sample_rows'], ensure_ascii=False)}\n"
                 f"Split requerido: {effective_split}\n\n"
                 "Archivos actuales:\n"
                 f"--- src/features/build_features.py ---\n{current_files['src/features/build_features.py']}\n\n"
@@ -798,7 +1320,9 @@ class FeatureAndModelingAgent(BaseAgent):
             if len(patch.build_features_py.strip()) >= 60:
                 updated["src/features/build_features.py"] = patch.build_features_py
             if len(patch.train_py.strip()) >= 80:
-                updated["src/models/train.py"] = patch.train_py
+                updated["src/models/train.py"] = _ensure_module_main_guard(
+                    patch.train_py, "run_training_pipeline"
+                )
             return updated
 
         heal_result = runner.write_run_self_heal(
@@ -809,9 +1333,33 @@ class FeatureAndModelingAgent(BaseAgent):
         )
 
         if not heal_result.succeeded:
-            raise RuntimeError(
-                f"FeatureAndModelingAgent failed after {heal_result.attempts} sandbox attempt(s): "
-                f"{heal_result.last_result.combined_output(max_chars=1500)}"
+            self.logger.warning(
+                "[%s] LLM modeling failed after %d attempt(s); activating deterministic leak-free fallback pipeline. Last error: %s",
+                self.name,
+                heal_result.attempts,
+                heal_result.last_result.combined_output(max_chars=500),
+            )
+            fallback_files = {
+                "src/features/build_features.py": _render_deterministic_fallback_features_py(
+                    processed_dataset_path=eda_report.processed_dataset_path,
+                    effective_split=effective_split,
+                ),
+                "src/models/train.py": _render_deterministic_fallback_train_py(
+                    effective_split=effective_split,
+                ),
+            }
+            runner.write_files(fallback_files)
+            fallback_res = _verify_modeling()
+            if not fallback_res.succeeded:
+                raise RuntimeError(
+                    f"FeatureAndModelingAgent failed after {heal_result.attempts} sandbox attempt(s) "
+                    f"and deterministic fallback also failed: "
+                    f"{fallback_res.combined_output(max_chars=1500)}"
+                )
+            self.logger.info(
+                "[%s] Deterministic leak-free fallback pipeline succeeded on %s.",
+                self.name,
+                problem_spec.project_slug,
             )
 
         first_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))

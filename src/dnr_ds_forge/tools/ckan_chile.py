@@ -83,7 +83,7 @@ class CKANChileConnector:
         self,
         *,
         base_url: str = DATOS_GOB_CKAN_BASE,
-        timeout_seconds: float = 20.0,
+        timeout_seconds: float = 12.0,
         client: httpx.Client | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -106,7 +106,10 @@ class CKANChileConnector:
         http_client = self._external_client or httpx.Client(
             timeout=self.timeout_seconds,
             follow_redirects=True,
-            headers={"User-Agent": DEFAULT_USER_AGENT},
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Accept": "application/json",
+            },
         )
         try:
             resp = http_client.get(
@@ -158,7 +161,10 @@ class CKANChileConnector:
         http_client = self._external_client or httpx.Client(
             timeout=self.timeout_seconds,
             follow_redirects=True,
-            headers={"User-Agent": DEFAULT_USER_AGENT},
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Accept": "application/json",
+            },
         )
         try:
             resp = http_client.get(
@@ -213,7 +219,10 @@ class CKANChileConnector:
         http_client = self._external_client or httpx.Client(
             timeout=self.timeout_seconds,
             follow_redirects=True,
-            headers={"User-Agent": DEFAULT_USER_AGENT},
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Accept": "application/json",
+            },
         )
         try:
             resp = http_client.get(url, params={"resource_id": rid, "limit": limit})
