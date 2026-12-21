@@ -17,6 +17,7 @@ from dnr_ds_forge.tools.http_data_inspector import (
     DEFAULT_USER_AGENT,
     DataDownloadError,
     compute_sha256,
+    extract_first_http_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -275,8 +276,8 @@ class CKANChileConnector:
         for item in raw_resources:
             if not isinstance(item, dict):
                 continue
-            url = str(item.get("url") or "").strip()
-            if not url or not url.startswith(("http://", "https://")) or url in seen_urls:
+            url = extract_first_http_url(str(item.get("url") or ""))
+            if not url or url in seen_urls:
                 continue
             fmt = str(item.get("format") or "").strip().upper()
             priority = _format_priority(fmt, url)

@@ -27,6 +27,7 @@ from dnr_ds_forge.tools.global_open_data import OpenDataCandidate, OpenDataToolk
 from dnr_ds_forge.tools.http_data_inspector import (
     DataDownloadError,
     download_and_verify_dataset,
+    extract_http_urls,
 )
 
 PLAN_SYSTEM_PROMPT = """\
@@ -122,33 +123,37 @@ def _build_stratified_catalog(
 
 
 def _extract_dnr_direct_urls(entry: DNRHistoryEntry | None) -> list[dict[str, str]]:
-    """Extract candidate HTTP(S) URLs already attached to a DNR history entry."""
+    """Extract clean candidate HTTP(S) URLs already attached to a DNR history entry."""
     if entry is None:
         return []
     direct: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
     for ds in entry.data_sources:
-        for candidate_url in (ds.verification_url, ds.potential_url_or_query):
-            if not candidate_url:
-                continue
-            url = candidate_url.strip()
-            if not url.startswith(("http://", "https://")):
-                continue
-            lower = url.lower()
-            looks_tabular = any(
-                token in lower
-                for token in (".csv", ".json", ".xlsx", ".tsv", ".zip", "/api/", "download", "export")
-            )
-            if looks_tabular:
-                direct.append(
-                    {
-                        "name": ds.name,
-                        "url": url,
-                        "portal": "dnr_direct_source",
-                        "description": ds.source_validity_note or "",
-                        "format": (ds.type or "CSV").upper(),
-                        "organization": ds.name,
-                    }
+        matched_for_source = False
+        for raw_field in (ds.verification_url, ds.potential_url_or_query):
+            for url in extract_http_urls(raw_field):
+                if url in seen_urls:
+                    continue
+                lower = url.lower()
+                looks_tabular = any(
+                    token in lower
+                    for token in (".csv", ".json", ".xlsx", ".tsv", ".zip", "/api/", "download", "export")
                 )
+                if looks_tabular:
+                    seen_urls.add(url)
+                    direct.append(
+                        {
+                            "name": ds.name,
+                            "url": url,
+                            "portal": "dnr_direct_source",
+                            "description": ds.source_validity_note or "",
+                            "format": (ds.type or "CSV").upper(),
+                            "organization": ds.name,
+                        }
+                    )
+                    matched_for_source = True
+                    break
+            if matched_for_source:
                 break
     return direct
 

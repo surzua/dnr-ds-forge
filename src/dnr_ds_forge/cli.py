@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from pathlib import Path
@@ -191,14 +192,17 @@ def run_cmd(
     should_notify = (not dry_run) if notify is None else notify
     engine = ForgeEngine(settings, notify_telegram=should_notify)
 
-    result = engine.run(
-        window_days=window_days,
-        stop_after=stop_after,
-        dry_run=dry_run,
-        run_id=run_id,
-        history_path_override=history,
-        platform_override=platform,  # type: ignore[arg-type]
-    )
+    with engine.acquire_forge_lock():
+        with contextlib.suppress(Exception):
+            engine.cleanup_stale_workspace_venvs()
+        result = engine.run(
+            window_days=window_days,
+            stop_after=stop_after,
+            dry_run=dry_run,
+            run_id=run_id,
+            history_path_override=history,
+            platform_override=platform,  # type: ignore[arg-type]
+        )
 
     if result.triage_artifact:
         _render_triage(result.triage_artifact, result.checkpoint_path)
@@ -293,13 +297,14 @@ def resume_cmd(
     eff_dry = cp.dry_run if dry_run is None else dry_run
     should_notify = (not eff_dry) if notify is None else notify
     engine = ForgeEngine(settings, notify_telegram=should_notify)
-    result = engine.resume_from_checkpoint(
-        run_dir=run_dir,
-        stop_after=stop_after,
-        dry_run=dry_run,
-        platform_override=platform,  # type: ignore[arg-type]
-        revision_instruction=revise,
-    )
+    with engine.acquire_forge_lock():
+        result = engine.resume_from_checkpoint(
+            run_dir=run_dir,
+            stop_after=stop_after,
+            dry_run=dry_run,
+            platform_override=platform,  # type: ignore[arg-type]
+            revision_instruction=revise,
+        )
 
     if result.eda_report:
         _render_eda_report(result.eda_report, result.workspace_dir)
@@ -499,12 +504,17 @@ def status_cmd(
     run_id: str | None = typer.Argument(
         None, help="Optional run_id (defaults to the most recent active run)."
     ),
+    notify: bool = typer.Option(
+        False,
+        "--notify/--no-notify",
+        help="Also send the status card to Telegram.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Display status and checkpoint details for the active or specified run."""
     _configure_logging(verbose)
     settings = load_settings()
-    engine = ForgeEngine(settings)
+    engine = ForgeEngine(settings, notify_telegram=notify)
     try:
         run_dir = engine.resolve_run_dir(
             run_id,
@@ -545,6 +555,8 @@ def status_cmd(
         lines.append(f"[bold red]Last Error:[/bold red] {cp.last_error}")
 
     console.print(Panel("\n".join(lines), title="dnr-ds-forge — Run Status", border_style="cyan"))
+    if notify:
+        engine.notify_run(run_dir)
 
 
 @app.command("notify")
@@ -597,15 +609,16 @@ def approve_cmd(
     _configure_logging(verbose)
     settings = load_settings()
     engine = ForgeEngine(settings, notify_telegram=notify)
-    run_dir = engine.resolve_run_dir(
-        run_id,
-        preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL},
-    )
-    result, dnr_sync = engine.approve_run(
-        run_dir=run_dir,
-        sync_dnr=not skip_dnr_sync,
-        send_telegram_confirmation=notify,
-    )
+    with engine.acquire_forge_lock():
+        run_dir = engine.resolve_run_dir(
+            run_id,
+            preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL},
+        )
+        result, dnr_sync = engine.approve_run(
+            run_dir=run_dir,
+            sync_dnr=not skip_dnr_sync,
+            send_telegram_confirmation=notify,
+        )
     assert result.deployment_card is not None
     dep = result.deployment_card
     lines = [
@@ -620,6 +633,113 @@ def approve_cmd(
     )
 
 
+@app.command("skip")
+def skip_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id in WAITING_HUMAN_INPUT (defaults to latest waiting run)."
+    ),
+    stop_after: PipelinePhase = typer.Option(
+        PipelinePhase.PACKAGING,
+        "--stop-after",
+        case_sensitive=False,
+        help="Stop cleanly after completing this phase.",
+    ),
+    notify: bool = typer.Option(
+        True,
+        "--notify/--no-notify",
+        help="Send Telegram HITL notifications while continuing with the next fallback candidate.",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Skip a candidate paused in WAITING_HUMAN_INPUT and continue with the next weekly fallback."""
+    _configure_logging(verbose)
+    settings = load_settings()
+    engine = ForgeEngine(settings, notify_telegram=notify)
+    with engine.acquire_forge_lock():
+        run_dir = engine.resolve_run_dir(
+            run_id,
+            preferred_statuses={RunStatus.WAITING_HUMAN_INPUT},
+        )
+        result = engine.skip_waiting_candidate(
+            run_dir=run_dir,
+            stop_after=stop_after,
+        )
+
+    if result.data_manifest:
+        _render_data_manifest(result.data_manifest)
+    if result.eda_report:
+        _render_eda_report(result.eda_report, result.workspace_dir)
+    if result.modeling_result:
+        _render_modeling_result(result.modeling_result)
+    if result.validation_card:
+        _render_validation_card(result.validation_card, result.workspace_dir)
+    if result.deployment_card:
+        _render_deployment_card(result.deployment_card, result.workspace_dir)
+
+    console.print(
+        f"[green]Skipped to fallback in run {result.checkpoint.run_id} "
+        f"(status={result.checkpoint.status.value} | slug={result.checkpoint.project_slug}).[/green]"
+    )
+
+
+@app.command("revise")
+def revise_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id in WAITING_HUMAN_APPROVAL or STOPPED_EARLY."
+    ),
+    instruction: str = typer.Option(
+        ...,
+        "--instruction",
+        "-i",
+        help="Revision instruction for Agent 6 (SoftwareCraftAndPublisherAgent).",
+    ),
+    platform: str | None = typer.Option(
+        None,
+        "--platform",
+        help="Optional deployment platform override: `hf_spaces` or `vercel`.",
+    ),
+    dry_run: bool | None = typer.Option(
+        None,
+        "--dry-run/--publish",
+        help="Override checkpoint dry-run mode.",
+    ),
+    notify: bool | None = typer.Option(
+        None,
+        "--notify/--no-notify",
+        help="Send updated Telegram approval card when ready (default: on for non-dry-run).",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Apply operator revision feedback to a paused run and re-verify Quality Gates + UX + CI."""
+    _configure_logging(verbose)
+    if platform is not None and platform not in {"hf_spaces", "vercel"}:
+        console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
+        raise typer.Exit(code=2)
+    settings = load_settings()
+    resolver = ForgeEngine(settings)
+    run_dir = resolver.resolve_run_dir(
+        run_id,
+        preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL, RunStatus.STOPPED_EARLY},
+    )
+    cp = RunCheckpoint.load(run_dir / "checkpoint.json")
+    eff_dry = cp.dry_run if dry_run is None else dry_run
+    should_notify = (not eff_dry) if notify is None else notify
+    engine = ForgeEngine(settings, notify_telegram=should_notify)
+    with engine.acquire_forge_lock():
+        result = engine.revise_run(
+            run_dir=run_dir,
+            instruction=instruction,
+            dry_run=dry_run,
+            platform_override=platform,  # type: ignore[arg-type]
+        )
+
+    if result.deployment_card:
+        _render_deployment_card(result.deployment_card, result.workspace_dir)
+    console.print(
+        f"[green]Revised run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value}.[/green]"
+    )
+
+
 @app.command("discard")
 def discard_cmd(
     run_id: str | None = typer.Argument(
@@ -630,21 +750,31 @@ def discard_cmd(
         "--delete-private-repo",
         help="Also delete the private preview GitHub repository.",
     ),
+    notify: bool = typer.Option(
+        False,
+        "--notify/--no-notify",
+        help="Send discard confirmation to Telegram.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Discard a paused run without exposing anything publicly."""
     _configure_logging(verbose)
     settings = load_settings()
-    engine = ForgeEngine(settings)
-    run_dir = engine.resolve_run_dir(
-        run_id,
-        preferred_statuses={
-            RunStatus.WAITING_HUMAN_APPROVAL,
-            RunStatus.WAITING_HUMAN_INPUT,
-            RunStatus.STOPPED_EARLY,
-        },
-    )
-    cp = engine.discard_run(run_dir=run_dir, delete_private_repo=delete_private_repo)
+    engine = ForgeEngine(settings, notify_telegram=notify)
+    with engine.acquire_forge_lock():
+        run_dir = engine.resolve_run_dir(
+            run_id,
+            preferred_statuses={
+                RunStatus.WAITING_HUMAN_APPROVAL,
+                RunStatus.WAITING_HUMAN_INPUT,
+                RunStatus.STOPPED_EARLY,
+            },
+        )
+        cp = engine.discard_run(
+            run_dir=run_dir,
+            delete_private_repo=delete_private_repo,
+            send_telegram_confirmation=notify,
+        )
     console.print(
         f"[yellow]Discarded run {cp.run_id} (slug={cp.project_slug}). Nothing exposed publicly.[/yellow]"
     )
@@ -693,7 +823,8 @@ def poll_telegram_cmd(
     try:
         while True:
             cycles += 1
-            outcomes = engine.poll_telegram_once(timeout=long_poll, dry_run=dry_run)
+            with engine.acquire_forge_lock():
+                outcomes = engine.poll_telegram_once(timeout=long_poll, dry_run=dry_run)
             if outcomes:
                 for cmd, _ in outcomes:
                     console.print(f"[green]Processed Telegram command:[/green] {cmd.safe_repr()}")

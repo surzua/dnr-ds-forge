@@ -324,7 +324,7 @@ class OpenAICompatibleProviderClient:
                 return client.post(url, headers=headers, json=json_body)
         except httpx.TimeoutException as exc:
             raise LLMProviderError(f"Request timed out after {self.timeout_seconds}s") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise LLMProviderError(f"HTTP transport error: {exc}") from exc
 
     @staticmethod

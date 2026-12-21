@@ -57,8 +57,14 @@ class DNRPublishSyncResult:
 
 def _validate_http_url(url: str) -> str:
     cleaned = url.strip()
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"product_url must not contain whitespace, got: {url!r}")
+    try:
+        parsed_httpx = httpx.URL(cleaned)
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise ValueError(f"product_url must be a valid HTTP(S) URL, got: {url!r}") from exc
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed_httpx.host:
         raise ValueError(f"product_url must be a valid HTTP(S) URL, got: {url!r}")
     return cleaned
 
@@ -212,7 +218,7 @@ class DNRBridge:
                 with httpx.Client(timeout=30) as client:
                     response = client.get(url, headers=headers)
             response.raise_for_status()
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise DNRBridgeError(
                 f"Failed to load DNR history from GitHub ({repo}): {exc}"
             ) from exc
@@ -437,7 +443,7 @@ class DNRBridge:
             try:
                 resp = _req("GET", url)
                 resp.raise_for_status()
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 raise DNRBridgeError(
                     f"Failed to fetch DNR history metadata from GitHub ({repo}): {exc}"
                 ) from exc
@@ -487,7 +493,7 @@ class DNRBridge:
             }
             try:
                 put_resp = _req("PUT", url, json=put_body)
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 raise DNRBridgeError(
                     f"Failed to commit updated DNR history to GitHub ({repo}): {exc}"
                 ) from exc

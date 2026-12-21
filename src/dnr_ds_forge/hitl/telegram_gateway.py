@@ -538,7 +538,7 @@ class TelegramGateway:
                         data=data,
                         files=files,
                     )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TelegramGatewayError(
                 f"Telegram {api_method} network error: {self._redact(str(exc))}"
             ) from exc

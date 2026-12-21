@@ -95,15 +95,64 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     )
 
 
+_HTTP_URL_TOKEN_RE = re.compile(r"https?://[^\s<>\"'`()\[\]{}]+", re.IGNORECASE)
+_TRAILING_URL_PUNCT = ".,;:!?)]}>\"'"
+
+
+def extract_http_urls(raw: str | None) -> list[str]:
+    """Extract clean, syntactically valid HTTP(S) URLs from free-text or multi-URL strings."""
+    if not raw:
+        return []
+    extracted: list[str] = []
+    seen: set[str] = set()
+    for match in _HTTP_URL_TOKEN_RE.finditer(raw):
+        candidate = match.group(0).rstrip(_TRAILING_URL_PUNCT)
+        if not candidate or candidate in seen:
+            continue
+        try:
+            parsed = httpx.URL(candidate)
+        except (httpx.InvalidURL, ValueError):
+            continue
+        if parsed.scheme not in {"http", "https"} or not parsed.host:
+            continue
+        seen.add(candidate)
+        extracted.append(candidate)
+    return extracted
+
+
+def extract_first_http_url(raw: str | None) -> str | None:
+    """Return the first valid HTTP(S) URL token in `raw`, or None if none is valid."""
+    urls = extract_http_urls(raw)
+    return urls[0] if urls else None
+
+
 def validate_public_url(url: str, *, resolve_dns: bool = True) -> None:
-    """Reject non-HTTP(S) schemes, loopback/RFC1918/link-local/metadata SSRF targets."""
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"}:
+    """Reject malformed URLs, non-HTTP(S) schemes, and loopback/RFC1918/link-local/metadata SSRF targets."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise DataDownloadError(f"Empty URL: {url!r}", url=url)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise DataDownloadError(
+            f"Refusing malformed URL containing whitespace or control characters: {url}",
+            url=url,
+        )
+    try:
+        httpx_url = httpx.URL(cleaned)
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise DataDownloadError(f"Malformed URL ({exc}): {url}", url=url) from exc
+
+    parsed = urlparse(cleaned)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise DataDownloadError(f"Invalid port in URL ({exc}): {url}", url=url) from exc
+
+    if parsed.scheme not in {"http", "https"} or httpx_url.scheme not in {"http", "https"}:
         raise DataDownloadError(
             f"Refusing non-HTTP(S) URL scheme '{parsed.scheme}': {url}",
             url=url,
         )
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    hostname = (httpx_url.host or parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise DataDownloadError(f"URL has no valid hostname: {url}", url=url)
     if (
@@ -130,7 +179,7 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> None:
     if resolve_dns:
         try:
             infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-        except OSError:
+        except (OSError, UnicodeError):
             return
         for info in infos:
             addr_str = info[4][0]
@@ -761,12 +810,16 @@ def download_and_verify_dataset(
     if headers:
         req_headers.update(headers)
 
+    def _validate_redirect_hook(request: httpx.Request) -> None:
+        validate_public_url(str(request.url), resolve_dns=True)
+
     max_bytes = max_size_mb * 1024 * 1024
     owns_client = client is None
     http_client = client or httpx.Client(
         timeout=timeout_seconds,
         follow_redirects=True,
         headers=req_headers,
+        event_hooks={"request": [_validate_redirect_hook]},
     )
 
     try:
@@ -816,7 +869,7 @@ def download_and_verify_dataset(
                     chunks.append(chunk)
                 raw_bytes = b"".join(chunks)
                 final_url = str(response.url)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise DataDownloadError(
                 f"HTTP transport error for {url}: {exc}",
                 url=url,

@@ -1131,6 +1131,21 @@ class ForgeEngine:
                     toolkit=self.open_data_toolkit,
                 )
 
+                if data_manifest.status == DataManifestStatus.READY:
+                    framing_path = artifacts_dir / "01_problem_spec.json"
+                    problem_spec, data_manifest, framing_path, manifest_path = (
+                        self._apply_gate_25_alignment(
+                            ctx=ctx,
+                            workspace_dir=workspace_dir,
+                            problem_spec=problem_spec,
+                            data_manifest=data_manifest,
+                            framing_path=framing_path,
+                            manifest_path=manifest_path,
+                            dnr_entry=dnr_entry,
+                        )
+                    )
+                    checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
+
                 if data_manifest.status == DataManifestStatus.WAITING_HUMAN_INPUT:
                     checkpoint.status = RunStatus.WAITING_HUMAN_INPUT
                     checkpoint.current_phase = PipelinePhase.DATA_SCOUT
@@ -1673,6 +1688,7 @@ class ForgeEngine:
         *,
         run_dir: Path,
         delete_private_repo: bool = False,
+        send_telegram_confirmation: bool = False,
     ) -> RunCheckpoint:
         """Mark a run as DISCARDED without exposing any private repository or preview publicly."""
         checkpoint_path = run_dir / "checkpoint.json"
@@ -1723,6 +1739,13 @@ class ForgeEngine:
         checkpoint.status = RunStatus.DISCARDED
         checkpoint.pending_human_prompt = None
         checkpoint.save_atomic(checkpoint_path)
+        if send_telegram_confirmation:
+            self._maybe_notify_telegram(
+                "🗑️ <b>Corrida descartada</b>\n\n"
+                f"• <b>Run ID:</b> <code>{html.escape(checkpoint.run_id)}</code>\n"
+                f"• <b>Proyecto:</b> <code>{html.escape(checkpoint.project_slug or 'N/A')}</code>\n"
+                "Nada fue expuesto públicamente en GitHub ni en DNR."
+            )
         return checkpoint
 
     def audit_ci_for_run(

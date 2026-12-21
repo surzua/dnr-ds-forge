@@ -104,6 +104,7 @@ jobs:
           GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
           OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
           CEREBRAS_API_KEYS: ${{ secrets.CEREBRAS_API_KEYS }}
+          MISTRAL_API_KEYS: ${{ secrets.MISTRAL_API_KEYS }}
           DNR_GITHUB_REPO: ${{ vars.DNR_GITHUB_REPO || 'surzua/DNR' }}
           GITHUB_OWNER: ${{ vars.FORGE_GH_OWNER || 'surzua' }}
           GITHUB_PAT: ${{ secrets.FORGE_GH_PAT }}
@@ -161,6 +162,11 @@ jobs:
               ;;
             approve)
               CMD=(ds-forge approve)
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                CMD+=(--no-notify)
+              else
+                CMD+=(--notify)
+              fi
               if [ -n "$INPUT_RUN_ID" ]; then
                 CMD+=("$INPUT_RUN_ID")
               fi
@@ -168,6 +174,9 @@ jobs:
               ;;
             status)
               CMD=(ds-forge status)
+              if [ "$INPUT_DRY_RUN" != "true" ]; then
+                CMD+=(--notify)
+              fi
               if [ -n "$INPUT_RUN_ID" ]; then
                 CMD+=("$INPUT_RUN_ID")
               fi
@@ -175,6 +184,11 @@ jobs:
               ;;
             skip)
               CMD=(ds-forge skip)
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                CMD+=(--no-notify)
+              else
+                CMD+=(--notify)
+              fi
               if [ -n "$INPUT_RUN_ID" ]; then
                 CMD+=("$INPUT_RUN_ID")
               fi
@@ -182,6 +196,9 @@ jobs:
               ;;
             discard)
               CMD=(ds-forge discard)
+              if [ "$INPUT_DRY_RUN" != "true" ]; then
+                CMD+=(--notify)
+              fi
               if [ -n "$INPUT_RUN_ID" ]; then
                 CMD+=("$INPUT_RUN_ID")
               fi
@@ -193,6 +210,14 @@ jobs:
                 exit 2
               fi
               CMD=(ds-forge revise --instruction "$INPUT_REVISE")
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                CMD+=(--dry-run --no-notify)
+              else
+                CMD+=(--publish --notify)
+              fi
+              if [ -n "$INPUT_PLATFORM" ] && [ "$INPUT_PLATFORM" != "auto" ]; then
+                CMD+=(--platform "$INPUT_PLATFORM")
+              fi
               if [ -n "$INPUT_RUN_ID" ]; then
                 CMD+=("$INPUT_RUN_ID")
               fi
@@ -203,6 +228,10 @@ jobs:
               exit 2
               ;;
           esac
+
+      - name: Ensure cacheable forge state directories exist
+        if: always()
+        run: mkdir -p runs state ~/.cache/uv
 
       - name: Upload run artifacts and checkpoints
         if: always()

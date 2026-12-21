@@ -17,7 +17,11 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     TriagedCandidate,
     WeeklyTriageArtifact,
 )
-from dnr_ds_forge.tools.http_data_inspector import DataDownloadError, validate_public_url
+from dnr_ds_forge.tools.http_data_inspector import (
+    DataDownloadError,
+    extract_http_urls,
+    validate_public_url,
+)
 
 
 def probe_candidate_sources(
@@ -30,44 +34,59 @@ def probe_candidate_sources(
     """Lightweight HTTP HEAD/GET pre-probe of candidate `verification_url`s for Agent 0 triage."""
     results: dict[str, list[dict[str, Any]]] = {}
     owns_client = http_client is None
+
+    def _validate_redirect_hook(request: httpx.Request) -> None:
+        validate_public_url(str(request.url), resolve_dns=True)
+
     client = http_client or httpx.Client(
         timeout=timeout_seconds,
         follow_redirects=True,
         headers={"User-Agent": "dnr-ds-forge/0.1 (Triage Pre-Probe)"},
+        event_hooks={"request": [_validate_redirect_hook]},
     )
     try:
         for entry in candidates:
             probes: list[dict[str, Any]] = []
             probed_urls: set[str] = set()
             for ds in entry.data_sources:
-                url = (ds.verification_url or ds.potential_url_or_query or "").strip()
-                if not url.startswith(("http://", "https://")) or url in probed_urls:
-                    continue
-                probed_urls.add(url)
-                try:
-                    validate_public_url(url, resolve_dns=(http_client is None))
-                    resp = client.head(url)
-                    if resp.status_code in {405, 501}:
-                        resp = client.get(url, headers={"Range": "bytes=0-1023"})
-                    probes.append(
-                        {
-                            "source": ds.name,
-                            "url": url,
-                            "http_status": resp.status_code,
-                            "content_type": (resp.headers.get("content-type") or "").split(";")[0].strip(),
-                            "reachable": 200 <= resp.status_code < 400,
-                        }
-                    )
-                except (httpx.HTTPError, DataDownloadError) as exc:
-                    probes.append(
-                        {
-                            "source": ds.name,
-                            "url": url,
-                            "http_status": None,
-                            "reachable": False,
-                            "error": str(exc)[:120],
-                        }
-                    )
+                raw_candidates = [ds.verification_url, ds.potential_url_or_query]
+                extracted_urls: list[str] = []
+                for raw in raw_candidates:
+                    extracted_urls.extend(extract_http_urls(raw))
+                if not extracted_urls:
+                    raw_fallback = (ds.verification_url or ds.potential_url_or_query or "").strip()
+                    if raw_fallback.startswith(("http://", "https://")):
+                        extracted_urls = [raw_fallback]
+                for url in extracted_urls:
+                    if url in probed_urls:
+                        continue
+                    probed_urls.add(url)
+                    try:
+                        validate_public_url(url, resolve_dns=(http_client is None))
+                        resp = client.head(url)
+                        if resp.status_code in {405, 501}:
+                            resp = client.get(url, headers={"Range": "bytes=0-1023"})
+                        probes.append(
+                            {
+                                "source": ds.name,
+                                "url": url,
+                                "http_status": resp.status_code,
+                                "content_type": (resp.headers.get("content-type") or "").split(";")[0].strip(),
+                                "reachable": 200 <= resp.status_code < 400,
+                            }
+                        )
+                    except (httpx.HTTPError, httpx.InvalidURL, DataDownloadError, ValueError) as exc:
+                        probes.append(
+                            {
+                                "source": ds.name,
+                                "url": url,
+                                "http_status": None,
+                                "reachable": False,
+                                "error": str(exc)[:120],
+                            }
+                        )
+                    if len(probes) >= max_urls_per_candidate:
+                        break
                 if len(probes) >= max_urls_per_candidate:
                     break
             if probes:
