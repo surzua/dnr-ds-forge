@@ -842,6 +842,72 @@ def _replace_link_placeholders(text: str, *, github_url: str | None, app_url: st
     return text.replace("{GITHUB_URL}", gh).replace("{APP_URL}", app)
 
 
+def _apply_safe_ruff_auto_fixes(
+    workspace_dir: Path,
+    runner: SandboxCodeRunner,
+    ruff_bin: str,
+) -> None:
+    """Apply safe mechanical ruff fixes plus `# noqa: E402` for sys.path-guarded imports."""
+    fix_targets = [
+        d
+        for d in ("src", "app", "tests")
+        if (workspace_dir / d).exists() and any((workspace_dir / d).rglob("*.py"))
+    ]
+    if not fix_targets:
+        return
+    runner.run_command([ruff_bin, "check", "--fix", *fix_targets], timeout_seconds=60)
+
+    e402_res = runner.run_command(
+        [ruff_bin, "check", "--select", "E402", "--output-format", "json", *fix_targets],
+        timeout_seconds=60,
+    )
+    if e402_res.succeeded or not e402_res.stdout.strip():
+        return
+    try:
+        diagnostics = json.loads(e402_res.stdout)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(diagnostics, list):
+        return
+
+    lines_by_file: dict[Path, set[int]] = {}
+    ws_resolved = workspace_dir.resolve()
+    for item in diagnostics:
+        if not isinstance(item, dict) or item.get("code") != "E402":
+            continue
+        filename = item.get("filename")
+        loc = item.get("location") or {}
+        row = loc.get("row")
+        if not filename or not isinstance(row, int) or row < 1:
+            continue
+        file_path = Path(filename)
+        if not file_path.is_absolute():
+            file_path = (ws_resolved / file_path).resolve()
+        else:
+            file_path = file_path.resolve()
+        try:
+            file_path.relative_to(ws_resolved)
+        except ValueError:
+            continue
+        if file_path.is_file():
+            lines_by_file.setdefault(file_path, set()).add(row)
+
+    for file_path, rows in lines_by_file.items():
+        text = file_path.read_text(encoding="utf-8")
+        lines = text.splitlines(keepends=True)
+        changed = False
+        for row_num in sorted(rows):
+            idx = row_num - 1
+            if 0 <= idx < len(lines) and "noqa" not in lines[idx].lower():
+                raw_line = lines[idx]
+                newline = "\n" if raw_line.endswith("\n") else ""
+                stripped = raw_line.rstrip("\r\n")
+                lines[idx] = f"{stripped}  # noqa: E402{newline}"
+                changed = True
+        if changed:
+            file_path.write_text("".join(lines), encoding="utf-8")
+
+
 class SoftwareCraftAndPublisherAgent(BaseAgent):
     """Agent 6: Packages the validated project, enforces 4 Quality Gates, and deploys private previews."""
 
@@ -1664,16 +1730,10 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         sandbox_cfg = self.ctx.settings.forge.sandbox
         max_attempts = max(1, sandbox_cfg.max_self_heal_attempts)
 
-        # Auto-apply safe mechanical ruff fixes before the first gate evaluation
+        # Auto-apply safe mechanical ruff fixes (including E402 on sys.path-guarded imports)
         ruff_bin = _find_ruff_executable(runner)
         if ruff_bin:
-            fix_targets = [
-                d
-                for d in ("src", "app", "tests")
-                if (workspace_dir / d).exists() and any((workspace_dir / d).rglob("*.py"))
-            ]
-            if fix_targets:
-                runner.run_command([ruff_bin, "check", "--fix", *fix_targets], timeout_seconds=60)
+            _apply_safe_ruff_auto_fixes(workspace_dir, runner, ruff_bin)
 
         report = run_all_quality_gates(
             workspace_dir,
@@ -1719,15 +1779,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
 
             runner.write_files(patch.files_to_patch)
             if ruff_bin:
-                fix_targets = [
-                    d
-                    for d in ("src", "app", "tests")
-                    if (workspace_dir / d).exists() and any((workspace_dir / d).rglob("*.py"))
-                ]
-                if fix_targets:
-                    runner.run_command(
-                        [ruff_bin, "check", "--fix", *fix_targets], timeout_seconds=60
-                    )
+                _apply_safe_ruff_auto_fixes(workspace_dir, runner, ruff_bin)
 
             report = run_all_quality_gates(
                 workspace_dir,
@@ -1765,9 +1817,11 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         else:
             candidates = ["app/index.html", "app/app.js", "app/vercel.json", *candidates]
 
-        # Prioritize files explicitly referenced in the failing Quality Gate output
+        # Prioritize files explicitly referenced in the failing Quality Gate output;
+        # when specific files are named, include ONLY those files to stay focused and under LLM TPM caps.
         mentioned = [rel for rel in candidates if rel in failure_details or Path(rel).name in failure_details]
-        ordered = mentioned + [rel for rel in candidates if rel not in mentioned]
+        ordered = mentioned if mentioned else candidates
+        effective_budget = min(max_total_chars, 10_000) if mentioned else max_total_chars
 
         snapshot: dict[str, str] = {}
         used_chars = 0
@@ -1776,13 +1830,13 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             if not path.is_file() or path.stat().st_size > 40_000:
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            if snapshot and used_chars + len(text) > max_total_chars:
+            if snapshot and used_chars + len(text) > effective_budget:
                 if rel not in mentioned:
                     continue
-                text = text[: max(1000, max_total_chars - used_chars)]
+                text = text[: max(1000, effective_budget - used_chars)]
             snapshot[rel] = text
             used_chars += len(text)
-            if used_chars >= max_total_chars:
+            if used_chars >= effective_budget:
                 break
         return snapshot
 

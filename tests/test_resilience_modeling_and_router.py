@@ -402,3 +402,44 @@ def test_router_circuit_breaks_provider_outage_and_scopes_groq_model_429(tmp_pat
     assert resp.model == "llama-3.3-70b-versatile"
     assert router.health_tracker.is_model_available("groq", "openai/gpt-oss-120b") is False
     assert router.health_tracker.is_key_available("groq", 0) is True
+
+
+def test_safe_ruff_auto_fix_resolves_e402_sys_path_imports(tmp_path: Path) -> None:
+    """Reproduces run 50784524880: E402 from sys.path.insert + import in tests/test_data_schema.py is auto-fixed cleanly."""
+    from dnr_ds_forge.agents.craft_publisher import _apply_safe_ruff_auto_fixes
+    from dnr_ds_forge.sandbox.quality_gates import _find_ruff_executable, run_gate_ruff
+
+    ws = tmp_path / "ws_e402"
+    (ws / "src" / "data").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / "pyproject.toml").write_text(
+        '[tool.ruff]\ntarget-version = "py311"\n[tool.ruff.lint]\nselect = ["E", "F", "I", "UP", "B"]\n',
+        encoding="utf-8",
+    )
+    (ws / "src" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "src" / "data" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "src" / "data" / "clean.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (ws / "tests" / "test_data_schema.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(PROJECT_ROOT / 'src'))\n"
+        "import data.clean as clean\n\n\n"
+        "def test_ok() -> None:\n"
+        "    assert clean.VALUE == 1\n",
+        encoding="utf-8",
+    )
+
+    runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
+    ruff_bin = _find_ruff_executable(runner)
+    assert ruff_bin is not None
+
+    before = run_gate_ruff(ws, code_runner=runner)
+    assert before.passed is False
+    assert "E402" in before.details
+
+    _apply_safe_ruff_auto_fixes(ws, runner, ruff_bin)
+    after = run_gate_ruff(ws, code_runner=runner)
+    assert after.passed is True, after.details
+    assert "# noqa: E402" in (ws / "tests" / "test_data_schema.py").read_text(encoding="utf-8")
+

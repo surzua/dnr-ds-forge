@@ -57,7 +57,7 @@ GUARDARRAÍLES INQUEBRANTABLES:
      5. Reglas de dominio / rangos válidos reales sin valores infinitos (`np.isinf`).
 5. **RUTAS DE PROYECTO (CRÍTICO — NO CONFUNDIR `parents[2]` vs `parents[1]`):**
    - Dentro de `src/data/clean.py` (2 subniveles bajo la raíz): usa `PROJECT_ROOT = Path(__file__).resolve().parents[2]`.
-   - Dentro de `tests/test_data_schema.py` (1 subnivel bajo la raíz): usa SIEMPRE `PROJECT_ROOT = Path(__file__).resolve().parents[1]` (NUNCA `parents[2]`).
+   - Dentro de `tests/test_data_schema.py` (1 subnivel bajo la raíz): usa SIEMPRE `PROJECT_ROOT = Path(__file__).resolve().parents[1]` (NUNCA `parents[2]`). Coloca TODOS los `import` arriba del archivo (`from src.data import clean`) sin manipular `sys.path` antes de importar (evita `ruff` `E402`).
 6. Usa únicamente paquetes estándar + `pandas`, `numpy`, `openpyxl`, `httpx`, `pytest`. Mantén el código conciso (<140 líneas por archivo), compatible con Python 3.11 y limpio ante `ruff`.
 """
 
