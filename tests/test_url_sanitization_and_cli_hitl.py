@@ -202,3 +202,145 @@ def test_cli_exposes_all_github_actions_workflow_commands() -> None:
     for subcmd in sorted(invoked_cmds):
         res = runner.invoke(app, [subcmd, "--help"])
         assert res.exit_code == 0, f"Workflow subcommand `ds-forge {subcmd}` missing from CLI!"
+
+
+def test_router_recovers_from_schema_echo_preserving_original_prompt_and_cooldowns(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from pydantic import BaseModel
+
+    from dnr_ds_forge.config import (
+        CapabilityTier,
+        ForgeSettings,
+        ForgeYamlConfig,
+        ProvidersCatalog,
+        ProviderSpec,
+    )
+    from dnr_ds_forge.llm.discovery import ProviderDiscoveryResult
+    from dnr_ds_forge.llm.providers import (
+        LLMModelUnavailableError,
+        LLMProviderError,
+        LLMResponse,
+        OpenAICompatibleProviderClient,
+    )
+    from dnr_ds_forge.llm.router import (
+        FreeLLMRouter,
+        _looks_like_echoed_schema,
+        _provider_error_cooldown_seconds,
+    )
+
+    class _DemoSpec(BaseModel):
+        dnr_id: str
+        title: str
+        executive_question: str
+
+    # 1. Schema echo detector catches echoed schema dicts
+    schema_dict = _DemoSpec.model_json_schema()
+    assert _looks_like_echoed_schema(schema_dict, _DemoSpec) is True
+    assert (
+        _looks_like_echoed_schema(
+            {"dnr_id": "2026-12-20-001", "title": "Retención SII", "executive_question": "¿Cómo impacta?"},
+            _DemoSpec,
+        )
+        is False
+    )
+
+    # 2. NVIDIA 400 DEGRADED function raises LLMModelUnavailableError (long cooldown)
+    resp_degraded = httpx.Response(
+        400,
+        json={"status": 400, "detail": "Function id 'abc': DEGRADED function cannot be invoked"},
+    )
+    with pytest.raises(LLMModelUnavailableError):
+        OpenAICompatibleProviderClient._raise_for_status(
+            resp_degraded, "nvidia", "nvidia/nemotron-3-ultra-550b-a55b"
+        )
+
+    # 3. 503/504/timeout get 300s cooldown instead of 45s thrashing
+    assert _provider_error_cooldown_seconds(LLMProviderError("503 UNAVAILABLE", status_code=503)) == 300
+    assert _provider_error_cooldown_seconds(LLMProviderError("Request timed out after 40s")) == 300
+    assert _provider_error_cooldown_seconds(LLMProviderError("empty content", status_code=200)) == 60
+
+    # 4. complete_structured detects schema echo, cools down bad model, and re-prompts with original user_prompt
+    catalog = ProvidersCatalog(
+        providers={
+            "nvidia": ProviderSpec(
+                name="nvidia",
+                kind="openai_compatible",
+                base_url="https://integrate.api.nvidia.com/v1",
+                env_keys=["NVIDIA_API_KEYS"],
+            ),
+            "groq": ProviderSpec(
+                name="groq",
+                kind="openai_compatible",
+                base_url="https://api.groq.com/openai/v1",
+                env_keys=["GROQ_API_KEYS"],
+            ),
+        },
+        tier_provider_order={"reasoning": ["nvidia", "groq"]},
+    )
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        forge=ForgeYamlConfig(),
+        providers_catalog=catalog,
+        provider_api_keys={"nvidia": ["nv-key"], "groq": ["gq-key"]},
+    )
+
+    seen_prompts: list[tuple[str, str]] = []
+
+    class _FakeOpenAI(OpenAICompatibleProviderClient):
+        def generate(self, *, spec, model, user_prompt, **kwargs):  # type: ignore[override]
+            seen_prompts.append((spec.name, user_prompt))
+            if spec.name == "nvidia":
+                # Echo the schema just like run 50778184559!
+                return LLMResponse(
+                    provider="nvidia",
+                    model=model,
+                    content=json.dumps(_DemoSpec.model_json_schema()),
+                )
+            return LLMResponse(
+                provider="groq",
+                model=model,
+                content=json.dumps(
+                    {
+                        "dnr_id": "2026-12-20-001",
+                        "title": "Impacto Retención SII Honorarios 2027",
+                        "executive_question": "¿Cómo evoluciona el ingreso neto real de independientes en Chile?",
+                    }
+                ),
+            )
+
+    router = FreeLLMRouter(settings, openai_client=_FakeOpenAI())
+    router._discovered = {
+        "nvidia": ProviderDiscoveryResult(
+            provider="nvidia",
+            configured_keys=1,
+            active_models=["nvidia/bad-echo-model"],
+            ranked_by_tier={"reasoning": ["nvidia/bad-echo-model"]},
+        ),
+        "groq": ProviderDiscoveryResult(
+            provider="groq",
+            configured_keys=1,
+            active_models=["openai/gpt-oss-120b"],
+            ranked_by_tier={"reasoning": ["openai/gpt-oss-120b"]},
+        ),
+    }
+
+    original_prompt = "Formula el proyecto para Calculadora de Retención SII Honorarios 2027 en Chile."
+    parsed, resp = router.complete_structured(
+        tier=CapabilityTier.REASONING,
+        system_prompt="Eres un Principal Data Scientist en Chile.",
+        user_prompt=original_prompt,
+        response_model=_DemoSpec,
+        phase="framing",
+    )
+    assert resp.provider == "groq"
+    assert parsed.dnr_id == "2026-12-20-001"
+    assert "Retención SII" in parsed.title
+    # Crucially: the retry prompt MUST still contain the original task prompt!
+    assert len(seen_prompts) == 2
+    assert seen_prompts[1][0] == "groq"
+    assert original_prompt in seen_prompts[1][1]
+    assert not router.health_tracker.is_model_available("nvidia", "nvidia/bad-echo-model")
+

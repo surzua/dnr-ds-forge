@@ -118,6 +118,7 @@ class GoogleGenAIProviderClient:
             "system_instruction": system_prompt,
             "temperature": temperature,
             "max_output_tokens": max_tokens,
+            "automatic_function_calling": genai_types.AutomaticFunctionCallingConfig(disable=True),
         }
         if json_mode:
             config_kwargs["response_mime_type"] = "application/json"
@@ -344,4 +345,17 @@ class OpenAICompatibleProviderClient:
             raise LLMAuthError(msg, status_code=code)
         if code == 404:
             raise LLMModelUnavailableError(msg, status_code=404)
+        detail_lower = detail.lower()
+        if code == 400 and any(
+            marker in detail_lower
+            for marker in (
+                "degraded",
+                "cannot be invoked",
+                "decommissioned",
+                "model_not_found",
+                "does not exist",
+                "not a valid model",
+            )
+        ):
+            raise LLMModelUnavailableError(msg, status_code=400)
         raise LLMProviderError(msg, status_code=code)

@@ -123,6 +123,7 @@ CRITERIOS DE EVALUACIÓN (escala 0.0 a 10.0 cada uno):
 REGLAS ESTRICTAS:
 - Evalúa TODOS los candidatos proporcionados usando ÚNICAMENTE sus `id` exactos en `dnr_id`. Nunca inventes un `dnr_id`.
 - `selected_primary_dnr_id` debe ser el `dnr_id` de un candidato con `is_pure_rule_calculator = false` y el mayor `composite_score`.
+- Si un tema nace en DNR como "calculadora" o "verificador" (ej. subsidio eléctrico, bono laboral/cesantía, retención de honorarios), evalúa honestamente si puede elevarse a un estudio empírico de Data Science respaldado por datos abiertos reales disponibles en nuestros conectores (`datos.gob.cl`, `mindicador.cl` — UF/IPC/UTM/IMACEC/TPM/tasa_desempleo, `Open-Meteo ERA5 Chile`, `SINCA MMA`, `World Bank`, `OWID`). Si SÍ tiene un ángulo empírico sólido, marca `is_pure_rule_calculator = false` para permitir tanto un candidato principal fuerte como al menos 1-2 fallbacks viables en caso de que la primera fuente no sea descargable.
 - Propón un `proposed_ds_angle` concreto de Data Science (1-2 frases concisas, no una calculadora trivial) y lista posibles fuentes abiertas concretas en `candidate_open_data_sources`.
 - Mantén `rationale`, `risks` y `editorial_summary` concisos (1-2 frases cada uno) y en español claro y directo para que la respuesta JSON completa nunca se trunque.
 """

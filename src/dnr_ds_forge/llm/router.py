@@ -32,6 +32,34 @@ THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", flags=re.DOTALL | re.IG
 FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE)
 
 
+def _looks_like_echoed_schema(parsed: Any, response_model: type[BaseModel]) -> bool:
+    """Detect when a weak/confused LLM echoed back the JSON Schema instead of a data instance."""
+    if not isinstance(parsed, dict) or not parsed:
+        return False
+    schema_meta_keys = {"$defs", "properties", "required", "$schema"}
+    has_schema_markers = bool(schema_meta_keys.intersection(parsed.keys())) or (
+        parsed.get("type") == "object" and "title" in parsed and "properties" in parsed
+    )
+    if not has_schema_markers:
+        return False
+    model_fields = set(response_model.model_fields.keys())
+    # Exclude coincidental overlap on "title" / "type" which are also common schema keywords
+    distinctive_fields = model_fields - {"title", "type", "description", "properties", "required"}
+    matched_distinctive = distinctive_fields.intersection(parsed.keys())
+    return len(matched_distinctive) == 0
+
+
+def _provider_error_cooldown_seconds(exc: LLMProviderError) -> int:
+    """Choose cooldown duration based on failure class (longer for 503/504/timeout outages)."""
+    msg_lower = str(exc).lower()
+    if exc.status_code in {502, 503, 504} or any(
+        tok in msg_lower
+        for tok in ("503", "504", "unavailable", "deadline_exceeded", "timed out", "overloaded")
+    ):
+        return 300
+    return 60
+
+
 class AllProvidersFailedError(RuntimeError):
     """Raised when every configured provider/key/model in the pool failed."""
 
@@ -237,13 +265,21 @@ class FreeLLMRouter:
                     logger.warning("Model unavailable %s/%s; skipping model.", provider_name, model)
                     break
                 except LLMProviderError as exc:
-                    # Scope transient 503/empty-content/timeout failures to this model so sibling
-                    # healthy models on the same provider can still be tried immediately.
+                    # Scope transient 503/504/empty-content/timeout failures to this model so sibling
+                    # healthy models on the same provider can still be tried immediately, while
+                    # avoiding slamming 503/504 outages every 45s within the same run.
+                    cooldown = _provider_error_cooldown_seconds(exc)
                     self.health_tracker.mark_model_unavailable(
-                        provider_name, model, cooldown_seconds=45
+                        provider_name, model, cooldown_seconds=cooldown
                     )
                     attempts.append(f"{provider_name}[k{key_index}]/{model}: {exc}")
-                    logger.warning("Provider error on %s/%s: %s", provider_name, model, exc)
+                    logger.warning(
+                        "Provider error on %s/%s (cooldown=%ds): %s",
+                        provider_name,
+                        model,
+                        cooldown,
+                        exc,
+                    )
                     break
 
         raise AllProvidersFailedError(
@@ -269,7 +305,8 @@ class FreeLLMRouter:
         enriched_system = (
             f"{system_prompt}\n\n"
             "CRITICAL OUTPUT REQUIREMENT:\n"
-            "Respond ONLY with a single valid JSON object strictly matching the JSON Schema below.\n"
+            "Respond ONLY with a single valid JSON DATA INSTANCE matching the JSON Schema below.\n"
+            "Do NOT echo, copy, or return the JSON Schema definition itself (`$defs`, `properties`, `type: object`).\n"
             "Do NOT wrap the response in prose. Ensure all required fields and types match exactly.\n"
             f"JSON Schema:\n{schema_json}"
         )
@@ -290,6 +327,7 @@ class FreeLLMRouter:
         last_error = ""
 
         for attempt in range(max_repairs + 1):
+            parsed_json: Any = None
             try:
                 parsed_json = extract_json_payload(last_raw)
                 validated = response_model.model_validate(parsed_json)
@@ -298,28 +336,68 @@ class FreeLLMRouter:
                 last_error = str(exc)
                 if attempt >= max_repairs:
                     break
+                schema_echoed = _looks_like_echoed_schema(parsed_json, response_model)
                 logger.warning(
-                    "Structured output validation failed (attempt %d/%d) for %s: %s",
+                    "Structured output validation failed (attempt %d/%d, schema_echo=%s) for %s via %s/%s: %s",
                     attempt + 1,
                     max_repairs,
+                    schema_echoed,
                     response_model.__name__,
+                    response.provider,
+                    response.model,
                     last_error[:300],
                 )
+
+                if schema_echoed:
+                    # Cool down the schema-echoing model and re-run from the ORIGINAL task prompts
+                    # so a different model generates real domain content instead of hallucinating from an empty schema.
+                    self.health_tracker.mark_model_unavailable(
+                        response.provider, response.model, cooldown_seconds=600
+                    )
+                    retry_user_prompt = (
+                        f"{user_prompt}\n\n"
+                        "CRITICAL CORRECTION: A previous attempt erroneously returned the JSON Schema "
+                        "(`$defs`/`properties`) instead of a populated JSON instance. "
+                        "Generate a REAL JSON object populated with concrete values for the task above."
+                    )
+                    response = self.complete_text(
+                        tier=tier,
+                        system_prompt=enriched_system,
+                        user_prompt=retry_user_prompt,
+                        phase=phase,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=True,
+                        image_paths=image_paths,
+                        count_toward_phase_limit=False,
+                    )
+                    last_raw = response.content
+                    continue
+
+                if attempt >= 1:
+                    # Rotate away if the same model keeps failing validation
+                    self.health_tracker.mark_model_unavailable(
+                        response.provider, response.model, cooldown_seconds=180
+                    )
+
                 repair_prompt = (
                     "The previous JSON response failed schema validation or was truncated.\n"
                     f"Validation Error:\n{last_error}\n\n"
+                    f"Original Task Context (MUST preserve this exact topic, domain, and language):\n"
+                    f"{user_prompt[:8000]}\n\n"
                     f"Target JSON Schema:\n{schema_json}\n\n"
-                    f"Broken Output:\n{last_raw[:16000]}\n\n"
-                    "Return ONLY the corrected, valid JSON object matching the schema. "
-                    "Preserve all real content verbatim and NEVER insert placeholder text like 'Example ...'."
+                    f"Broken Output:\n{last_raw[:12000]}\n\n"
+                    "Return ONLY the corrected, valid JSON DATA INSTANCE matching the schema for the Original Task Context above. "
+                    "Preserve all real content verbatim, keep the requested language, and NEVER invent unrelated topics or placeholder text."
                 )
                 # Repair in the SAME capability tier so CODING/REASONING outputs aren't degraded by tiny 8B models,
                 # and don't consume the phase's call budget with JSON repair retries.
                 response = self.complete_text(
                     tier=tier,
                     system_prompt=(
-                        "You are a strict JSON schema repair engine. Output ONLY valid JSON "
-                        "matching the target schema without any markdown or explanations."
+                        "You are a strict JSON schema repair engine. Output ONLY a valid JSON DATA INSTANCE "
+                        "(never the JSON Schema itself) matching the target schema and grounded strictly in "
+                        "the Original Task Context, without any markdown or explanations."
                     ),
                     user_prompt=repair_prompt,
                     phase=phase,

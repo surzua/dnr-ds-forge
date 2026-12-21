@@ -254,15 +254,27 @@ jobs:
         run: |
           if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
             python3 -c '
-          import html, json, os, urllib.request
+          import glob, html, json, os, urllib.request
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
           chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
           run_url = os.environ.get("RUN_URL", "")
           action_name = html.escape(os.environ.get("ACTION_NAME", "run"))
+          last_err = ""
+          checkpoints = sorted(glob.glob("runs/*/checkpoint.json"), key=os.path.getmtime, reverse=True)
+          if checkpoints:
+              try:
+                  cp = json.loads(open(checkpoints[0], encoding="utf-8").read())
+                  err = str(cp.get("last_error") or "").strip()
+                  phase = str(cp.get("current_phase") or "").strip()
+                  if err:
+                      last_err = f"\n<b>Fase:</b> <code>{html.escape(phase)}</code>\n<b>Detalle:</b> <code>{html.escape(err[:350])}</code>\n"
+              except Exception:
+                  pass
           if token and chat_id:
               msg = (
                   f"🚨 <b>dnr-ds-forge Error en GitHub Actions</b>\n\n"
-                  f"La acción <code>{action_name}</code> falló durante su ejecución.\n"
+                  f"La acción <code>{action_name}</code> falló durante su ejecución."
+                  f"{last_err}\n"
                   f"👉 <a href=\"{html.escape(run_url)}\">Ver registro en GitHub Actions</a>"
               )
               payload = json.dumps({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode("utf-8")
