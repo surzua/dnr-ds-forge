@@ -23,6 +23,10 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     ProblemSpecArtifact,
     VerifiedDataFile,
 )
+from dnr_ds_forge.tools.http_data_inspector import (
+    detect_csv_header_row,
+    sniff_csv_delimiter,
+)
 
 CHILE_SCOPE_RE = re.compile(
     r"\b(?:chile|chilen[oa]s?|comuna[ls]?|regi[oó]n(?:es|al)?|santiago|valpara[ií]so|"
@@ -245,21 +249,19 @@ def _scan_csv_coverage(
     except OSError:
         return (0, None, 0)
 
-    sample = raw_text[:4096]
-    delimiter = ","
-    try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
-        delimiter = dialect.delimiter
-    except csv.Error:
-        first_line = sample.splitlines()[0] if sample.splitlines() else ""
-        if first_line.count(";") > first_line.count(","):
-            delimiter = ";"
-
-    reader = csv.DictReader(raw_text.splitlines(), delimiter=delimiter)
-    if not reader.fieldnames:
+    sample = raw_text[:16384]
+    delimiter = "\t" if file_path.suffix.lower() == ".tsv" else sniff_csv_delimiter(sample)
+    all_rows = list(csv.reader(raw_text.splitlines(), delimiter=delimiter))
+    if not all_rows:
+        return (0, None, 0)
+    header_idx = detect_csv_header_row(all_rows)
+    if header_idx >= len(all_rows):
+        return (0, None, 0)
+    headers = [c.strip().lstrip("\ufeff") or f"col_{i}" for i, c in enumerate(all_rows[header_idx])]
+    if not headers:
         return (0, None, 0)
 
-    field_map = {f: _normalize_col(f) for f in reader.fieldnames if f}
+    field_map = {f: _normalize_col(f) for f in headers if f}
     entity_cols = [f for f, nf in field_map.items() if nf in {"entity", "country", "country_name", "pais"}]
     code_cols = [f for f, nf in field_map.items() if nf in {"code", "iso_code", "countryiso3code"}]
     year_cols = [f for f, nf in field_map.items() if any(tok in nf for tok in YEAR_OR_DATE_TOKENS)]
@@ -270,7 +272,10 @@ def _scan_csv_coverage(
     total_effective = 0
     latest_year: int | None = None
 
-    for row in reader:
+    for raw_row in all_rows[header_idx + 1 :]:
+        if not raw_row or not any(cell.strip() for cell in raw_row):
+            continue
+        row = {headers[i]: (raw_row[i] if i < len(raw_row) else "") for i in range(len(headers))}
         has_metric = True if not metric_cols else any(_is_non_empty_metric(row.get(c)) for c in metric_cols)
         if not has_metric:
             continue

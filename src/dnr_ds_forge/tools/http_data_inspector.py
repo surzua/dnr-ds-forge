@@ -220,6 +220,8 @@ class TabularInspection(BaseModel):
     file_format: str
     encoding: str = "utf-8"
     delimiter: str | None = None
+    header_row_index: int = Field(default=0, ge=0)
+    preamble_lines: list[str] = Field(default_factory=list)
     row_count: int = Field(ge=0)
     column_names: list[str] = Field(default_factory=list)
     sample_rows: list[dict[str, Any]] = Field(default_factory=list)
@@ -333,8 +335,13 @@ def detect_fake_html_or_waf(
 
 
 def sniff_csv_delimiter(sample_text: str) -> str:
-    """Detect CSV delimiter reliably across comma, semicolon (Chile/LatAm), tab, and pipe."""
-    lines = [line for line in sample_text.splitlines() if line.strip()][:20]
+    """Detect CSV delimiter reliably across comma, semicolon (Chile/LatAm), tab, and pipe.
+
+    Handles leading preamble/title lines that may have fewer (or zero) delimiters than
+    the actual tabular body by scoring each candidate delimiter against its modal
+    multi-column width across the sampled lines.
+    """
+    lines = [line for line in sample_text.splitlines() if line.strip()][:30]
     if not lines:
         return ","
 
@@ -344,18 +351,33 @@ def sniff_csv_delimiter(sample_text: str) -> str:
 
     for delim in candidates:
         counts: list[int] = []
+        populated_counts: list[int] = []
         for line in lines:
             try:
                 parsed = next(csv.reader([line], delimiter=delim))
                 counts.append(len(parsed))
+                populated_counts.append(sum(1 for cell in parsed if cell.strip()))
             except csv.Error:
                 counts.append(0)
-        if not counts or counts[0] <= 1:
+                populated_counts.append(0)
+        multi_col_counts = [c for c in counts if c > 1]
+        if not multi_col_counts:
             continue
-        header_cols = counts[0]
-        consistent = sum(1 for c in counts[1:] if c == header_cols)
-        consistency_ratio = consistent / max(len(counts) - 1, 1)
-        score = consistency_ratio * 100.0 + min(header_cols, 30) * 0.5
+        # Modal column width (>1), preferring higher frequency then wider tables
+        freq: dict[int, int] = {}
+        for c in multi_col_counts:
+            freq[c] = freq.get(c, 0) + 1
+        mode_cols, mode_hits = max(freq.items(), key=lambda kv: (kv[1], kv[0]))
+        if len(lines) >= 2 and mode_hits < 2:
+            continue
+        consistency_ratio = mode_hits / max(len(lines), 1)
+        populated_rows = sum(
+            1
+            for c, pop in zip(counts, populated_counts, strict=False)
+            if c == mode_cols and pop >= 2
+        )
+        populated_ratio = populated_rows / max(len(lines), 1)
+        score = consistency_ratio * 80.0 + populated_ratio * 30.0 + min(mode_cols, 30) * 0.5
         if score > best_score:
             best_score = score
             best_delim = delim
@@ -368,6 +390,45 @@ def sniff_csv_delimiter(sample_text: str) -> str:
         return dialect.delimiter
     except csv.Error:
         return ","
+
+
+def detect_csv_header_row(rows: list[list[str]], *, max_scan_rows: int = 25) -> int:
+    """Detect the 0-based row index of the real CSV header, skipping banner/title preambles.
+
+    Many Latin American / Chilean government CSV exports (e.g., datos.gob.cl / IPS / INE)
+    prepend 1-5 title/subtitle/unit rows like `BONO INVIERNO ;;;;;;;;`, `may-24;;;;;;;;`,
+    `(monto en miles de $);;;;;;;;` before the actual multi-column header row.
+    """
+    if not rows:
+        return 0
+    scan = rows[:max_scan_rows]
+    populated_widths = [
+        sum(1 for cell in row if cell.strip().lstrip("\ufeff"))
+        for row in scan
+    ]
+    max_populated = max(populated_widths, default=0)
+    if max_populated <= 1:
+        for idx, width in enumerate(populated_widths):
+            if width > 0:
+                return idx
+        return 0
+
+    # Determine typical table width from rows with >= 2 populated cells
+    multi_widths = [w for w in populated_widths if w >= 2]
+    freq: dict[int, int] = {}
+    for w in multi_widths:
+        freq[w] = freq.get(w, 0) + 1
+    target_width = max(freq.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    min_header_cells = max(2, (target_width * 3 + 4) // 5)
+
+    for idx, width in enumerate(populated_widths):
+        if width >= min_header_cells:
+            return idx
+
+    for idx, width in enumerate(populated_widths):
+        if width >= 2:
+            return idx
+    return 0
 
 
 def _extract_json_records(payload: Any) -> tuple[list[dict[str, Any]], list[str]]:
@@ -659,15 +720,20 @@ def inspect_tabular_file(
 
     # CSV / TSV / delimited text
     delimiter = "\t" if suffix == ".tsv" else sniff_csv_delimiter(text[:16384])
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    header: list[str] = []
+    all_rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    header_idx = detect_csv_header_row(all_rows)
+    preamble_lines: list[str] = []
+    for raw_pre in all_rows[:header_idx]:
+        non_empty = [cell.strip().lstrip("\ufeff") for cell in raw_pre if cell.strip().lstrip("\ufeff")]
+        if non_empty:
+            preamble_lines.append(" | ".join(non_empty))
+
+    header_raw = all_rows[header_idx] if header_idx < len(all_rows) else []
+    header = [col.strip().lstrip("\ufeff") or f"col_{i}" for i, col in enumerate(header_raw)]
     row_count = 0
     samples: list[dict[str, Any]] = []
-    for row in reader:
+    for row in all_rows[header_idx + 1 :]:
         if not row or not any(cell.strip() for cell in row):
-            continue
-        if not header:
-            header = [col.strip().lstrip("\ufeff") or f"col_{i}" for i, col in enumerate(row)]
             continue
         row_count += 1
         if len(samples) < max_sample_rows:
@@ -678,13 +744,22 @@ def inspect_tabular_file(
                 }
             )
 
+    warnings: list[str] = []
+    if header_idx > 0:
+        warnings.append(
+            f"Skipped {header_idx} preamble/title row(s) before CSV header (use skiprows={header_idx})."
+        )
+
     return TabularInspection(
         file_format="tsv" if delimiter == "\t" else "csv",
         encoding=encoding,
         delimiter=delimiter,
+        header_row_index=header_idx,
+        preamble_lines=preamble_lines[:10],
         row_count=row_count,
         column_names=header,
         sample_rows=samples,
+        warnings=warnings,
     )
 
 

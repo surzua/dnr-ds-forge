@@ -721,3 +721,342 @@ def test_telegram_gateway_retries_transient_transport_and_5xx_errors(tmp_path: P
             assert "***REDACTED***" in str(exc_info.value)
 
 
+def test_gate25_detects_comuna_grain_and_hygiene_blocks_chilean_total_footer(tmp_path: Path) -> None:
+    """Preamble-banner datos.gob.cl CSV must be recognized as COMUNA by Gate 2.5 and footer totals flagged."""
+    from datetime import UTC, datetime
+
+    from dnr_ds_forge.agents.data_alignment import evaluate_data_question_alignment
+    from dnr_ds_forge.agents.data_prep_eda import validate_clean_dataset_hygiene
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        DataAlignmentDecision,
+        DataGrain,
+        DataManifestArtifact,
+        DataManifestStatus,
+        VerifiedDataFile,
+    )
+    from dnr_ds_forge.tools.http_data_inspector import inspect_tabular_file
+
+    ws = tmp_path / "ws_bono"
+    raw_dir = ws / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    raw_csv = raw_dir / "ckan_bonos_bi_2024.csv"
+    raw_lines = [
+        "\ufeffBONO INVIERNO ;;;;;;;;",
+        "may-24;;;;;;;;",
+        "(monto en miles de $);;;;;;;;",
+        ";;;;;;;;",
+        "Región;Cód.Comuna;Glosa Comuna;N° Hombre;Monto (m$) Hombre;N°  Mujer;Monto (m$) Mujer;Total N°;Total Monto (m$)",
+    ]
+    for i in range(25):
+        raw_lines.append(
+            f"13;{13101 + i};COMUNA_{i};{100 + i};{7800 + i * 10};{120 + i};{9300 + i * 10};{220 + 2 * i};{17100 + i * 20}"
+        )
+    raw_csv.write_bytes("\r\n".join(raw_lines).encode("utf-8"))
+
+    insp = inspect_tabular_file(raw_csv)
+    assert insp.header_row_index == 4
+    assert "Glosa Comuna" in insp.column_names
+
+    spec = ProblemSpecArtifact(
+        dnr_id="2026-12-29-001",
+        project_slug="verificador-bono-marzo",
+        title="Brecha Comunal de Beneficiarios de Bonos Familiares en Chile",
+        executive_question="¿Cómo varía la cobertura comunal de bonos familiares en Chile?",
+        ds_task_family=DSTaskFamily.STATISTICAL_OR_ECONOMETRIC_INFERENCE,
+        target_audience="Ciudadanos y analistas de políticas públicas",
+        community_value_proposition="Análisis comunal verificable con datos IPS.",
+        hypotheses=[
+            HypothesisItem(
+                id="H1",
+                statement="La concentración de montos varía significativamente entre comunas.",
+                testable_signal="Dispersión comunal",
+                expected_direction="positiva",
+            ),
+            HypothesisItem(
+                id="H2",
+                statement="La proporción de beneficiarias mujeres supera a hombres en la mayoría de comunas.",
+                testable_signal="Ratio mujer/hombre",
+                expected_direction="positiva",
+            ),
+        ],
+        primary_ds_metric="R2",
+        baseline_definition=BaselineDefinition(
+            name="Promedio comunal",
+            description="Media histórica comunal como referencia sin regresores.",
+            why_honest_benchmark="Referencia ingenua verificable",
+        ),
+        business_or_citizen_metric="Cobertura por comuna",
+        recommended_split_strategy="grouped",
+        data_requirements=["Datos comunales IPS desde datos.gob.cl"],
+        candidate_data_queries=["bono invierno comuna"],
+        explicit_non_goals=["Sin datos sintéticos", "Sin inferencia individual por RUT"],
+        preferred_deployment_platform="hf_spaces",
+        deployment_rationale="Dashboard comunal interactivo",
+    )
+    manifest = DataManifestArtifact(
+        dnr_id="2026-12-29-001",
+        project_slug="verificador-bono-marzo",
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path="data/raw/ckan_bonos_bi_2024.csv",
+                source_name="datos_gob_cl: Bono Invierno BI-2024",
+                source_url="https://datos.gob.cl/dataset/bono/bi-2024.csv",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                content_type="text/csv",
+                sha256="a" * 64,
+                size_bytes=raw_csv.stat().st_size,
+                row_count=insp.row_count,
+                column_names=insp.column_names,
+                encoding=insp.encoding,
+            )
+        ],
+    )
+
+    alignment = evaluate_data_question_alignment(
+        workspace_dir=ws,
+        problem_spec=spec,
+        data_manifest=manifest,
+    )
+    assert alignment.detected_grain == DataGrain.COMUNA
+    assert alignment.decision == DataAlignmentDecision.ALIGNED
+    assert alignment.chile_row_count == 25
+
+    # Hygiene gate must catch Chilean total summary rows such as "Total Nacional Bono Invierno Mayo 2024"
+    dirty_csv = ws / "data" / "processed" / "dataset_clean.csv"
+    dirty_csv.parent.mkdir(parents=True, exist_ok=True)
+    dirty_rows = ["region,glosa_comuna,total_n,total_monto"]
+    for i in range(20):
+        dirty_rows.append(f"13,COMUNA_{i},{100 + i},{5000 + i * 10}")
+    dirty_rows.append("Total Nacional Bono Invierno Mayo 2024,,1763250,137501762")
+    dirty_csv.write_text("\n".join(dirty_rows) + "\n", encoding="utf-8")
+
+    ok, issues, _ = validate_clean_dataset_hygiene(dirty_csv)
+    assert ok is False
+    assert any("macro-aggregate" in issue.lower() for issue in issues)
+
+
+def test_data_prep_heal_receives_preamble_metadata_sample_rows_and_zero_row_hint(
+    tmp_path: Path,
+) -> None:
+    """When clean.py writes 0 rows, heal prompt must include header_row_index, sample_rows, and zero-row diagnostic."""
+    import hashlib
+    from datetime import UTC, datetime
+
+    from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        DataManifestArtifact,
+        DataManifestStatus,
+        VerifiedDataFile,
+    )
+
+    ws = tmp_path / "ws_zero_rows"
+    raw_dir = ws / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    raw_csv = raw_dir / "bono.csv"
+    raw_lines = [
+        "\ufeffBONO INVIERNO ;;;;",
+        "may-24;;;;",
+        ";;;;",
+        "Region;CodComuna;Comuna;TotalN;TotalMonto",
+    ]
+    for i in range(20):
+        raw_lines.append(
+            f"13;{13101 + i};COMUNA_{i};{1000 + i}.{i:03d};{5000 + (i % 7) * 310 + i * 17}"
+        )
+    raw_bytes = "\r\n".join(raw_lines).encode("utf-8")
+    raw_csv.write_bytes(raw_bytes)
+    raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    spec = ProblemSpecArtifact(
+        dnr_id="2026-12-29-001",
+        project_slug="bono-zero-heal",
+        title="Bono Comunal",
+        executive_question="¿Cómo varía el monto por comuna?",
+        ds_task_family=DSTaskFamily.STATISTICAL_OR_ECONOMETRIC_INFERENCE,
+        target_audience="Analistas",
+        community_value_proposition="Análisis comunal.",
+        hypotheses=[
+            HypothesisItem(
+                id="H1",
+                statement="Existe dispersión comunal relevante en beneficiarios.",
+                testable_signal="Varianza comunal",
+                expected_direction="positiva",
+            ),
+            HypothesisItem(
+                id="H2",
+                statement="El monto total escala linealmente con el total de beneficiarios.",
+                testable_signal="Correlación de Pearson",
+                expected_direction="positiva",
+            ),
+        ],
+        primary_ds_metric="R2",
+        baseline_definition=BaselineDefinition(
+            name="Promedio comunal",
+            description="Media observada comunal como referencia ingenua.",
+            why_honest_benchmark="Referencia base verificable",
+        ),
+        business_or_citizen_metric="Monto comunal",
+        recommended_split_strategy="grouped",
+        data_requirements=["bono.csv"],
+        candidate_data_queries=["bono"],
+        explicit_non_goals=["Sin datos sintéticos", "Sin inferencia individual"],
+        preferred_deployment_platform="hf_spaces",
+        deployment_rationale="Dashboard interactivo reproducible",
+    )
+    manifest = DataManifestArtifact(
+        dnr_id="2026-12-29-001",
+        project_slug="bono-zero-heal",
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path=str(raw_csv),
+                source_name="datos_gob_cl: Bono",
+                source_url="https://datos.gob.cl/bono.csv",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                content_type="text/csv",
+                sha256=raw_sha,
+                size_bytes=len(raw_bytes),
+                row_count=20,
+                column_names=["Region", "CodComuna", "Comuna", "TotalN", "TotalMonto"],
+                encoding="utf-8-sig",
+            )
+        ],
+    )
+
+    zero_clean_py = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n"
+        "def run_cleaning_pipeline():\n"
+        "    out_dir = PROJECT_ROOT / 'data' / 'processed'\n"
+        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    (out_dir / 'dataset_clean.csv').write_text('region,comuna,total_n\\n', encoding='utf-8')\n"
+        "    (out_dir / 'eda_summary.json').write_text(json.dumps({'row_count_clean': 0, 'column_count': 3}), encoding='utf-8')\n"
+        "if __name__ == '__main__':\n"
+        "    run_cleaning_pipeline()\n"
+    )
+    fixed_clean_py = (
+        "import csv, json\n"
+        "from pathlib import Path\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n"
+        "def run_cleaning_pipeline():\n"
+        "    raw_path = PROJECT_ROOT / 'data' / 'raw' / 'bono.csv'\n"
+        "    out_dir = PROJECT_ROOT / 'data' / 'processed'\n"
+        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    lines = raw_path.read_text(encoding='utf-8-sig').splitlines()[3:]\n"
+        "    reader = csv.DictReader(lines, delimiter=';')\n"
+        "    rows = []\n"
+        "    for r in reader:\n"
+        "        rows.append({\n"
+        "            'region': r['Region'],\n"
+        "            'comuna': r['Comuna'],\n"
+        "            'total_n': int(r['TotalN'].replace('.', '')),\n"
+        "            'total_monto': int(r['TotalMonto'].replace('.', '')),\n"
+        "        })\n"
+        "    cols = ['region', 'comuna', 'total_n', 'total_monto']\n"
+        "    with (out_dir / 'dataset_clean.csv').open('w', encoding='utf-8', newline='') as f:\n"
+        "        w = csv.DictWriter(f, fieldnames=cols)\n"
+        "        w.writeheader()\n"
+        "        w.writerows(rows)\n"
+        "    summary = {\n"
+        "        'row_count_clean': len(rows),\n"
+        "        'column_count': len(cols),\n"
+        "        'temporal_coverage': None,\n"
+        "        'missingness_summary': {c: 0.0 for c in cols},\n"
+        "        'outlier_notes': [],\n"
+        "        'preliminary_findings': ['20 comunas reales limpias.'],\n"
+        "        'columns': [{'name': c, 'dtype': 'int64' if c.startswith('total') else 'object', 'missing_pct': 0.0, 'n_unique': len({str(r[c]) for r in rows}), 'sample_values': [], 'stats': {}} for c in cols],\n"
+        "    }\n"
+        "    (out_dir / 'eda_summary.json').write_text(json.dumps(summary), encoding='utf-8')\n"
+        "if __name__ == '__main__':\n"
+        "    run_cleaning_pipeline()\n"
+    )
+    schema_test_py = (
+        "import csv, re\n"
+        "from pathlib import Path\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
+        "def test_clean_rows_and_snake_case():\n"
+        "    with (PROJECT_ROOT / 'data' / 'processed' / 'dataset_clean.csv').open('r', encoding='utf-8') as f:\n"
+        "        rows = list(csv.DictReader(f))\n"
+        "    assert len(rows) == 20\n"
+        "    assert all(re.fullmatch(r'[a-z][a-z0-9_]*', c) for c in rows[0].keys())\n"
+    )
+
+    captured_prompts: list[str] = []
+    responses: list[dict[str, Any]] = [
+        {"clean_py": zero_clean_py, "test_data_schema_py": schema_test_py, "extra_packages": []},
+        {"clean_py": fixed_clean_py, "test_data_schema_py": schema_test_py, "extra_packages": []},
+        {
+            "dataset_overview": "Dataset comunal del Bono Invierno.",
+            "cleaning_decisions": ["Saltadas 3 líneas de encabezado y limpiados separadores de miles."],
+            "column_docs": [
+                {
+                    "name": "total_n",
+                    "description": "Total de beneficiarios por comuna.",
+                    "unit_or_format": "personas",
+                    "source_and_transformation": "IPS datos.gob.cl",
+                }
+            ],
+            "preliminary_findings": [
+                "20 comunas reales limpias sin agregados nacionales.",
+                "Sin nulos en columnas clave.",
+            ],
+            "outlier_notes": [],
+        },
+    ]
+
+    class _FakeRouter:
+        budget_guard = type("_Budget", (), {"total_tokens": 300, "calls_by_phase": {}})()
+
+        def complete_structured(self, *, response_model, user_prompt: str, **kwargs: Any):
+            captured_prompts.append(user_prompt)
+            payload = responses.pop(0)
+            parsed = response_model.model_validate(payload)
+            return parsed, LLMResponse(
+                provider="gemini",
+                model="gemini-3.5-flash",
+                content=json.dumps(payload),
+                total_tokens=100,
+                latency_ms=10,
+            )
+
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        runs_dir=tmp_path / "runs",
+        workspaces_dir=tmp_path / "workspaces",
+        state_dir=tmp_path / "state",
+        forge=ForgeYamlConfig(),
+        providers_catalog=ProvidersCatalog(providers={}),
+        api_keys={},
+    )
+    runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
+    ctx = AgentContext(
+        run_id="r_zero_heal",
+        run_dir=tmp_path / "runs" / "r_zero_heal",
+        artifacts_dir=tmp_path / "runs" / "r_zero_heal" / "artifacts",
+        settings=settings,
+        router=_FakeRouter(),  # type: ignore[arg-type]
+        checkpoint=RunCheckpoint(run_id="r_zero_heal"),
+    )
+
+    report, _ = DataPrepEDAAgent(ctx).run(
+        problem_spec=spec,
+        data_manifest=manifest,
+        workspace_dir=ws,
+        code_runner=runner,
+        install_deps=False,
+    )
+    assert report.row_count_clean == 20
+    assert len(captured_prompts) == 3
+    heal_prompt = captured_prompts[1]
+    assert '"header_row_index": 3' in heal_prompt
+    assert "BONO INVIERNO" in heal_prompt
+    assert "COMUNA_0" in heal_prompt
+    assert "dataset_clean.csv produced 0 data rows!" in heal_prompt
+    assert "skiprows=header_row_index" in heal_prompt
+
+
+

@@ -271,12 +271,19 @@ class SandboxCodeRunner:
                     history=history,
                 )
 
+            err_lines = [
+                line.strip()
+                for line in (result.stderr or result.stdout).splitlines()
+                if line.strip()
+            ]
+            err_preview = " | ".join(err_lines[-2:])[:240] if err_lines else "no output"
             logger.warning(
-                "Sandbox verification failed on attempt %d/%d (rc=%d, timed_out=%s)",
+                "Sandbox verification failed on attempt %d/%d (rc=%d, timed_out=%s): %s",
                 attempt,
                 max_attempts,
                 result.returncode,
                 result.timed_out,
+                err_preview,
             )
             if attempt >= max_attempts or heal_callback is None:
                 break

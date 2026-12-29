@@ -33,9 +33,11 @@ GUARDARRAÍLES INQUEBRANTABLES:
 3. **ESQUEMA EXACTO DE `data/02_data_manifest.json`:**
    El archivo JSON tiene la clave `"verified_files"` (una lista de objetos con claves `"local_path"`, `"source_name"`, `"source_url"`, `"sha256"`, `"row_count"`, `"column_names"`). NO uses `"files"` ni `"relative_path"` al leer `02_data_manifest.json`.
 4. **DOS ARCHIVOS OBLIGATORIOS (`src/data/fetch.py` ya es generado determinísticamente):**
-   - `clean_py` (`src/data/clean.py`): abre los archivos reales directamente por su ruta exacta `PROJECT_ROOT / "<relative_path>"` tomada de `raw_file_previews` usando su `encoding` y `delimiter` exactos (si hay JSON tipo World Bank `[meta, records]`, aplana `country.value` y `countryiso3code`/`date`/`value`; si hay varios datasets con distintas llaves, selecciona el dataset principal más rico o haz un merge limpio solo por llaves realmente compartidas sin producir 0 filas!). Debe:
+   - `clean_py` (`src/data/clean.py`): abre los archivos reales directamente por su ruta exacta `PROJECT_ROOT / "<relative_path>"` tomada de `raw_file_previews` usando su `encoding`, `delimiter` y `header_row_index` exactos (CRÍTICO: si `header_row_index > 0`, usa `skiprows=header_row_index` para saltar líneas de título/banner del ministerio; si hay JSON tipo World Bank `[meta, records]`, aplana `country.value` y `countryiso3code`/`date`/`value`).
+     * **CERO MERGES DESTRUCTIVOS ENTRE GRANOS INCOMPATIBLES:** si hay varios archivos con granos distintos que NO comparten una llave real (por ejemplo, una tabla transversal por comuna de un solo mes y series temporales nacionales de UF/IPC), JAMÁS hagas un `inner merge` que produzca 0 filas: selecciona el dataset principal más rico y, si aplica, adjunta estadísticas escalares de contexto macro (ej. UF/IPC promedio o del periodo) sin perder filas.
      * Normalizar nombres de columnas a `snake_case` ASCII limpio.
-     * **FILTRAR AGREGADOS JERÁRQUICOS:** elimina filas macro-agregadas antes de exportar `dataset_clean.csv` (ej. `Entity`/`country` en `{"World", "Total", "Total Nacional", "Total País", "OECD", "High-income countries", "Low-income countries", "Upper-middle-income countries", "Lower-middle-income countries", "Sub-Saharan Africa (WB)", "European Union (27)", "Asia", "Africa", "Europe", "North America", "South America", "Oceania"}`, códigos `Code` que empiecen con `"OWID_"` o estén vacíos cuando se comparan países, o códigos CUT terminados en `"000"`).
+     * **PARSEO NUMÉRICO CHILENO/LATAM Y FILAS PIE DE PÁGINA:** antes de convertir texto a número, limpia separadores de miles con punto (ej. `"7.834"`, `"1.581.397"` -> `"7834"`, `"1581397"`, o formato `"1.234,56"` -> `"1234.56"`) para que `pd.to_numeric(..., errors="coerce")` no convierta millones en `NaN`. Elimina filas resumen/pie de página al final del archivo (ej. `"Total Nacional ..."`, `"Subtotal ..."`, `"Monto Bono ..."`, `"Fuente:"`, `"Nota:"` o filas donde la columna clave de entidad/comuna/fecha esté vacía).
+     * **FILTRAR AGREGADOS JERÁRQUICOS:** elimina filas macro-agregadas antes de exportar `dataset_clean.csv` (ej. `Entity`/`country`/`region`/`comuna` en `{"World", "Total", "Total Nacional", "Total País", "OECD", "High-income countries", "Low-income countries", "Upper-middle-income countries", "Lower-middle-income countries", "Sub-Saharan Africa (WB)", "European Union (27)", "Asia", "Africa", "Europe", "North America", "South America", "Oceania"}`, filas que comiencen con `"Total "`/`"Subtotal"`, códigos `Code` que empiecen con `"OWID_"` o estén vacíos cuando se comparan países, o códigos CUT terminados en `"000"`).
      * **COMPLETITUD DEL TARGET (PROHIBIDO `outer merge` INFLADO):** jamás dejes >50% de nulos en la variable objetivo principal producto de un `outer` merge; filtra al universo con cobertura válida del indicador principal (o usa `inner`/`left` merge desde la tabla objetivo).
      * **ANTI-COLINEALIDAD EXTREMA:** elimina columnas numéricas duplicadas o con correlación `|r| > 0.995` entre sí (ej. si dos archivos exportan el mismo indicador bajo nombres distintos).
      * Parsear fechas y columnas numéricas correctamente.
@@ -71,6 +73,7 @@ REGLAS:
 - En `data/02_data_manifest.json` la clave es `"verified_files"` y cada item tiene `"local_path"` y `"sha256"`.
 - En `src/data/clean.py` la raíz del proyecto es `Path(__file__).resolve().parents[2]`; en `tests/test_data_schema.py` es `Path(__file__).resolve().parents[1]`.
 - En `data/processed/eda_summary.json` deben existir `"row_count_clean"` (int > 0) y `"column_count"` (int > 0).
+- Si `row_count_clean` resultó 0: revisa `header_row_index` (`skiprows=...`), separadores de miles chilenos con punto (`7.834`, `1.581.397`) antes de `pd.to_numeric`/`dropna()`, filas pie de página (`Total Nacional ...`) y evita `inner merge` entre archivos de granos incompatibles (comunal vs serie nacional).
 - Devuelve `DataPrepCodeBundle` con `clean_py` y `test_data_schema_py` corregidos.
 """
 
@@ -340,14 +343,23 @@ def validate_clean_dataset_hygiene(
 
     # 1. Check hierarchical macro-aggregate contamination
     entity_cols = [
-        c for c in cols if c.lower() in {"entity", "country", "country_name", "pais", "region", "comuna"}
+        c
+        for c in cols
+        if c.lower() in {"entity", "country", "country_name", "pais", "region", "comuna", "glosa_comuna"}
     ]
     code_cols = [c for c in cols if c.lower() in {"code", "iso_code", "countryiso3code", "cut", "cut_comuna"}]
     found_aggregates: set[str] = set()
     for ec in entity_cols:
         for row in rows:
             val = str(row.get(ec) or "").strip()
-            if val.lower() in MACRO_AGGREGATE_NAMES:
+            val_lower = val.lower()
+            if (
+                val_lower in MACRO_AGGREGATE_NAMES
+                or val_lower.startswith(("total ", "total_", "subtotal"))
+                or "total nacional" in val_lower
+                or "total país" in val_lower
+                or "total pais" in val_lower
+            ):
                 found_aggregates.add(val)
     if found_aggregates:
         sample_aggs = ", ".join(sorted(found_aggregates)[:5])
@@ -510,23 +522,25 @@ def _build_raw_file_previews(
         )
         compact_samples = [
             {k: str(v)[:80] for k, v in list(row.items())[:12]}
-            for row in inspection.sample_rows[:2]
+            for row in inspection.sample_rows[:3]
         ]
-        previews.append(
-            {
-                "relative_path": rel_path,
-                "source_name": vf.source_name,
-                "source_url": vf.source_url,
-                "sha256": vf.sha256,
-                "license": vf.license,
-                "file_format": inspection.file_format,
-                "encoding": inspection.encoding,
-                "delimiter": inspection.delimiter,
-                "row_count": inspection.row_count,
-                "column_names": inspection.column_names[:50],
-                "sample_rows": compact_samples,
-            }
-        )
+        preview_entry: dict[str, Any] = {
+            "relative_path": rel_path,
+            "source_name": vf.source_name,
+            "source_url": vf.source_url,
+            "sha256": vf.sha256,
+            "license": vf.license,
+            "file_format": inspection.file_format,
+            "encoding": inspection.encoding,
+            "delimiter": inspection.delimiter,
+            "header_row_index": inspection.header_row_index,
+            "row_count": inspection.row_count,
+            "column_names": inspection.column_names[:50],
+            "sample_rows": compact_samples,
+        }
+        if inspection.preamble_lines:
+            preview_entry["preamble_lines"] = inspection.preamble_lines[:5]
+        previews.append(preview_entry)
     return previews
 
 
@@ -757,8 +771,30 @@ class DataPrepEDAAgent(BaseAgent):
                 )
             try:
                 summary_obj = json.loads(eda_summary_path.read_text(encoding="utf-8"))
-                if not isinstance(summary_obj, dict) or int(summary_obj.get("row_count_clean", 0)) < 1:
-                    raise ValueError("eda_summary.json missing valid positive row_count_clean")
+                if not isinstance(summary_obj, dict):
+                    raise ValueError(f"expected JSON object, got {type(summary_obj).__name__}")
+                raw_rows = summary_obj.get("row_count_clean")
+                raw_cols = summary_obj.get("column_count")
+                if raw_rows is None or int(raw_rows) < 1:
+                    clean_snap = _inspect_clean_csv_snapshot(processed_csv)
+                    csv_rows = clean_snap["row_count"] if clean_snap else 0
+                    keys_found = list(summary_obj.keys())[:15]
+                    hint = (
+                        " dataset_clean.csv produced 0 data rows! Check: (1) avoid inner merges across "
+                        "files with incompatible grains/keys (e.g. communal cross-section vs national time series), "
+                        "(2) use skiprows=header_row_index for CSVs with title preambles, "
+                        "(3) strip Chilean thousands-dot separators (e.g. '7.834', '1.581.397') before pd.to_numeric/dropna()."
+                        if csv_rows == 0
+                        else f" dataset_clean.csv has {csv_rows} rows — write exact integer key 'row_count_clean': {csv_rows} in eda_summary.json."
+                    )
+                    raise ValueError(
+                        f"eda_summary.json missing valid positive row_count_clean "
+                        f"(got row_count_clean={raw_rows!r}, keys={keys_found}).{hint}"
+                    )
+                if raw_cols is None or int(raw_cols) < 1:
+                    raise ValueError(
+                        f"eda_summary.json missing valid positive column_count (got {raw_cols!r})."
+                    )
             except Exception as exc:
                 return CommandResult(
                     command=clean_res.command,
@@ -807,7 +843,14 @@ class DataPrepEDAAgent(BaseAgent):
                     "file_format": p["file_format"],
                     "encoding": p["encoding"],
                     "delimiter": p["delimiter"],
+                    "header_row_index": p.get("header_row_index", 0),
+                    **(
+                        {"preamble_lines": p["preamble_lines"]}
+                        if p.get("preamble_lines")
+                        else {}
+                    ),
                     "column_names": p["column_names"],
+                    "sample_rows": (p.get("sample_rows") or [])[:2],
                 }
                 for p in raw_previews
             ]

@@ -17,6 +17,7 @@ from dnr_ds_forge.tools.global_open_data import GlobalOpenDataConnector
 from dnr_ds_forge.tools.http_data_inspector import (
     DataDownloadError,
     compute_sha256,
+    detect_csv_header_row,
     detect_encoding,
     detect_fake_html_or_waf,
     download_and_verify_dataset,
@@ -303,3 +304,45 @@ def test_download_disambiguates_colliding_filenames_preserving_sha256(tmp_path: 
     assert Path(vf_b.local_path).name == "same_truncated_name_2.csv"
     assert compute_sha256(Path(vf_a.local_path)) == vf_a.sha256
     assert compute_sha256(Path(vf_b.local_path)) == vf_b.sha256
+
+
+def test_inspect_chilean_csv_skips_banner_preamble_and_detects_real_header(tmp_path: Path) -> None:
+    """Reproduces datos.gob.cl IPS `bi-2024.csv` with 4 banner/blank rows before real headers."""
+    csv_path = tmp_path / "bi-2024.csv"
+    lines = [
+        "\ufeffBONO INVIERNO ;;;;;;;;",
+        "may-24;;;;;;;;",
+        "(monto en miles de $);;;;;;;;",
+        ";;;;;;;;",
+        "Región;Cód.Comuna;Glosa Comuna;N° Hombre;Monto (m$) Hombre;N°  Mujer;Monto (m$) Mujer;Total N°;Total Monto (m$)",
+        "15;15101;ARICA;7.834;610.911;12.445;970.486;20.279;1.581.397",
+        "15;15102;CAMARONES;26;2.028;29;2.261;55;4.289",
+        "15;15201;PUTRE;60;4.679;96;7.486;156;12.165",
+    ]
+    csv_path.write_bytes("\r\n".join(lines).encode("utf-8"))
+
+    insp = inspect_tabular_file(csv_path)
+    assert insp.delimiter == ";"
+    assert insp.header_row_index == 4
+    assert insp.preamble_lines == ["BONO INVIERNO", "may-24", "(monto en miles de $)"]
+    assert insp.column_names[:3] == ["Región", "Cód.Comuna", "Glosa Comuna"]
+    assert insp.row_count == 3
+    assert insp.sample_rows[0]["Glosa Comuna"] == "ARICA"
+    assert insp.sample_rows[0]["Total Monto (m$)"] == "1.581.397"
+    assert any("skiprows=4" in w for w in insp.warnings)
+
+
+def test_sniff_delimiter_and_header_detection_without_trailing_preamble_delimiters() -> None:
+    sample = "\n".join(
+        [
+            "BONO INVIERNO",
+            "may-24",
+            "Fuente:;IPS",
+            "Región;Cód.Comuna;Glosa Comuna;Total N°;Total Monto",
+            "15;15101;ARICA;20279;1581397",
+            "15;15102;CAMARONES;55;4289",
+        ]
+    )
+    assert sniff_csv_delimiter(sample) == ";"
+    rows = [line.split(";") for line in sample.splitlines()]
+    assert detect_csv_header_row(rows) == 3
