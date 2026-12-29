@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import logging
 import os
 import re
 import tempfile
+import time
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 TELEGRAM_MAX_MESSAGE_CHARS = 4000
+TELEGRAM_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+TELEGRAM_MAX_RETRY_AFTER_SECONDS = 15.0
 ENV_KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 RUN_ID_TOKEN_RE = re.compile(r"^run_[A-Za-z0-9_-]+$")
 
@@ -488,6 +492,8 @@ class TelegramGateway:
         offset_path: Path | None = None,
         api_base: str = TELEGRAM_API_BASE,
         timeout_seconds: float = 20.0,
+        max_retries: int = 3,
+        retry_backoff_seconds: float = 1.0,
         client: httpx.Client | None = None,
     ) -> None:
         if not bot_token.strip():
@@ -499,6 +505,8 @@ class TelegramGateway:
         self.offset_path = offset_path
         self.api_base = api_base.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.max_retries = max(1, int(max_retries))
+        self.retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
         self._external_client = client
 
     def _endpoint(self, method: str) -> str:
@@ -506,6 +514,38 @@ class TelegramGateway:
 
     def _redact(self, text: str) -> str:
         return text.replace(self._token, "***REDACTED***")
+
+    @staticmethod
+    def _rewind_files(files: dict[str, Any] | None) -> None:
+        """Reset seekable file handles before retrying multipart uploads."""
+        if not files:
+            return
+        for item in files.values():
+            candidate = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+            if hasattr(candidate, "seek"):
+                with contextlib.suppress(Exception):
+                    candidate.seek(0)
+
+    @staticmethod
+    def _extract_retry_after_seconds(resp: httpx.Response) -> float | None:
+        header_val = resp.headers.get("retry-after")
+        if header_val:
+            try:
+                return min(TELEGRAM_MAX_RETRY_AFTER_SECONDS, max(0.0, float(header_val)))
+            except ValueError:
+                pass
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                params = body.get("parameters")
+                if isinstance(params, dict) and params.get("retry_after") is not None:
+                    return min(
+                        TELEGRAM_MAX_RETRY_AFTER_SECONDS,
+                        max(0.0, float(params["retry_after"])),
+                    )
+        except Exception:
+            pass
+        return None
 
     def _request(
         self,
@@ -519,30 +559,73 @@ class TelegramGateway:
     ) -> dict[str, Any]:
         url = self._endpoint(api_method)
         eff_timeout = timeout if timeout is not None else self.timeout_seconds
-        try:
-            if self._external_client is not None:
-                resp = self._external_client.request(
-                    http_method,
-                    url,
-                    json=json_body,
-                    data=data,
-                    files=files,
-                    timeout=eff_timeout,
-                )
-            else:
-                with httpx.Client(timeout=eff_timeout) as client:
-                    resp = client.request(
+        resp: httpx.Response | None = None
+
+        for attempt in range(1, self.max_retries + 1):
+            if attempt > 1:
+                self._rewind_files(files)
+            try:
+                if self._external_client is not None:
+                    resp = self._external_client.request(
                         http_method,
                         url,
                         json=json_body,
                         data=data,
                         files=files,
+                        timeout=eff_timeout,
                     )
-        except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            raise TelegramGatewayError(
-                f"Telegram {api_method} network error: {self._redact(str(exc))}"
-            ) from exc
+                else:
+                    with httpx.Client(timeout=eff_timeout) as client:
+                        resp = client.request(
+                            http_method,
+                            url,
+                            json=json_body,
+                            data=data,
+                            files=files,
+                        )
+            except httpx.TransportError as exc:
+                if attempt < self.max_retries:
+                    delay = self.retry_backoff_seconds * (2 ** (attempt - 1))
+                    logger.warning(
+                        "Telegram %s transient transport error (attempt %d/%d, retrying in %.1fs): %s",
+                        api_method,
+                        attempt,
+                        self.max_retries,
+                        delay,
+                        self._redact(str(exc)),
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise TelegramGatewayError(
+                    f"Telegram {api_method} network error: {self._redact(str(exc))}"
+                ) from exc
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                raise TelegramGatewayError(
+                    f"Telegram {api_method} network error: {self._redact(str(exc))}"
+                ) from exc
 
+            if resp.status_code in TELEGRAM_RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                retry_after = self._extract_retry_after_seconds(resp)
+                delay = (
+                    retry_after
+                    if retry_after is not None
+                    else self.retry_backoff_seconds * (2 ** (attempt - 1))
+                )
+                logger.warning(
+                    "Telegram %s transient HTTP %d (attempt %d/%d, retrying in %.1fs)",
+                    api_method,
+                    resp.status_code,
+                    attempt,
+                    self.max_retries,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            break
+
+        assert resp is not None
         if resp.status_code != 200:
             raise TelegramGatewayError(
                 f"Telegram {api_method} failed (HTTP {resp.status_code}): "

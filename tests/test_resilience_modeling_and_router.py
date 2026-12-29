@@ -443,3 +443,281 @@ def test_safe_ruff_auto_fix_resolves_e402_sys_path_imports(tmp_path: Path) -> No
     assert after.passed is True, after.details
     assert "# noqa: E402" in (ws / "tests" / "test_data_schema.py").read_text(encoding="utf-8")
 
+
+def test_data_prep_heal_includes_clean_csv_snapshot_and_snake_case_guidance(tmp_path: Path) -> None:
+    """Reproduces run 52220907293: buggy `\"_\" in col` snake_case test fails attempt 1, heal sees real clean columns."""
+    import hashlib
+
+    from dnr_ds_forge.agents.data_prep_eda import (
+        CODEGEN_SYSTEM_PROMPT,
+        HEAL_SYSTEM_PROMPT,
+        DataPrepEDAAgent,
+        _inspect_clean_csv_snapshot,
+    )
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        DataManifestArtifact,
+        DataManifestStatus,
+        VerifiedDataFile,
+    )
+
+    assert 're.fullmatch(r"[a-z][a-z0-9_]*", col)' in CODEGEN_SYSTEM_PROMPT
+    assert 're.fullmatch(r"[a-z][a-z0-9_]*", col)' in HEAL_SYSTEM_PROMPT
+
+    missing_csv = tmp_path / "does_not_exist.csv"
+    assert _inspect_clean_csv_snapshot(missing_csv) is None
+
+    ws = tmp_path / "ws_prep_heal"
+    raw_dir = ws / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    raw_csv = raw_dir / "mindicador_uf.csv"
+    raw_lines = ["fecha,uf,ipc,tpm"]
+    for i in range(20):
+        uf_val = 38000 + i * 10 + (i % 3) * 15
+        ipc_val = 0.2 + ((i * 7) % 11) * 0.08
+        tpm_val = 5.0 - (i // 7) * 0.25 + (i % 2) * 0.1
+        raw_lines.append(f"2026-01-{i + 1:02d},{uf_val},{ipc_val:.2f},{tpm_val:.2f}")
+    raw_bytes = ("\n".join(raw_lines) + "\n").encode("utf-8")
+    raw_csv.write_bytes(raw_bytes)
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+    snap = _inspect_clean_csv_snapshot(raw_csv)
+    assert snap is not None
+    assert snap["row_count"] == 20
+    assert snap["column_names"] == ["fecha", "uf", "ipc", "tpm"]
+    assert len(snap["sample_rows"]) == 2
+
+    spec, _ = _sample_spec_and_eda()
+    manifest = DataManifestArtifact(
+        dnr_id=spec.dnr_id,
+        project_slug=spec.project_slug,
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path="data/raw/mindicador_uf.csv",
+                source_name="mindicador.cl UF",
+                source_url="https://mindicador.cl/api/uf/2026",
+                downloaded_at_utc="2026-12-28T04:03:35Z",
+                http_status=200,
+                content_type="text/csv",
+                sha256=sha256,
+                size_bytes=len(raw_bytes),
+                row_count=20,
+                column_names=["fecha", "uf", "ipc", "tpm"],
+            )
+        ],
+    )
+
+    clean_py = (
+        "import csv\n"
+        "import json\n"
+        "from pathlib import Path\n\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n\n"
+        "def run_cleaning_pipeline():\n"
+        "    raw_path = PROJECT_ROOT / 'data' / 'raw' / 'mindicador_uf.csv'\n"
+        "    with raw_path.open('r', encoding='utf-8', newline='') as f:\n"
+        "        rows = list(csv.DictReader(f))\n"
+        "    cols = list(rows[0].keys())\n"
+        "    out_dir = PROJECT_ROOT / 'data' / 'processed'\n"
+        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    with (out_dir / 'dataset_clean.csv').open('w', encoding='utf-8', newline='') as f:\n"
+        "        writer = csv.DictWriter(f, fieldnames=cols)\n"
+        "        writer.writeheader()\n"
+        "        writer.writerows(rows)\n"
+        "    summary = {\n"
+        "        'row_count_clean': len(rows),\n"
+        "        'column_count': len(cols),\n"
+        "        'temporal_coverage': '2026-01-01 to 2026-01-20',\n"
+        "        'missingness_summary': {c: 0.0 for c in cols},\n"
+        "        'outlier_notes': ['Sin outliers extremos detectados.'],\n"
+        "        'preliminary_findings': ['Serie diaria verificada con 20 filas.'],\n"
+        "        'columns': [\n"
+        "            {'name': c, 'dtype': 'float64' if c != 'fecha' else 'object', 'missing_pct': 0.0, 'n_unique': len({r[c] for r in rows}), 'sample_values': [], 'stats': {}}\n"
+        "            for c in cols\n"
+        "        ],\n"
+        "    }\n"
+        "    (out_dir / 'eda_summary.json').write_text(json.dumps(summary), encoding='utf-8')\n\n"
+        "if __name__ == '__main__':\n"
+        "    run_cleaning_pipeline()\n"
+    )
+
+    buggy_test_py = (
+        "import csv\n"
+        "from pathlib import Path\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
+        "DATASET_PATH = PROJECT_ROOT / 'data' / 'processed' / 'dataset_clean.csv'\n\n"
+        "def test_clean_dataset_exists_and_rows():\n"
+        "    with DATASET_PATH.open('r', encoding='utf-8', newline='') as f:\n"
+        "        rows = list(csv.DictReader(f))\n"
+        "    cols = list(rows[0].keys())\n"
+        "    assert len(rows) >= 15\n"
+        "    assert all(col.islower() and '_' in col or col == 'date' for col in cols), 'Columns not snake_case'\n"
+    )
+    fixed_test_py = (
+        "import csv\n"
+        "import re\n"
+        "from pathlib import Path\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
+        "DATASET_PATH = PROJECT_ROOT / 'data' / 'processed' / 'dataset_clean.csv'\n\n"
+        "def test_clean_dataset_exists_and_rows():\n"
+        "    with DATASET_PATH.open('r', encoding='utf-8', newline='') as f:\n"
+        "        rows = list(csv.DictReader(f))\n"
+        "    cols = list(rows[0].keys())\n"
+        "    assert len(rows) >= 15\n"
+        "    assert all(re.fullmatch(r'[a-z][a-z0-9_]*', col) for col in cols)\n"
+    )
+
+    captured_prompts: list[str] = []
+    responses: list[dict[str, Any]] = [
+        {"clean_py": clean_py, "test_data_schema_py": buggy_test_py, "extra_packages": []},
+        {"clean_py": clean_py, "test_data_schema_py": fixed_test_py, "extra_packages": []},
+        {
+            "dataset_overview": "Serie macroeconómica diaria de UF, IPC y TPM para Chile.",
+            "cleaning_decisions": ["Conservadas 20 observaciones reales sin imputación sintética."],
+            "column_docs": [
+                {
+                    "name": "uf",
+                    "description": "Unidad de Fomento diaria.",
+                    "unit_or_format": "CLP",
+                    "source_and_transformation": "mindicador.cl",
+                }
+            ],
+            "preliminary_findings": [
+                "20 filas verificadas de UF, IPC y TPM.",
+                "Sin valores faltantes ni colinealidad extrema.",
+            ],
+            "outlier_notes": [],
+        },
+    ]
+
+    class _FakeRouter:
+        budget_guard = type("_Budget", (), {"total_tokens": 300, "calls_by_phase": {}})()
+
+        def complete_structured(self, *, response_model, user_prompt: str, **kwargs: Any):
+            captured_prompts.append(user_prompt)
+            payload = responses.pop(0)
+            parsed = response_model.model_validate(payload)
+            return parsed, LLMResponse(
+                provider="gemini",
+                model="gemini-3.5-flash",
+                content=json.dumps(payload),
+                total_tokens=100,
+                latency_ms=10,
+            )
+
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        runs_dir=tmp_path / "runs",
+        workspaces_dir=tmp_path / "workspaces",
+        state_dir=tmp_path / "state",
+        forge=ForgeYamlConfig(),
+        providers_catalog=ProvidersCatalog(providers={}),
+        api_keys={},
+    )
+    runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
+    ctx = AgentContext(
+        run_id="r_prep_heal",
+        run_dir=tmp_path / "runs" / "r_prep_heal",
+        artifacts_dir=tmp_path / "runs" / "r_prep_heal" / "artifacts",
+        settings=settings,
+        router=_FakeRouter(),  # type: ignore[arg-type]
+        checkpoint=RunCheckpoint(run_id="r_prep_heal"),
+    )
+
+    report, _ = DataPrepEDAAgent(ctx).run(
+        problem_spec=spec,
+        data_manifest=manifest,
+        workspace_dir=ws,
+        code_runner=runner,
+        install_deps=False,
+    )
+    assert report.row_count_clean == 20
+    assert report.column_count == 4
+    assert len(captured_prompts) == 3
+    # Heal prompt (2nd call) must expose the actual generated dataset_clean.csv columns
+    heal_prompt = captured_prompts[1]
+    assert "Esquema real actual de `data/processed/dataset_clean.csv`" in heal_prompt
+    assert '"column_names": ["fecha", "uf", "ipc", "tpm"]' in heal_prompt
+
+
+def test_telegram_gateway_retries_transient_transport_and_5xx_errors(tmp_path: Path) -> None:
+    """Reproduces run 51110165325: transient ConnectError/502 retries cleanly; permanent 400 fails fast with redaction."""
+    import httpx
+    import pytest
+    import respx
+
+    from dnr_ds_forge.hitl.telegram_gateway import (
+        TelegramCommandType,
+        TelegramGateway,
+        TelegramGatewayError,
+    )
+
+    token = "123456:TOP_SECRET_BOT_TOKEN"
+    photo_path = tmp_path / "shot.png"
+    photo_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload"
+    photo_path.write_bytes(photo_bytes)
+
+    with respx.mock:
+        updates_route = respx.post(f"https://api.telegram.org/bot{token}/getUpdates").mock(
+            side_effect=[
+                httpx.ConnectError("[Errno 104] Connection reset by peer"),
+                httpx.Response(502, text="Bad Gateway"),
+                httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "result": [
+                            {
+                                "update_id": 500,
+                                "message": {"chat": {"id": 42}, "text": "/status"},
+                            }
+                        ],
+                    },
+                ),
+            ]
+        )
+
+        photo_payload_sizes: list[int] = []
+
+        def _photo_handler(request: httpx.Request) -> httpx.Response:
+            photo_payload_sizes.append(len(request.content))
+            if len(photo_payload_sizes) == 1:
+                raise httpx.ConnectError("[Errno 104] Connection reset by peer")
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 99}})
+
+        photo_route = respx.post(f"https://api.telegram.org/bot{token}/sendPhoto").mock(
+            side_effect=_photo_handler
+        )
+
+        bad_req_route = respx.post(f"https://api.telegram.org/bot{token}/sendMessage").mock(
+            return_value=httpx.Response(400, text=f"Bad Request for {token}")
+        )
+
+        with httpx.Client() as client:
+            gw = TelegramGateway(
+                bot_token=token,
+                allowed_chat_id="42",
+                offset_path=tmp_path / "offset.json",
+                max_retries=3,
+                retry_backoff_seconds=0.0,
+                client=client,
+            )
+
+            cmds, errs = gw.poll_commands(timeout=0)
+            assert updates_route.call_count == 3
+            assert errs == []
+            assert len(cmds) == 1
+            assert cmds[0].command == TelegramCommandType.STATUS
+
+            msg_id = gw.send_photo(photo_path, caption_html="<b>Preview</b>")
+            assert msg_id == 99
+            assert photo_route.call_count == 2
+            # Rewound file handle must send identical full multipart payload on retry
+            assert photo_payload_sizes[1] == photo_payload_sizes[0]
+
+            with pytest.raises(TelegramGatewayError) as exc_info:
+                gw.send_message("hello")
+            assert bad_req_route.call_count == 1
+            assert token not in str(exc_info.value)
+            assert "***REDACTED***" in str(exc_info.value)
+
+

@@ -51,7 +51,7 @@ GUARDARRAÍLES INQUEBRANTABLES:
      * Tener función `run_cleaning_pipeline()` e `if __name__ == "__main__":`.
    - `test_data_schema_py` (`tests/test_data_schema.py`): al menos 5 funciones `test_*` NO triviales (prohibido `assert True`) que validen:
      1. Existencia e integridad `SHA-256` de los archivos listados en `data/02_data_manifest.json` (leyendo `manifest["verified_files"]` y `Path(item["local_path"])`).
-     2. Existencia y carga limpia de `data/processed/dataset_clean.csv` con filas >= 15 y columnas esperadas en `snake_case`.
+     2. Existencia y carga limpia de `data/processed/dataset_clean.csv` con filas >= 15 y columnas válidas en `snake_case` ASCII (usa `re.fullmatch(r"[a-z][a-z0-9_]*", col)` — NUNCA exijas `"_" in col`, porque columnas válidas de una sola palabra como `fecha`, `uf`, `ipc`, `tpm` o `valor` no contienen guion bajo).
      3. Tipos y ausencia de columnas clave 100% nulas.
      4. Consistencia exacta entre `data/processed/eda_summary.json` y `dataset_clean.csv` (`row_count_clean`, `column_count`).
      5. Reglas de dominio / rangos válidos reales sin valores infinitos (`np.isinf`).
@@ -67,7 +67,7 @@ Analiza el traceback real y corrige el problema raíz.
 
 REGLAS:
 - Jamás inventes datos sintéticos para hacer pasar un test.
-- Jamás debilites tests a `assert True`; corrige el código real de limpieza o lectura de esquema.
+- Jamás debilites tests a `assert True`, pero SÍ corrige aserciones defectuosas en `tests/test_data_schema.py` (por ejemplo, exigir `"_" in col` para `snake_case` en columnas válidas de una sola palabra: usa `re.fullmatch(r"[a-z][a-z0-9_]*", col)`) junto con cualquier bug real de limpieza o lectura de esquema.
 - En `data/02_data_manifest.json` la clave es `"verified_files"` y cada item tiene `"local_path"` y `"sha256"`.
 - En `src/data/clean.py` la raíz del proyecto es `Path(__file__).resolve().parents[2]`; en `tests/test_data_schema.py` es `Path(__file__).resolve().parents[1]`.
 - En `data/processed/eda_summary.json` deben existir `"row_count_clean"` (int > 0) y `"column_count"` (int > 0).
@@ -87,6 +87,38 @@ class DataPrepCodeBundle(BaseModel):
     test_data_schema_py: str = Field(min_length=80)
     fetch_py: str = ""
     extra_packages: list[str] = Field(default_factory=list, max_length=5)
+
+
+def _inspect_clean_csv_snapshot(processed_csv: Path, max_sample_rows: int = 2) -> dict[str, Any] | None:
+    """Inspect an already-generated `dataset_clean.csv` so heal prompts see exact clean columns."""
+    if not processed_csv.is_file() or processed_csv.stat().st_size == 0:
+        return None
+    try:
+        with processed_csv.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+            reader = csv.reader(handle)
+            header = next(reader, None)
+            if not header:
+                return None
+            sample_rows: list[dict[str, str]] = []
+            row_count = 0
+            for row in reader:
+                row_count += 1
+                if len(sample_rows) < max_sample_rows:
+                    sample_rows.append(
+                        {
+                            col: (row[idx][:80] if idx < len(row) else "")
+                            for idx, col in enumerate(header)
+                        }
+                    )
+        return {
+            "path": "data/processed/dataset_clean.csv",
+            "row_count": row_count,
+            "column_count": len(header),
+            "column_names": header,
+            "sample_rows": sample_rows,
+        }
+    except Exception:
+        return None
 
 
 def _ensure_clean_main_guard(source: str) -> str:
@@ -779,11 +811,19 @@ class DataPrepEDAAgent(BaseAgent):
                 }
                 for p in raw_previews
             ]
+            clean_snapshot = _inspect_clean_csv_snapshot(processed_csv)
+            clean_snapshot_block = (
+                "Esquema real actual de `data/processed/dataset_clean.csv` generado en este intento:\n"
+                f"{json.dumps(clean_snapshot, ensure_ascii=False)}\n\n"
+                if clean_snapshot is not None
+                else ""
+            )
             heal_prompt = (
                 f"Intento fallido #{attempt_num}. Comando: {' '.join(failed_result.command)}\n"
                 f"Exit code: {failed_result.returncode} | Timed out: {failed_result.timed_out}\n\n"
                 f"Salida de error:\n{failed_result.combined_output(max_chars=3000)}\n\n"
                 f"Esquema de archivos crudos:\n{json.dumps(compact_schemas, ensure_ascii=False)}\n\n"
+                f"{clean_snapshot_block}"
                 "Archivos actuales:\n"
                 f"--- src/data/clean.py ---\n{current_files['src/data/clean.py']}\n\n"
                 f"--- tests/test_data_schema.py ---\n{current_files['tests/test_data_schema.py']}\n\n"
