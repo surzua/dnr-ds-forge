@@ -15,7 +15,7 @@ triage:
     ds_rigor: 0.35
     open_data_viability: 0.25
   min_composite_score: 6.5
-  fallback_queue_size: 2
+  fallback_queue_size: 3
 
 budget:
   max_tokens_per_run: 600000

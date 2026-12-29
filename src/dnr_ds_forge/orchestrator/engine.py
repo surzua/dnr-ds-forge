@@ -355,10 +355,33 @@ class ForgeEngine:
                 triage_artifact.selected_primary,
                 *triage_artifact.fallback_queue,
             ]
+            queued_ids = {c.dnr_id for c in ordered_triaged}
+            # Emergency rescue candidates: if primary + fallback_queue all fail Open Data Gate,
+            # try up to 2 rejected candidates that still declare concrete open-data sources.
+            emergency_rescue = sorted(
+                [
+                    c
+                    for c in triage_artifact.rejected_candidates
+                    if c.dnr_id in candidates_by_id
+                    and c.dnr_id not in queued_ids
+                    and c.candidate_open_data_sources
+                    and c.scores.open_data_viability >= 3.0
+                ],
+                key=lambda c: (
+                    c.scores.open_data_viability,
+                    c.scores.community_impact,
+                    c.scores.composite_score,
+                ),
+                reverse=True,
+            )[:2]
+            ordered_triaged.extend(emergency_rescue)
 
             for idx, triaged_candidate in enumerate(ordered_triaged):
                 selected_entry = candidates_by_id[triaged_candidate.dnr_id]
-                remaining_fallbacks = [c.dnr_id for c in ordered_triaged[idx + 1 :]]
+                if idx == 0:
+                    remaining_fallbacks = [c.dnr_id for c in triage_artifact.fallback_queue]
+                else:
+                    remaining_fallbacks = [c.dnr_id for c in ordered_triaged[idx + 1 :]]
                 checkpoint.active_dnr_id = triaged_candidate.dnr_id
                 checkpoint.fallback_dnr_ids = remaining_fallbacks
                 checkpoint.current_phase = PipelinePhase.FRAMING

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from dnr_ds_forge.config import CapabilityTier
 from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
 from dnr_ds_forge.contracts.pipeline_contracts import (
     TriagedCandidate,
+    TriageScoreBreakdown,
     WeeklyTriageArtifact,
 )
 from dnr_ds_forge.tools.http_data_inspector import (
@@ -110,6 +112,26 @@ class _LLMTriageResponse(BaseModel):
     editorial_summary: str = Field(min_length=15)
 
 
+_NON_TABULAR_SOURCE_RED_FLAGS_RE = re.compile(
+    r"(?:"
+    r"sint[eé]tic[oa]s?|synthetic|"
+    r"pdf\.js|web3\.js|ethers\.js|"
+    r"json[- ]?rpc|spl\s+token|solana\s+rpc|ethereum\s+rpc|"
+    r"librer[ií]a\s+open\s+source|open[- ]source\s+library|"
+    r"corpus\s+de\s+pdfs?\s+de\s+prueba"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_non_tabular_source_red_flags(cand: TriagedCandidate) -> bool:
+    """Detect dev/crypto utility candidates citing libraries, synthetic files, or live RPCs instead of tabular datasets."""
+    if not cand.candidate_open_data_sources:
+        return False
+    joined = " | ".join(cand.candidate_open_data_sources)
+    return bool(_NON_TABULAR_SOURCE_RED_FLAGS_RE.search(joined))
+
+
 SYSTEM_PROMPT = """\
 Eres el Chief Data Science Editor de un estudio autónomo de portafolio senior en Chile y LATAM (`dnr-ds-forge`).
 Tu misión es seleccionar la MEJOR oportunidad semanal proveniente de DNR (Data Newsjacking Radar) para construir un proyecto público de Data Science de nivel senior que maximice posicionamiento profesional ("darme a conocer") e impacto comunitario real.
@@ -117,14 +139,15 @@ Tu misión es seleccionar la MEJOR oportunidad semanal proveniente de DNR (Data 
 CRITERIOS DE EVALUACIÓN (escala 0.0 a 10.0 cada uno):
 1. `community_impact` (peso 40%): ¿A cuántas personas importa este tema esta semana? ¿Genera conversación genuina en LinkedIn, Reddit (r/chile, r/datascience) o prensa? ¿Responde una pregunta ciudadana o económica concreta?
 2. `ds_rigor` (peso 35%): ¿Permite aplicar Data Science real y amplio? (ML supervisado tabular, series de tiempo / forecasting, clustering espacial o comunal, detección de anomalías, inferencia estadística/econométrica o simulación empírica sobre datos reales).
-   - REGLA CRÍTICA: Penaliza fuertemente (`ds_rigor <= 3.5` y `is_pure_rule_calculator = true`) cualquier idea que sea solo una calculadora de reglas fijas sin datos empíricos reales (por ejemplo, una calculadora simple de retención de boletas con una fórmula fija o un verificador de tabla estática), A MENOS que se pueda transformar genuinamente en un análisis empírico con datos abiertos históricos reales.
-3. `open_data_viability` (peso 25%): ¿Existen fuentes de datos abiertos descargables reales (datos.gob.cl, SEC, DEIS, INE, CMF, SERNAC, Banco Central / mindicador.cl, World Bank, OWID, registros públicos chilenos o globales) sin paywall ni datos sintéticos?
+   - REGLA CRÍTICA: Penaliza (`ds_rigor <= 3.5` y `is_pure_rule_calculator = true`) cualquier idea que sea solo una calculadora de reglas fijas sin datos empíricos reales, A MENOS que se pueda transformar genuinamente en un análisis empírico con datos abiertos históricos reales de nuestros conectores.
+3. `open_data_viability` (peso 25%): ¿Existen datasets **tabulares históricos descargables reales** (`CSV`, `XLSX`, `JSON` tabular) en nuestros conectores del estudio (`datos.gob.cl`, `mindicador.cl`, `CNE`, `SINIM/INE`, `Open-Meteo ERA5 Chile`, `SINCA MMA`, `World Bank`, `OWID`, `Hugging Face Datasets`, registros públicos chilenos o globales) sin paywall ni datos sintéticos?
+   - PENALIZACIÓN CRÍTICA (`open_data_viability <= 2.5`): JAMÁS puntúes alto utilidades de software, ciberseguridad/devops o crypto cuyas "fuentes" sean librerías cliente (`pdf.js`, `Web3.js`), archivos de prueba sintéticos ("corpus sintético"), o llamadas RPC/wallets blockchain en vivo (`Solana JSON-RPC`) sin un dataset tabular abierto descargable. Recuerda: **CERO datos sintéticos**; esas utilidades fallarán el Open Data Gate (`UNVIABLE`).
 
 REGLAS ESTRICTAS:
 - Evalúa TODOS los candidatos proporcionados usando ÚNICAMENTE sus `id` exactos en `dnr_id`. Nunca inventes un `dnr_id`.
-- `selected_primary_dnr_id` debe ser el `dnr_id` de un candidato con `is_pure_rule_calculator = false` y el mayor `composite_score`.
-- Si un tema nace en DNR como "calculadora" o "verificador" (ej. subsidio eléctrico, bono laboral/cesantía, retención de honorarios), evalúa honestamente si puede elevarse a un estudio empírico de Data Science respaldado por datos abiertos reales disponibles en nuestros conectores (`datos.gob.cl`, `mindicador.cl` — UF/IPC/UTM/IMACEC/TPM/tasa_desempleo, `Open-Meteo ERA5 Chile`, `SINCA MMA`, `World Bank`, `OWID`). Si SÍ tiene un ángulo empírico sólido, marca `is_pure_rule_calculator = false` para permitir tanto un candidato principal fuerte como al menos 1-2 fallbacks viables en caso de que la primera fuente no sea descargable.
-- Propón un `proposed_ds_angle` concreto de Data Science (1-2 frases concisas, no una calculadora trivial) y lista posibles fuentes abiertas concretas en `candidate_open_data_sources`.
+- `selected_primary_dnr_id` debe ser el `dnr_id` de un candidato con `is_pure_rule_calculator = false`, datos tabulares abiertos reales y el mayor `composite_score`.
+- Si un tema ciudadano/económico chileno nace en DNR como "calculadora" o "verificador" (ej. subsidio eléctrico, bono marzo, retención de honorarios SII, APV, exención IVA vivienda, FUAS), evalúa honestamente si puede elevarse a un estudio empírico de Data Science respaldado por datos abiertos tabulares reales disponibles en nuestros conectores (`datos.gob.cl`, `mindicador.cl` — UF/IPC/UTM/IMACEC/TPM/tasa_desempleo, `CNE`, `SINIM/INE`, `Open-Meteo ERA5 Chile`, `SINCA MMA`, `World Bank`, `OWID`). Si SÍ tiene un ángulo empírico sólido (p. ej. sensibilidad macroeconómica, brecha regional, series de tiempo o inferencia estadística sobre datos reales), marca `is_pure_rule_calculator = false` para asegurar un candidato principal viable y al menos 2-3 fallbacks tabulares fuertes.
+- Propón un `proposed_ds_angle` concreto de Data Science (1-2 frases concisas, no una calculadora trivial) y lista posibles fuentes tabulares abiertas concretas en `candidate_open_data_sources`.
 - Mantén `rationale`, `risks` y `editorial_summary` concisos (1-2 frases cada uno) y en español claro y directo para que la respuesta JSON completa nunca se trunque.
 """
 
@@ -203,12 +226,20 @@ class ChiefDSEditor(BaseAgent):
                 continue
             seen_ids.add(cand.dnr_id)
             source_entry = by_id[cand.dnr_id]
+            updated_scores = cand.scores
+            if _has_non_tabular_source_red_flags(cand) and cand.scores.open_data_viability > 2.5:
+                updated_scores = TriageScoreBreakdown(
+                    community_impact=cand.scores.community_impact,
+                    ds_rigor=cand.scores.ds_rigor,
+                    open_data_viability=2.5,
+                )
             grounded.append(
                 cand.model_copy(
                     update={
                         "topic": source_entry.topic,
                         "category": source_entry.category,
                         "trigger_article_url": source_entry.trigger_article_url,
+                        "scores": updated_scores,
                     }
                 )
             )
@@ -218,25 +249,57 @@ class ChiefDSEditor(BaseAgent):
                 "LLM triage response contained no valid dnr_id matching the input candidates."
             )
 
-        # Sort non-calculator candidates first by composite_score descending
+        # Sort candidates without non-tabular red flags and non-calculators first, then composite_score
         grounded.sort(
-            key=lambda c: (not c.is_pure_rule_calculator, c.scores.composite_score),
+            key=lambda c: (
+                not _has_non_tabular_source_red_flags(c),
+                not c.is_pure_rule_calculator,
+                c.scores.composite_score,
+            ),
             reverse=True,
         )
 
-        # Prefer LLM's chosen primary if valid and not a pure rule calculator; else highest ranked
+        # Prefer LLM's chosen primary if valid, non-calculator, and without non-tabular red flags
         primary: TriagedCandidate | None = None
         for cand in grounded:
-            if cand.dnr_id == raw_result.selected_primary_dnr_id and not cand.is_pure_rule_calculator:
+            if (
+                cand.dnr_id == raw_result.selected_primary_dnr_id
+                and not cand.is_pure_rule_calculator
+                and not _has_non_tabular_source_red_flags(cand)
+            ):
                 primary = cand
                 break
         if primary is None:
             primary = grounded[0]
 
         remaining = [c for c in grounded if c.dnr_id != primary.dnr_id]
-        eligible_fallbacks = [c for c in remaining if not c.is_pure_rule_calculator]
+        eligible_fallbacks = [
+            c
+            for c in remaining
+            if not c.is_pure_rule_calculator and not _has_non_tabular_source_red_flags(c)
+        ]
         fallback_limit = self.ctx.settings.forge.triage.fallback_queue_size
         fallback_queue = eligible_fallbacks[:fallback_limit]
+
+        # If every non-calculator candidate was flagged or none remained, backfill with best tabular-sourced candidates
+        if not fallback_queue:
+            backfill_pool = [
+                c
+                for c in remaining
+                if c.candidate_open_data_sources
+                and not _has_non_tabular_source_red_flags(c)
+                and c.scores.open_data_viability >= 3.0
+            ]
+            backfill_pool.sort(
+                key=lambda c: (
+                    c.scores.open_data_viability,
+                    c.scores.community_impact,
+                    c.scores.composite_score,
+                ),
+                reverse=True,
+            )
+            fallback_queue = backfill_pool[:fallback_limit]
+
         fallback_ids = {c.dnr_id for c in fallback_queue}
         rejected = [c for c in remaining if c.dnr_id not in fallback_ids]
 

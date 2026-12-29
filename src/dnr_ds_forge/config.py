@@ -29,7 +29,7 @@ class TriageWeightsConfig(BaseModel):
 class TriageConfig(BaseModel):
     weights: TriageWeightsConfig = Field(default_factory=TriageWeightsConfig)
     min_composite_score: float = 6.5
-    fallback_queue_size: int = 2
+    fallback_queue_size: int = 3
 
 
 class IntakeConfig(BaseModel):

@@ -261,3 +261,123 @@ def test_engine_runs_intake_triage_framing_and_persists_checkpoint(tmp_path: Pat
     reloaded = RunCheckpoint.load(result.checkpoint_path)
     assert reloaded.run_id == "test_layer1_run"
     assert PipelinePhase.FRAMING in reloaded.completed_phases
+
+
+def test_triage_demotes_non_tabular_dev_crypto_utilities_and_backfills_fallbacks(tmp_path: Path) -> None:
+    """Reproduces run 52635225905: pdf.js/synthetic and Solana JSON-RPC are demoted below real tabular topics."""
+    from dnr_ds_forge.agents.base import AgentContext
+    from dnr_ds_forge.agents.triage_editor import (
+        ChiefDSEditor,
+        _has_non_tabular_source_red_flags,
+        _LLMTriageResponse,
+    )
+    from dnr_ds_forge.contracts.dnr_models import DNRHistoryEntry
+
+    def _entry(dnr_id: str, topic: str, category: str) -> DNRHistoryEntry:
+        return DNRHistoryEntry(
+            id=dnr_id,
+            timestamp="2026-12-28T12:00:00Z",
+            topic=topic,
+            category=category,
+            trigger_article_url=f"https://example.org/{dnr_id}",
+            evaluation_status="accepted",
+            publication_status="unpublished",
+        )
+
+    by_id = {
+        "2026-12-25-001": _entry("2026-12-25-001", "Verificador PDF Redaction", "Tecnología & IA"),
+        "2026-12-27-002": _entry("2026-12-27-002", "Solana Dead Token Rent Reclaimer", "Tecnología & IA"),
+        "2026-12-27-001": _entry("2026-12-27-001", "Subsidio Eléctrico 2027", "Consumo & Bolsillo"),
+        "2026-12-28-003": _entry("2026-12-28-003", "Retención Honorarios SII", "Economía & Finanzas"),
+        "2026-12-29-001": _entry("2026-12-29-001", "Bono Marzo 2027", "Consumo & Bolsillo"),
+    }
+
+    pdf_cand = TriagedCandidate(
+        dnr_id="2026-12-25-001",
+        topic="placeholder",
+        scores=TriageScoreBreakdown(community_impact=8.5, ds_rigor=8.0, open_data_viability=8.0),
+        is_pure_rule_calculator=False,
+        proposed_ds_angle="Auditar cajas negras en PDFs con pdf.js.",
+        candidate_open_data_sources=[
+            "Mozilla pdf.js (librería open source)",
+            "Corpus de PDFs de prueba sintéticos y reales (datos.gob.cl)",
+        ],
+        rationale="Herramienta técnica global.",
+    )
+    solana_cand = TriagedCandidate(
+        dnr_id="2026-12-27-002",
+        topic="placeholder",
+        scores=TriageScoreBreakdown(community_impact=6.0, ds_rigor=6.5, open_data_viability=7.0),
+        is_pure_rule_calculator=False,
+        proposed_ds_angle="Indexar cuentas SPL Token vía RPC.",
+        candidate_open_data_sources=["Solana JSON-RPC Mainnet", "Solana Web3.js / SPL Token Program"],
+        rationale="Nicho crypto.",
+    )
+    subsidio_cand = TriagedCandidate(
+        dnr_id="2026-12-27-001",
+        topic="placeholder",
+        scores=TriageScoreBreakdown(community_impact=9.0, ds_rigor=3.5, open_data_viability=4.5),
+        is_pure_rule_calculator=True,
+        proposed_ds_angle="Impacto de UF e IPC en descuentos eléctricos.",
+        candidate_open_data_sources=["mindicador.cl (UF/IPC/TPM)", "CNE"],
+        rationale="Alto impacto ciudadano.",
+    )
+    honorarios_cand = TriagedCandidate(
+        dnr_id="2026-12-28-003",
+        topic="placeholder",
+        scores=TriageScoreBreakdown(community_impact=7.5, ds_rigor=3.0, open_data_viability=4.0),
+        is_pure_rule_calculator=True,
+        proposed_ds_angle="Poder adquisitivo real con retención SII e IPC.",
+        candidate_open_data_sources=["SII Boletas Honorarios", "mindicador.cl"],
+        rationale="Relevante para independientes.",
+    )
+    bono_cand = TriagedCandidate(
+        dnr_id="2026-12-29-001",
+        topic="placeholder",
+        scores=TriageScoreBreakdown(community_impact=9.5, ds_rigor=3.0, open_data_viability=4.0),
+        is_pure_rule_calculator=True,
+        proposed_ds_angle="Cobertura histórica de beneficios familiares.",
+        candidate_open_data_sources=["Portal Aporte Familiar (IPS)"],
+        rationale="Impacto masivo en Chile.",
+    )
+
+    assert _has_non_tabular_source_red_flags(pdf_cand) is True
+    assert _has_non_tabular_source_red_flags(solana_cand) is True
+    assert _has_non_tabular_source_red_flags(subsidio_cand) is False
+
+    settings = _make_settings(tmp_path)
+    ctx = AgentContext(
+        run_id="r_triage_fix",
+        run_dir=tmp_path / "runs" / "r_triage_fix",
+        artifacts_dir=tmp_path / "runs" / "r_triage_fix" / "artifacts",
+        settings=settings,
+        router=_StubRouter(),  # type: ignore[arg-type]
+        checkpoint=RunCheckpoint(run_id="r_triage_fix"),
+    )
+    editor = ChiefDSEditor(ctx)
+    now = datetime(2026, 12, 29, 23, 0, 0, tzinfo=UTC)
+    artifact = editor._normalize_artifact(
+        raw_result=_LLMTriageResponse(
+            selected_primary_dnr_id="2026-12-25-001",
+            ranked_candidates=[pdf_cand, solana_cand, subsidio_cand, honorarios_cand, bono_cand],
+            editorial_summary="Resumen editorial de prueba para validar democión de utilidades no tabulares.",
+        ),
+        by_id=by_id,
+        window_start_utc=now,
+        window_end_utc=now,
+    )
+
+    # Primary and fallback_queue must NOT contain the non-tabular dev/crypto utilities
+    assert artifact.selected_primary.dnr_id in {"2026-12-27-001", "2026-12-29-001"}
+    fallback_ids = [c.dnr_id for c in artifact.fallback_queue]
+    assert "2026-12-25-001" not in fallback_ids
+    assert "2026-12-27-002" not in fallback_ids
+    assert len(fallback_ids) == 2
+
+    # Demoted dev/crypto utilities must have open_data_viability capped at <= 2.5 in rejected_candidates
+    rejected_by_id = {c.dnr_id: c for c in artifact.rejected_candidates}
+    assert "2026-12-25-001" in rejected_by_id
+    assert "2026-12-27-002" in rejected_by_id
+    assert rejected_by_id["2026-12-25-001"].scores.open_data_viability == 2.5
+    assert rejected_by_id["2026-12-27-002"].scores.open_data_viability == 2.5
+
