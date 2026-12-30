@@ -7,8 +7,9 @@ import csv
 import json
 import math
 import re
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -20,8 +21,8 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     EDAReportArtifact,
     ProblemSpecArtifact,
 )
+from dnr_ds_forge.llm.router import AllProvidersFailedError
 from dnr_ds_forge.sandbox.code_runner import CommandResult, SandboxCodeRunner
-from dnr_ds_forge.sandbox.venv_manager import sanitize_extra_packages
 from dnr_ds_forge.tools.http_data_inspector import inspect_tabular_file
 
 CODEGEN_SYSTEM_PROMPT = """\
@@ -75,6 +76,47 @@ DICTIONARY_SYSTEM_PROMPT = """\
 Eres un Principal Data Scientist redactando descripciones claras y honestas en español para el diccionario de datos (`DATA_DICTIONARY.md`) y los hallazgos preliminares del EDA.
 Regla absoluta: respeta fielmente los nombres de columnas y las cifras exactas entregadas en `eda_summary`; jamás inventes columnas ni estadísticas.
 """
+
+
+PLAN_SYSTEM_PROMPT = """\
+Eres un Senior Data Engineer diseñando un plan declarativo compacto de limpieza y preparación de datos (`CleaningPlan`) que será compilado por un motor Python determinista, libre de datos sintéticos y 100% reproducible.
+
+NO escribas código Python. Devuelve EXCLUSIVAMENTE un objeto JSON `CleaningPlan` compacto usando las rutas exactas (`relative_path`) y nombres de columnas observados en `raw_file_previews`.
+
+REGLAS ESTRICTAS:
+1. `primary_file`: ruta exacta `relative_path` del archivo crudo principal más rico y alineado con `executive_question`.
+2. `combine_strategy`:
+   - `"mindicador_monthly_wide"`: solo cuando hay 2 o más series de `mindicador` con columnas `fecha`, `indicador`, `valor` para alinearlas mensualmente en formato ancho.
+   - `"left_join_on_key"`: solo cuando `primary_file` y `secondary_files` comparten una llave de grano real idéntica (ej. `comuna`, `iso_code`, `fecha`, `year`) y aportan variables complementarias. Si los granos son incompatibles (ej. corte transversal comunal vs serie nacional), usa `"single_primary"`.
+   - `"single_primary"`: opción por defecto segura cuando hay un archivo principal suficiente o granos incompatibles.
+3. `rename_columns` (opcional): mapeo de nombre original/snake_case a `snake_case` ASCII claro (`[a-z][a-z0-9_]*`).
+4. `drop_columns` (opcional): columnas irrelevantes (ej. URLs, notas administrativas o constantes).
+5. `derived_columns` (opcional, máx 4): solo transformaciones aritméticas seguras (`ratio`, `diff`, `pct_diff`, `sum`, `product`) sobre dos columnas numéricas reales (evita crear columnas perfectamente colineales con las ya existentes).
+"""
+
+
+class CleaningDerivedColumn(BaseModel):
+    """Safe declarative arithmetic column compiled by the deterministic cleaning engine."""
+
+    name: str = Field(min_length=2, max_length=64)
+    op: Literal["ratio", "diff", "pct_diff", "sum", "product"]
+    left_column: str = Field(min_length=1)
+    right_column: str = Field(min_length=1)
+
+
+class CleaningPlan(BaseModel):
+    """Compact declarative cleaning specification (~250-450 tokens) compiled deterministically."""
+
+    primary_file: str = Field(min_length=1)
+    combine_strategy: Literal["single_primary", "mindicador_monthly_wide", "left_join_on_key"] = (
+        "single_primary"
+    )
+    secondary_files: list[str] = Field(default_factory=list, max_length=5)
+    join_key: str | None = None
+    rename_columns: dict[str, str] = Field(default_factory=dict)
+    drop_columns: list[str] = Field(default_factory=list, max_length=20)
+    derived_columns: list[CleaningDerivedColumn] = Field(default_factory=list, max_length=4)
+    rationale: str = ""
 
 
 class DataPrepCodeBundle(BaseModel):
@@ -243,18 +285,168 @@ def test_numeric_columns_contain_no_infinite_values() -> None:
 '''
 
 
-def _render_deterministic_fallback_clean_py(
+def _host_to_snake_case(raw: str, fallback: str = "col") -> str:
+    """Convert any raw column header into clean ASCII snake_case matching `[a-z][a-z0-9_]*`."""
+    text = unicodedata.normalize("NFKD", str(raw or "")).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^a-zA-Z0-9]+", "_", text.strip().lower()).strip("_")
+    if not text or not text[0].isalpha():
+        text = f"col_{text or fallback}"
+    return text[:60]
+
+
+def _preview_is_mindicador_long(preview: dict[str, Any]) -> bool:
+    cols = {_host_to_snake_case(str(c)) for c in (preview.get("column_names") or [])}
+    return {"fecha", "indicador", "valor"}.issubset(cols)
+
+
+def _infer_default_cleaning_plan(
     raw_previews: list[dict[str, Any]],
     *,
     min_clean_rows: int = 15,
+) -> CleaningPlan:
+    """Deterministically infer a safe CleaningPlan directly from verified raw file previews."""
+    if not raw_previews:
+        raise ValueError("No verified raw file previews available to infer CleaningPlan.")
+
+    mindicador_files = [p for p in raw_previews if _preview_is_mindicador_long(p)]
+    if len(mindicador_files) >= 2 and len(mindicador_files) == len(raw_previews):
+        ordered = sorted(mindicador_files, key=lambda p: int(p.get("row_count") or 0), reverse=True)
+        return CleaningPlan(
+            primary_file=str(ordered[0]["relative_path"]),
+            combine_strategy="mindicador_monthly_wide",
+            secondary_files=[str(p["relative_path"]) for p in ordered[1:5]],
+            rationale="Alineación mensual determinista de múltiples series de mindicador.cl.",
+        )
+
+    best = max(
+        raw_previews,
+        key=lambda p: (
+            1
+            if (not _preview_is_mindicador_long(p) and int(p.get("row_count") or 0) >= min_clean_rows)
+            else 0,
+            int(p.get("row_count") or 0),
+            len(p.get("column_names") or []),
+        ),
+    )
+    return CleaningPlan(
+        primary_file=str(best["relative_path"]),
+        combine_strategy="single_primary",
+        secondary_files=[],
+        rationale="Selección determinista del archivo verificado principal más completo.",
+    )
+
+
+def _sanitize_cleaning_plan(
+    *,
+    plan: CleaningPlan,
+    raw_previews: list[dict[str, Any]],
+    min_clean_rows: int = 15,
+) -> CleaningPlan:
+    """Validate and repair an LLM-proposed CleaningPlan against ground-truth raw file previews."""
+    default_plan = _infer_default_cleaning_plan(raw_previews, min_clean_rows=min_clean_rows)
+    by_path = {str(p["relative_path"]): p for p in raw_previews}
+    by_basename = {Path(str(p["relative_path"])).name.lower(): str(p["relative_path"]) for p in raw_previews}
+
+    def _resolve_file(candidate: str | None) -> str | None:
+        if not candidate:
+            return None
+        cleaned = candidate.strip()
+        if cleaned in by_path:
+            return cleaned
+        return by_basename.get(Path(cleaned).name.lower())
+
+    primary_file = _resolve_file(plan.primary_file) or default_plan.primary_file
+    secondary_files: list[str] = []
+    for raw_sec in plan.secondary_files:
+        resolved = _resolve_file(raw_sec)
+        if resolved and resolved != primary_file and resolved not in secondary_files:
+            secondary_files.append(resolved)
+
+    combine_strategy = plan.combine_strategy
+    join_key = _host_to_snake_case(plan.join_key) if plan.join_key else None
+    if combine_strategy == "mindicador_monthly_wide":
+        mindicador_paths = [str(p["relative_path"]) for p in raw_previews if _preview_is_mindicador_long(p)]
+        if len(mindicador_paths) < 2:
+            combine_strategy = "single_primary"
+            secondary_files = []
+        else:
+            if primary_file not in mindicador_paths:
+                primary_file = mindicador_paths[0]
+            secondary_files = [p for p in mindicador_paths if p != primary_file][:5]
+            join_key = None
+    elif combine_strategy == "left_join_on_key":
+        if not secondary_files or not join_key:
+            combine_strategy = "single_primary"
+            secondary_files = []
+            join_key = None
+    else:
+        secondary_files = []
+        join_key = None
+
+    rename_clean: dict[str, str] = {}
+    used_targets: set[str] = set()
+    for src_col, dst_col in list(plan.rename_columns.items())[:25]:
+        src_snake = _host_to_snake_case(src_col)
+        dst_snake = _host_to_snake_case(dst_col)
+        if src_snake != dst_snake and dst_snake not in used_targets:
+            rename_clean[src_snake] = dst_snake
+            used_targets.add(dst_snake)
+
+    drop_clean: list[str] = []
+    for raw_drop in plan.drop_columns[:20]:
+        col_snake = _host_to_snake_case(raw_drop)
+        if col_snake != join_key and col_snake not in drop_clean:
+            drop_clean.append(col_snake)
+
+    derived_clean: list[CleaningDerivedColumn] = []
+    used_derived: set[str] = set()
+    for idx, item in enumerate(plan.derived_columns[:4]):
+        name_snake = _host_to_snake_case(item.name, fallback=f"derived_{idx}")
+        left_snake = _host_to_snake_case(item.left_column)
+        right_snake = _host_to_snake_case(item.right_column)
+        if left_snake == right_snake or name_snake in used_derived:
+            continue
+        used_derived.add(name_snake)
+        derived_clean.append(
+            CleaningDerivedColumn(
+                name=name_snake,
+                op=item.op,
+                left_column=left_snake,
+                right_column=right_snake,
+            )
+        )
+
+    return CleaningPlan(
+        primary_file=primary_file,
+        combine_strategy=combine_strategy,
+        secondary_files=secondary_files,
+        join_key=join_key,
+        rename_columns=rename_clean,
+        drop_columns=drop_clean,
+        derived_columns=derived_clean,
+        rationale=plan.rationale or default_plan.rationale,
+    )
+
+
+def _render_plan_clean_py(
+    raw_previews: list[dict[str, Any]],
+    *,
+    plan: CleaningPlan | None = None,
+    min_clean_rows: int = 15,
 ) -> str:
-    """Render a pure-stdlib, zero-synthetic-data deterministic `src/data/clean.py` fallback.
+    """Compile a sanitized CleaningPlan (or default plan) into a pure-stdlib deterministic `src/data/clean.py`.
 
     Handles Chilean government CSV banner preambles (`header_row_index`), Chilean/European
     thousands-dot numbers (`7.834`, `1.581.397`), footer totals (`Total Nacional ...`),
     World Bank / REST JSON, XLSX (via lazy openpyxl), multi-file `mindicador` monthly
-    alignment, hierarchical aggregate removal, and collinear deduplication.
+    alignment, safe `left_join_on_key`, renames, drops, arithmetic derived columns,
+    hierarchical aggregate removal, and collinear deduplication.
     """
+    effective_plan = (
+        _sanitize_cleaning_plan(plan=plan, raw_previews=raw_previews, min_clean_rows=min_clean_rows)
+        if plan is not None
+        else _infer_default_cleaning_plan(raw_previews, min_clean_rows=min_clean_rows)
+    )
     specs_literal = json.dumps(
         [
             {
@@ -270,7 +462,8 @@ def _render_deterministic_fallback_clean_py(
         ensure_ascii=False,
         indent=2,
     )
-    return f'''"""Deterministic open-data cleaning and honest EDA pipeline (pure stdlib, real data only)."""
+    plan_json = json.dumps(effective_plan.model_dump(mode="json"), ensure_ascii=False, indent=2)
+    return f'''"""Spec-driven deterministic open-data cleaning and honest EDA pipeline (pure stdlib, real data only)."""
 
 from __future__ import annotations
 
@@ -290,6 +483,7 @@ PROCESSED_CSV = PROCESSED_DIR / "dataset_clean.csv"
 EDA_SUMMARY_PATH = PROCESSED_DIR / "eda_summary.json"
 MIN_CLEAN_ROWS = {int(min_clean_rows)}
 RAW_SPECS: list[dict[str, Any]] = {specs_literal}
+CLEANING_PLAN: dict[str, Any] = json.loads({plan_json!r})
 
 _NULL_TOKENS = {{"", "nan", "na", "n/a", "null", "none", "inf", "-inf", "+inf"}}
 _MACRO_AGGREGATES = {{
@@ -477,16 +671,34 @@ def _is_mindicador_long(cols: list[str]) -> bool:
     return {{"fecha", "indicador", "valor"}}.issubset(set(cols))
 
 
+def _norm_join_val(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    m = _ISO_DATE_RE.search(text)
+    if m:
+        return m.group(1)
+    return text
+
+
 def _combine_tables(
-    tables: list[tuple[list[str], list[dict[str, Any]]]]
+    named_tables: list[tuple[str, list[str], list[dict[str, Any]]]]
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    non_empty = [(c, r) for c, r in tables if c and r]
+    non_empty = [(p, c, r) for p, c, r in named_tables if c and r]
     if not non_empty:
         raise RuntimeError("No non-empty verified raw datasets could be loaded.")
 
-    if len(non_empty) >= 2 and all(_is_mindicador_long(c) for c, _ in non_empty):
+    strategy = str(CLEANING_PLAN.get("combine_strategy") or "single_primary")
+    primary_path = str(CLEANING_PLAN.get("primary_file") or "")
+    secondary_paths = set(CLEANING_PLAN.get("secondary_files") or [])
+    join_key = CLEANING_PLAN.get("join_key")
+    by_path = {{p: (c, r) for p, c, r in non_empty}}
+
+    # 1. Mindicador multi-series monthly wide alignment
+    mindicador_tables = [(p, c, r) for p, c, r in non_empty if _is_mindicador_long(c)]
+    if (strategy == "mindicador_monthly_wide" and len(mindicador_tables) >= 2) or (
+        len(non_empty) >= 2 and len(mindicador_tables) == len(non_empty)
+    ):
         by_indicator: dict[str, dict[str, list[float]]] = {{}}
-        for _, rows in non_empty:
+        for _, _, rows in mindicador_tables:
             for row in rows:
                 m = _ISO_DATE_RE.search(str(row.get("fecha") or ""))
                 val = _parse_float(row.get("valor"))
@@ -509,14 +721,19 @@ def _combine_tables(
                 ]
                 return merged_cols, merged_rows
 
-    best_cols, best_rows = max(
-        non_empty,
-        key=lambda item: (
-            1 if not _is_mindicador_long(item[0]) and len(item[1]) >= MIN_CLEAN_ROWS else 0,
-            len(item[1]),
-            len(item[0]),
-        ),
-    )
+    # 2. Pick primary table (planned primary_file if non-empty, else richest table)
+    if primary_path in by_path:
+        best_cols, best_rows = by_path[primary_path]
+    else:
+        _, best_cols, best_rows = max(
+            non_empty,
+            key=lambda item: (
+                1 if not _is_mindicador_long(item[1]) and len(item[2]) >= MIN_CLEAN_ROWS else 0,
+                len(item[2]),
+                len(item[1]),
+            ),
+        )
+
     if _is_mindicador_long(best_cols):
         out_cols = [c for c in ("fecha", "indicador", "valor", "unidad_medida") if c in best_cols]
         out_rows = []
@@ -531,7 +748,110 @@ def _combine_tables(
             out_rows.append(item)
         out_rows.sort(key=lambda r: str(r["fecha"]))
         return out_cols, out_rows
-    return list(best_cols), [dict(r) for r in best_rows]
+
+    merged_cols = list(best_cols)
+    merged_rows = [dict(r) for r in best_rows]
+
+    # 3. Safe non-inflating left_join_on_key against secondary_files
+    if strategy == "left_join_on_key" and join_key and join_key in merged_cols:
+        for sec_path in sorted(secondary_paths):
+            if sec_path not in by_path:
+                continue
+            sec_cols, sec_rows = by_path[sec_path]
+            if join_key not in sec_cols:
+                continue
+            sec_lookup: dict[str, dict[str, Any]] = {{}}
+            for sr in sec_rows:
+                k = _norm_join_val(sr.get(join_key))
+                if k and k not in sec_lookup:
+                    sec_lookup[k] = sr
+            new_sec_cols = [c for c in sec_cols if c != join_key and c not in merged_cols]
+            if not new_sec_cols:
+                continue
+            matched = sum(1 for mr in merged_rows if _norm_join_val(mr.get(join_key)) in sec_lookup)
+            if matched / max(len(merged_rows), 1) < 0.55:
+                continue
+            for mr in merged_rows:
+                hit = sec_lookup.get(_norm_join_val(mr.get(join_key)))
+                for nc in new_sec_cols:
+                    mr[nc] = hit.get(nc, "") if hit is not None else ""
+            merged_cols.extend(new_sec_cols)
+
+    return merged_cols, merged_rows
+
+
+def _apply_plan_columns(
+    cols: list[str],
+    rows: list[dict[str, Any]],
+    numeric_cols: set[str],
+) -> tuple[list[str], list[dict[str, Any]], set[str]]:
+    """Apply planned renames, safe drops, and declarative arithmetic derived columns."""
+    rename_map: dict[str, str] = CLEANING_PLAN.get("rename_columns") or {{}}
+    if rename_map:
+        new_cols: list[str] = []
+        used: set[str] = set()
+        actual_rename: dict[str, str] = {{}}
+        for c in cols:
+            target = rename_map.get(c, c)
+            if target in used:
+                target = c
+            used.add(target)
+            new_cols.append(target)
+            if target != c:
+                actual_rename[c] = target
+        if actual_rename:
+            for r in rows:
+                for old_k, new_k in actual_rename.items():
+                    r[new_k] = r.pop(old_k, "")
+            numeric_cols = {{actual_rename.get(c, c) for c in numeric_cols}}
+            cols = new_cols
+
+    drop_set = set(CLEANING_PLAN.get("drop_columns") or [])
+    if drop_set:
+        remaining = [c for c in cols if c not in drop_set]
+        if len(remaining) >= 2:
+            cols = remaining
+            numeric_cols = numeric_cols & set(cols)
+
+    for dspec in CLEANING_PLAN.get("derived_columns") or []:
+        dname = str(dspec.get("name") or "").strip()
+        op = str(dspec.get("op") or "")
+        lcol = str(dspec.get("left_column") or "")
+        rcol = str(dspec.get("right_column") or "")
+        if not dname or dname in cols or lcol not in numeric_cols or rcol not in numeric_cols:
+            continue
+        vals: list[float | str] = []
+        valid_count = 0
+        for r in rows:
+            lv = r.get(lcol)
+            rv = r.get(rcol)
+            if not isinstance(lv, (int, float)) or not isinstance(rv, (int, float)):
+                vals.append("")
+                continue
+            lf, rf = float(lv), float(rv)
+            out_v: float | None = None
+            if op == "diff":
+                out_v = lf - rf
+            elif op == "sum":
+                out_v = lf + rf
+            elif op == "product":
+                out_v = lf * rf
+            elif op == "ratio" and abs(rf) > 1e-12:
+                out_v = lf / rf
+            elif op == "pct_diff" and abs(rf) > 1e-12:
+                out_v = 100.0 * (lf - rf) / rf
+            if out_v is not None and math.isfinite(out_v):
+                vals.append(round(out_v, 6))
+                valid_count += 1
+            else:
+                vals.append("")
+        if valid_count >= max(MIN_CLEAN_ROWS, int(0.6 * len(rows))):
+            for r, v in zip(rows, vals, strict=False):
+                r[dname] = v
+            cols.append(dname)
+            numeric_cols.add(dname)
+
+    return cols, rows, numeric_cols
 
 
 def _is_footer_or_aggregate(val: str) -> bool:
@@ -591,6 +911,9 @@ def _clean_table(
             for r in filtered_rows:
                 p = _parse_float(r.get(col))
                 r[col] = p if p is not None else ""
+
+    # Apply planned renames, drops, and derived columns BEFORE sparse/collinearity hygiene gates
+    cols, filtered_rows, numeric_cols = _apply_plan_columns(cols, filtered_rows, numeric_cols)
 
     # Drop 100%-null columns and sparse (>50% missing) numeric metric columns
     keep_cols: list[str] = []
@@ -654,7 +977,7 @@ def _clean_table(
 
 def run_cleaning_pipeline() -> dict[str, Any]:
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    raw_tables = [_load_one_raw(spec) for spec in RAW_SPECS]
+    raw_tables = [(str(spec["relative_path"]), *_load_one_raw(spec)) for spec in RAW_SPECS]
     combined_cols, combined_rows = _combine_tables(raw_tables)
     cols, rows, numeric_cols = _clean_table(combined_cols, combined_rows)
     if len(rows) < MIN_CLEAN_ROWS:
@@ -765,6 +1088,15 @@ if __name__ == "__main__":
     result = run_cleaning_pipeline()
     print(f"Cleaned {{result['row_count_clean']}} rows x {{result['column_count']}} cols.")
 '''
+
+
+def _render_deterministic_fallback_clean_py(
+    raw_previews: list[dict[str, Any]],
+    *,
+    min_clean_rows: int = 15,
+) -> str:
+    """Backward-compatible wrapper rendering the default deterministic `src/data/clean.py`."""
+    return _render_plan_clean_py(raw_previews, plan=None, min_clean_rows=min_clean_rows)
 
 
 def _render_deterministic_fetch_py() -> str:
@@ -1159,6 +1491,64 @@ def _build_raw_file_previews(
     return previews
 
 
+def _build_deterministic_dictionary_narrative(
+    *,
+    problem_spec: ProblemSpecArtifact,
+    manifest: DataManifestArtifact,
+    eda_summary: dict[str, Any],
+) -> DataDictionaryNarrative:
+    """Build a truthful Spanish DataDictionaryNarrative strictly from computed EDA metrics."""
+    row_count = int(eda_summary.get("row_count_clean") or 0)
+    col_count = int(eda_summary.get("column_count") or 0)
+    coverage = eda_summary.get("temporal_coverage") or "sin columna temporal explícita"
+    sources = ", ".join(sorted({vf.source_name for vf in manifest.verified_files})) or "fuentes abiertas verificadas"
+
+    raw_cols = [c for c in (eda_summary.get("columns") or []) if isinstance(c, dict) and c.get("name")]
+    col_docs: list[ColumnDocumentation] = []
+    for c in raw_cols[:40]:
+        cname = str(c["name"])
+        dtype = str(c.get("dtype") or "string")
+        col_docs.append(
+            ColumnDocumentation(
+                name=cname,
+                description=f"Variable `{cname}` procesada a partir de datos abiertos reales ({dtype}).",
+                unit_or_format=dtype,
+                source_and_transformation=f"Fuente verificada ({sources}); normalizada en `src/data/clean.py`.",
+            )
+        )
+    if not col_docs:
+        col_docs.append(
+            ColumnDocumentation(
+                name="dataset_clean",
+                description="Tabla consolidada a partir de fuentes abiertas verificadas.",
+                unit_or_format="tabular",
+                source_and_transformation=f"Fuente verificada ({sources}).",
+            )
+        )
+
+    findings = [str(f).strip() for f in (eda_summary.get("preliminary_findings") or []) if str(f).strip()]
+    while len(findings) < 2:
+        findings.append(
+            f"El dataset limpio consolida {row_count:,} observaciones reales y {col_count} variables ({coverage})."
+        )
+    outliers = [str(o).strip() for o in (eda_summary.get("outlier_notes") or []) if str(o).strip()]
+
+    return DataDictionaryNarrative(
+        dataset_overview=(
+            f"Dataset procesado determinísticamente para '{problem_spec.title}' a partir de {sources}, "
+            f"con {row_count:,} filas verificadas, {col_count} columnas y cobertura {coverage}."
+        ),
+        cleaning_decisions=[
+            "Verificación de integridad SHA-256 contra `data/02_data_manifest.json`.",
+            "Normalización de nombres de columnas a `snake_case` ASCII y parseo numérico reproducible.",
+            "Filtrado de agregados jerárquicos, filas resumen y columnas numéricas duplicadas/colineales.",
+        ],
+        column_docs=col_docs,
+        preliminary_findings=findings[:8],
+        outlier_notes=outliers[:6],
+    )
+
+
 def _render_data_dictionary_md(
     *,
     problem_spec: ProblemSpecArtifact,
@@ -1288,8 +1678,10 @@ class DataPrepEDAAgent(BaseAgent):
         # 1. Inspect ground-truth schemas & sample rows of verified raw files
         raw_previews = _build_raw_file_previews(resolved_workspace, data_manifest)
 
-        # 2. Ask LLM to generate fetch.py, clean.py, and tests/test_data_schema.py
-        gen_payload = {
+        # 2. Spec-Driven DataPrep: ask LLM for a compact declarative CleaningPlan (~250-450 tokens),
+        # sanitize against real disk previews, and compile deterministically into src/data/clean.py.
+        min_clean_rows = min(15, self.ctx.settings.forge.sandbox.min_verified_rows)
+        plan_payload = {
             "problem_spec": {
                 "project_slug": problem_spec.project_slug,
                 "title": problem_spec.title,
@@ -1299,45 +1691,65 @@ class DataPrepEDAAgent(BaseAgent):
                 "recommended_split_strategy": problem_spec.recommended_split_strategy,
             },
             "raw_file_previews": raw_previews,
-            "min_clean_rows": min(15, self.ctx.settings.forge.sandbox.min_verified_rows),
+            "min_clean_rows": min_clean_rows,
         }
         user_prompt = (
-            "Genera `clean_py` (`src/data/clean.py`) y `test_data_schema_py` (`tests/test_data_schema.py`) "
-            "para procesar estos archivos crudos reales en el workspace:\n\n"
-            f"{json.dumps(gen_payload, indent=2, ensure_ascii=False)}"
+            "Diseña un `CleaningPlan` declarativo (sin código Python) usando exclusivamente las "
+            "rutas `relative_path` y columnas reales observadas en `raw_file_previews`:\n\n"
+            f"{json.dumps(plan_payload, indent=2, ensure_ascii=False)}"
         )
-        bundle, _ = self.call_structured(
-            tier=CapabilityTier.CODING,
-            system_prompt=CODEGEN_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            response_model=DataPrepCodeBundle,
-            temperature=0.1,
-            max_tokens=8192,
-        )
+        proposed_plan: CleaningPlan | None = None
+        try:
+            proposed_plan, _ = self.call_structured(
+                tier=CapabilityTier.REASONING,
+                system_prompt=PLAN_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                response_model=CleaningPlan,
+                temperature=0.1,
+                max_tokens=1024,
+            )
+        except (ValueError, AllProvidersFailedError) as exc:
+            self.logger.warning(
+                "LLM CleaningPlan failed (%s); inferring deterministic CleaningPlan directly.",
+                exc,
+            )
 
-        # 3. Provision isolated workspace .venv (strict allowlist for LLM extra_packages)
+        if proposed_plan is not None:
+            active_plan = _sanitize_cleaning_plan(
+                plan=proposed_plan,
+                raw_previews=raw_previews,
+                min_clean_rows=min_clean_rows,
+            )
+        else:
+            active_plan = _infer_default_cleaning_plan(
+                raw_previews,
+                min_clean_rows=min_clean_rows,
+            )
+
+        # 3. Provision isolated workspace .venv (deterministic base DS packages only)
         if install_deps:
-            safe_extra = sanitize_extra_packages(bundle.extra_packages)
-            runner.venv_manager.ensure_base_ds_packages(extra_packages=safe_extra)
+            runner.venv_manager.ensure_base_ds_packages(extra_packages=[])
         else:
             runner.venv_manager.ensure_venv()
 
-        min_clean_rows = min(15, self.ctx.settings.forge.sandbox.min_verified_rows)
+        # Immutable deterministic fetch.py & tests/test_data_schema.py + compiled clean.py
+        fetch_source = _render_deterministic_fetch_py()
         deterministic_schema_tests = _render_deterministic_data_schema_tests_py(
             min_clean_rows=min_clean_rows
         )
-        effective_schema_tests = (
-            bundle.test_data_schema_py
-            if len((bundle.test_data_schema_py or "").strip()) >= 40
-            else deterministic_schema_tests
-        )
-        initial_files: dict[str, str] = {
-            "src/__init__.py": "",
-            "src/data/__init__.py": "",
-            "src/data/fetch.py": _render_deterministic_fetch_py(),
-            "src/data/clean.py": _ensure_clean_main_guard(bundle.clean_py),
-            "tests/test_data_schema.py": effective_schema_tests,
-        }
+
+        def _compile_prep_files(plan_to_compile: CleaningPlan) -> dict[str, str]:
+            return {
+                "src/__init__.py": "",
+                "src/data/__init__.py": "",
+                "src/data/fetch.py": fetch_source,
+                "src/data/clean.py": _render_plan_clean_py(
+                    raw_previews,
+                    plan=plan_to_compile,
+                    min_clean_rows=min_clean_rows,
+                ),
+                "tests/test_data_schema.py": deterministic_schema_tests,
+            }
 
         processed_csv = resolved_workspace / "data" / "processed" / "dataset_clean.csv"
         eda_summary_path = resolved_workspace / "data" / "processed" / "eda_summary.json"
@@ -1404,10 +1816,7 @@ class DataPrepEDAAgent(BaseAgent):
                     csv_rows = clean_snap["row_count"] if clean_snap else 0
                     keys_found = list(summary_obj.keys())[:15]
                     hint = (
-                        " dataset_clean.csv produced 0 data rows! Check: (1) avoid inner merges across "
-                        "files with incompatible grains/keys (e.g. communal cross-section vs national time series), "
-                        "(2) use skiprows=header_row_index for CSVs with title preambles, "
-                        "(3) strip Chilean thousands-dot separators (e.g. '7.834', '1.581.397') before pd.to_numeric/dropna()."
+                        " dataset_clean.csv produced 0 data rows!"
                         if csv_rows == 0
                         else f" dataset_clean.csv has {csv_rows} rows — write exact integer key 'row_count_clean': {csv_rows} in eda_summary.json."
                     )
@@ -1456,92 +1865,30 @@ class DataPrepEDAAgent(BaseAgent):
                 )
             return test_res
 
-        def _heal_pipeline(
-            attempt_num: int,
-            current_files: dict[str, str],
-            failed_result: CommandResult,
-        ) -> dict[str, str]:
-            compact_schemas = [
-                {
-                    "relative_path": p["relative_path"],
-                    "file_format": p["file_format"],
-                    "encoding": p["encoding"],
-                    "delimiter": p["delimiter"],
-                    "header_row_index": p.get("header_row_index", 0),
-                    **(
-                        {"preamble_lines": p["preamble_lines"]}
-                        if p.get("preamble_lines")
-                        else {}
-                    ),
-                    "column_names": p["column_names"],
-                    "sample_rows": (p.get("sample_rows") or [])[:2],
-                }
-                for p in raw_previews
-            ]
-            clean_snapshot = _inspect_clean_csv_snapshot(processed_csv)
-            clean_snapshot_block = (
-                "Esquema real actual de `data/processed/dataset_clean.csv` generado en este intento:\n"
-                f"{json.dumps(clean_snapshot, ensure_ascii=False)}\n\n"
-                if clean_snapshot is not None
-                else ""
-            )
-            heal_prompt = (
-                f"Intento fallido #{attempt_num}. Comando: {' '.join(failed_result.command)}\n"
-                f"Exit code: {failed_result.returncode} | Timed out: {failed_result.timed_out}\n\n"
-                f"Salida de error:\n{failed_result.combined_output(max_chars=3000)}\n\n"
-                f"Esquema de archivos crudos:\n{json.dumps(compact_schemas, ensure_ascii=False)}\n\n"
-                f"{clean_snapshot_block}"
-                "Archivos actuales:\n"
-                f"--- src/data/clean.py ---\n{current_files['src/data/clean.py']}\n\n"
-                f"--- tests/test_data_schema.py ---\n{current_files['tests/test_data_schema.py']}\n\n"
-                "Devuelve el DataPrepCodeBundle corregido (`clean_py` y `test_data_schema_py`) para que clean.py y pytest pasen limpiamente."
-            )
-            repaired, _ = self.call_structured(
-                tier=CapabilityTier.CODING,
-                system_prompt=HEAL_SYSTEM_PROMPT,
-                user_prompt=heal_prompt,
-                response_model=DataPrepCodeBundle,
-                temperature=0.1,
-                max_tokens=8192,
-            )
-            repaired_tests = (
-                repaired.test_data_schema_py
-                if len((repaired.test_data_schema_py or "").strip()) >= 40
-                else current_files["tests/test_data_schema.py"]
-            )
-            return {
-                "src/data/clean.py": _ensure_clean_main_guard(repaired.clean_py),
-                "tests/test_data_schema.py": repaired_tests,
-            }
+        runner.write_files(_compile_prep_files(active_plan))
+        verify_res = _verify_pipeline()
 
-        heal_result = runner.write_run_self_heal(
-            initial_files=initial_files,
-            verify_fn=_verify_pipeline,
-            heal_callback=_heal_pipeline,
-            max_attempts=self.ctx.settings.forge.sandbox.max_self_heal_attempts,
-        )
-
-        if not heal_result.succeeded:
+        if not verify_res.succeeded:
             self.logger.warning(
-                "LLM DataPrepEDAAgent failed after %d attempt(s); activating deterministic "
-                "real-data-only cleaning fallback.",
-                heal_result.attempts,
+                "Compiled CleaningPlan failed verification (%s); falling back to minimal default deterministic plan.",
+                verify_res.combined_output(max_chars=500),
             )
-            fallback_files = {
-                "src/data/fetch.py": _render_deterministic_fetch_py(),
-                "src/data/clean.py": _render_deterministic_fallback_clean_py(
-                    raw_previews, min_clean_rows=min_clean_rows
-                ),
-                "tests/test_data_schema.py": deterministic_schema_tests,
-            }
-            runner.write_files(fallback_files)
-            fallback_res = _verify_pipeline()
-            if not fallback_res.succeeded:
+            active_plan = _infer_default_cleaning_plan(
+                raw_previews,
+                min_clean_rows=min_clean_rows,
+            )
+            runner.write_files(_compile_prep_files(active_plan))
+            verify_res = _verify_pipeline()
+            if not verify_res.succeeded:
                 raise RuntimeError(
-                    f"DataPrepEDAAgent failed after {heal_result.attempts} sandbox attempt(s) "
-                    f"and deterministic fallback also failed: "
-                    f"{fallback_res.combined_output(max_chars=1500)}"
+                    "DataPrepEDAAgent failed verification even after default deterministic plan: "
+                    f"{verify_res.combined_output(max_chars=1500)}"
                 )
+
+        (resolved_workspace / "data" / "processed" / "03_cleaning_plan.json").write_text(
+            active_plan.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
 
         # 4. Read real computed EDA metrics from disk + hygiene effective_target_rows
         eda_summary = json.loads(eda_summary_path.read_text(encoding="utf-8"))
@@ -1585,14 +1932,25 @@ class DataPrepEDAAgent(BaseAgent):
             )
             + f"--- EDA Summary real ---\n{json.dumps(eda_summary, indent=2, ensure_ascii=False)[:8000]}"
         )
-        narrative, _ = self.call_structured(
-            tier=CapabilityTier.REASONING,
-            system_prompt=DICTIONARY_SYSTEM_PROMPT,
-            user_prompt=dict_prompt,
-            response_model=DataDictionaryNarrative,
-            temperature=0.15,
-            max_tokens=6000,
-        )
+        try:
+            narrative, _ = self.call_structured(
+                tier=CapabilityTier.REASONING,
+                system_prompt=DICTIONARY_SYSTEM_PROMPT,
+                user_prompt=dict_prompt,
+                response_model=DataDictionaryNarrative,
+                temperature=0.15,
+                max_tokens=6000,
+            )
+        except (ValueError, AllProvidersFailedError) as exc:
+            self.logger.warning(
+                "LLM DataDictionaryNarrative failed (%s); using deterministic Spanish fallback.",
+                exc,
+            )
+            narrative = _build_deterministic_dictionary_narrative(
+                problem_spec=problem_spec,
+                manifest=data_manifest,
+                eda_summary=eda_summary,
+            )
 
         data_dict_path = resolved_workspace / "docs" / "DATA_DICTIONARY.md"
         data_dict_content = _render_data_dictionary_md(

@@ -22,6 +22,7 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     ReviewerDecision,
     ValidationCardArtifact,
 )
+from dnr_ds_forge.llm.router import AllProvidersFailedError
 
 SYNTHETIC_GENERATORS = {
     "make_regression",
@@ -887,6 +888,158 @@ class SkepticalReviewNarrative(BaseModel):
     retry_instructions: str | None = None
 
 
+def determine_deterministic_verdict(
+    *,
+    audit: DeterministicAuditReport,
+    modeling_result: ModelingResultArtifact,
+    modeling_attempt: int,
+    max_review_retries: int,
+    already_pivoted: bool,
+) -> tuple[ReviewerDecision, bool, list[str], str | None]:
+    """Pure deterministic state machine deciding APPROVE / RETRY / PIVOT without LLM dependency."""
+    all_findings: list[str] = [
+        f"[{f.severity.upper()}][{f.code}] ({f.location}) {f.message}" for f in audit.findings
+    ]
+    can_retry = modeling_attempt <= max_review_retries
+
+    # 1. Critical AST or numerical leakage NEVER gets APPROVE_MODEL
+    if not audit.leakage_audit_passed:
+        crit_text = "; ".join(f.message for f in audit.critical_findings)
+        fallback_text = crit_text or "; ".join(all_findings[:3]) or "Revisa fugas de datos detectadas."
+        if can_retry:
+            return (
+                ReviewerDecision.RETRY_MODELING,
+                False,
+                all_findings,
+                f"Corrige obligatoriamente los hallazgos críticos de leakage/integridad: {fallback_text}",
+            )
+        if not already_pivoted:
+            return (
+                ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT,
+                False,
+                all_findings,
+                "Reintentos de ML agotados con hallazgos de leakage. Pivota a análisis estadístico/descriptivo "
+                "honesto (`split_strategy='descriptive_inference'`) sin ML predictivo forzado.",
+            )
+        return (
+            ReviewerDecision.RETRY_MODELING,
+            False,
+            all_findings,
+            f"Auditoría anti-leakage fallida incluso tras pivote: {fallback_text}",
+        )
+
+    # 2. Honest descriptive/econometric inference with zero leakage is ALWAYS approved
+    if already_pivoted or modeling_result.split_strategy == "descriptive_inference":
+        return ReviewerDecision.APPROVE_MODEL, True, all_findings, None
+
+    # 3. Predictive ML that fails to beat honest baseline NEVER gets APPROVE_MODEL
+    if not audit.baseline_gate_passed:
+        best_r2: float | None = None
+        for row in modeling_result.comparisons:
+            if row.model_name == modeling_result.best_model_name:
+                for k, v in row.secondary_metrics.items():
+                    if k.strip().lower() in {"r2", "r^2", "r²"} and math.isfinite(float(v)):
+                        best_r2 = float(v)
+                        break
+        severe_overfit = (
+            (audit.relative_improvement_pct is not None and audit.relative_improvement_pct < -25.0)
+            or (best_r2 is not None and best_r2 < -0.15)
+        )
+        if not can_retry or severe_overfit:
+            return (
+                ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT,
+                True,
+                all_findings,
+                "El modelo predictivo no supera al baseline honesto (o presenta sobreajuste severo out-of-sample). "
+                "Pivota a análisis estadístico/econométrico descriptivo transparente (`split_strategy='descriptive_inference'`) "
+                "con tamaños de efecto, intervalos de confianza y comparación contra un benchmark nulo honesto.",
+            )
+        return (
+            ReviewerDecision.RETRY_MODELING,
+            True,
+            all_findings,
+            "El modelo candidato no supera al baseline honesto. Ajusta regularización, selección de variables "
+            "exógenas o arquitectura candidata, o pivota a un hallazgo estadístico descriptivo transparente.",
+        )
+
+    # 4. Verified leak-free predictive model beating honest baseline -> APPROVE
+    return ReviewerDecision.APPROVE_MODEL, True, all_findings, None
+
+
+def _build_deterministic_review_narrative(
+    *,
+    problem_spec: ProblemSpecArtifact,
+    eda_report: EDAReportArtifact,
+    modeling_result: ModelingResultArtifact,
+    audit: DeterministicAuditReport,
+    decision: ReviewerDecision,
+    retry_instructions: str | None,
+    pivoted: bool,
+) -> SkepticalReviewNarrative:
+    """Build a truthful Spanish SkepticalReviewNarrative strictly from deterministic metrics & audit."""
+    primary_metric = (
+        modeling_result.comparisons[0].primary_metric_name
+        if modeling_result.comparisons
+        else problem_spec.primary_ds_metric
+    )
+    rel_text = (
+        f" (cambio relativo {audit.relative_improvement_pct:+.2f}%)"
+        if audit.relative_improvement_pct is not None
+        else ""
+    )
+    if pivoted or modeling_result.split_strategy == "descriptive_inference":
+        baseline_summary = (
+            f"En modo inferencia estadística/descriptiva (`descriptive_inference`), el estimador "
+            f"`{modeling_result.best_model_name}` registró `{primary_metric}={modeling_result.best_model_metric_value:.4f}` "
+            f"frente al benchmark nulo `{modeling_result.baseline_metric_value:.4f}`{rel_text}. "
+            "El análisis prioriza transparencia interpretativa y efectos cuantificados sobre predicción forzada."
+        )
+    elif modeling_result.beats_baseline:
+        baseline_summary = (
+            f"El mejor candidato `{modeling_result.best_model_name}` superó al baseline honesto con "
+            f"`{primary_metric}={modeling_result.best_model_metric_value:.4f}` frente a "
+            f"`{modeling_result.baseline_metric_value:.4f}`{rel_text} bajo validación `{modeling_result.split_strategy}`."
+        )
+    else:
+        baseline_summary = (
+            f"El mejor candidato `{modeling_result.best_model_name}` (`{primary_metric}={modeling_result.best_model_metric_value:.4f}`) "
+            f"no superó el umbral frente al baseline honesto (`{modeling_result.baseline_metric_value:.4f}`{rel_text})."
+        )
+
+    methodology = (
+        f"Se entrenó y auditó un pipeline reproducible (`python -m {modeling_result.train_script_module}`) "
+        f"sobre `{eda_report.row_count_clean:,}` observaciones reales y `{eda_report.column_count}` variables "
+        f"con estrategia de validación `{modeling_result.split_strategy}` y auditoría AST/numérica anti-leakage "
+        f"({'aprobada' if audit.leakage_audit_passed else 'con hallazgos críticos'})."
+    )
+    citizen_impact = (
+        f"Para responder '{problem_spec.executive_question}', los resultados permiten cuantificar "
+        f"evidencia verificable en términos de {problem_spec.business_or_citizen_metric} sin extrapolar "
+        "más allá de los datos públicos disponibles."
+    )
+    limitations = [
+        f"Tamaño muestral efectivo limitado a {eda_report.row_count_clean:,} filas reales tras limpieza verificada.",
+        "Las relaciones observadas son estadísticas/observacionales y no implican causalidad directa sin diseño experimental.",
+    ]
+    if eda_report.temporal_coverage:
+        limitations.append(
+            f"Cobertura temporal acotada a `{eda_report.temporal_coverage}`; cambios estructurales posteriores pueden alterar el patrón."
+        )
+
+    return SkepticalReviewNarrative(
+        decision=decision,
+        additional_leakage_findings=[],
+        baseline_comparison_summary=baseline_summary,
+        citizen_impact_translation=citizen_impact,
+        methodology_overview=methodology,
+        limitations=limitations,
+        ethical_and_data_caveats=[
+            "Basado exclusivamente en fuentes abiertas verificadas por SHA-256 sin datos personales sensibles."
+        ],
+        retry_instructions=retry_instructions,
+    )
+
+
 def _enforce_deterministic_policy(
     *,
     llm_review: SkepticalReviewNarrative,
@@ -897,84 +1050,36 @@ def _enforce_deterministic_policy(
     already_pivoted: bool,
 ) -> tuple[ReviewerDecision, bool, list[str], str | None]:
     """Enforce non-negotiable anti-leakage and baseline honesty guardrails over LLM judgment."""
-    all_findings: list[str] = [
-        f"[{f.severity.upper()}][{f.code}] ({f.location}) {f.message}" for f in audit.findings
-    ]
+    det_decision, det_leakage_passed, all_findings, det_retry = determine_deterministic_verdict(
+        audit=audit,
+        modeling_result=modeling_result,
+        modeling_attempt=modeling_attempt,
+        max_review_retries=max_review_retries,
+        already_pivoted=already_pivoted,
+    )
     for extra in llm_review.additional_leakage_findings:
         cleaned = extra.strip()
         if cleaned and cleaned not in all_findings:
             all_findings.append(f"[LLM_REVIEW] {cleaned}")
 
-    leakage_passed = audit.leakage_audit_passed
-    if (
-        llm_review.additional_leakage_findings
-        and llm_review.decision == ReviewerDecision.RETRY_MODELING
-    ):
-        leakage_passed = False
-    decision = llm_review.decision
-    retry_instructions = llm_review.retry_instructions
-    can_retry = modeling_attempt <= max_review_retries
-
-    # If already pivoted to descriptive_inference and leakage audit passed, treat a repeated PIVOT verdict as approved statistical insight
-    if (
-        already_pivoted
-        and leakage_passed
-        and decision == ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
-    ):
+    # Once already pivoted to descriptive_inference with verified zero leakage, NEVER bounce back to RETRY_MODELING
+    if (already_pivoted or modeling_result.split_strategy == "descriptive_inference") and det_leakage_passed:
         return ReviewerDecision.APPROVE_MODEL, True, all_findings, None
 
-    # Respect an explicit senior reviewer decision to pivot honestly to statistical insight
-    if decision == ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT and not already_pivoted:
-        if not retry_instructions:
-            retry_instructions = (
-                "Pivota a análisis estadístico/descriptivo honesto (`split_strategy='descriptive_inference'`) "
-                "con pruebas de hipótesis, tamaños de efecto, intervalos de confianza y comparación contra "
-                "benchmark nulo, sin forzar ML predictivo."
-            )
-        return decision, leakage_passed, all_findings, retry_instructions
+    # Deterministic failure (leakage or baseline miss) always wins
+    if det_decision != ReviewerDecision.APPROVE_MODEL:
+        return det_decision, det_leakage_passed, all_findings, llm_review.retry_instructions or det_retry
 
-    # Hard Guardrail 1: Critical AST or numerical leakage NEVER gets APPROVE_MODEL
-    if not leakage_passed:
-        if can_retry:
-            decision = ReviewerDecision.RETRY_MODELING
-            if not retry_instructions:
-                crit_text = "; ".join(f.message for f in audit.critical_findings)
-                fallback_text = crit_text or "; ".join(all_findings[:3]) or "Revisa fugas de datos detectadas."
-                retry_instructions = (
-                    f"Corrige obligatoriamente los hallazgos críticos de leakage/integridad: {fallback_text}"
-                )
-        elif not already_pivoted:
-            decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
-            retry_instructions = (
-                "Reintentos de ML agotados con hallazgos de leakage. Pivota a análisis estadístico/descriptivo "
-                "honesto (`split_strategy='descriptive_inference'`) sin ML predictivo forzado."
-            )
-        else:
-            decision = ReviewerDecision.RETRY_MODELING
+    # Deterministic audit approved predictive model; honor an explicit LLM pivot request only if not yet pivoted
+    if llm_review.decision == ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT and not already_pivoted:
+        pivot_instr = llm_review.retry_instructions or (
+            "Pivota a análisis estadístico/descriptivo honesto (`split_strategy='descriptive_inference'`) "
+            "con pruebas de hipótesis, tamaños de efecto, intervalos de confianza y comparación contra "
+            "benchmark nulo, sin forzar ML predictivo."
+        )
+        return ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT, det_leakage_passed, all_findings, pivot_instr
 
-    # Hard Guardrail 2: Predictive ML that fails to beat honest baseline NEVER gets APPROVE_MODEL
-    elif not audit.baseline_gate_passed and modeling_result.split_strategy != "descriptive_inference":
-        if decision == ReviewerDecision.APPROVE_MODEL:
-            if can_retry:
-                decision = ReviewerDecision.RETRY_MODELING
-            else:
-                decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
-        if decision == ReviewerDecision.RETRY_MODELING and not can_retry:
-            decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
-        if not retry_instructions:
-            retry_instructions = (
-                "El modelo candidato no supera al baseline honesto. Revisa ingeniería de variables "
-                "y regularización, o pivota a un hallazgo estadístico descriptivo transparente."
-            )
-
-    # Hard Guardrail 3: If LLM itself flags leakage and rejects, keep leakage_passed consistent
-    if decision == ReviewerDecision.RETRY_MODELING and not can_retry and not already_pivoted:
-        decision = ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
-
-    if decision == ReviewerDecision.APPROVE_MODEL:
-        retry_instructions = None
-
-    return decision, leakage_passed, all_findings, retry_instructions
+    return ReviewerDecision.APPROVE_MODEL, True, all_findings, None
 
 
 def _render_model_card_md(
@@ -1149,66 +1254,9 @@ class SkepticalSeniorReviewerAgent(BaseAgent):
             min_relative_improvement=modeling_cfg.min_relative_improvement,
         )
 
-        # 2. Pass FULL build_features.py and train.py code to skeptical LLM review (no 2400-char truncation)
-        code_snippets: dict[str, str] = {}
-        for rel in ("src/features/build_features.py", "src/models/train.py"):
-            fp = resolved_workspace / rel
-            if fp.exists():
-                code_snippets[rel] = fp.read_text(encoding="utf-8")[:16000]
-
-        review_payload = {
-            "modeling_attempt": modeling_attempt,
-            "max_review_retries": modeling_cfg.max_review_retries,
-            "already_pivoted": already_pivoted,
-            "problem_spec": {
-                "project_slug": problem_spec.project_slug,
-                "title": problem_spec.title,
-                "executive_question": problem_spec.executive_question,
-                "ds_task_family": problem_spec.ds_task_family.value,
-                "primary_ds_metric": problem_spec.primary_ds_metric,
-                "business_or_citizen_metric": problem_spec.business_or_citizen_metric,
-                "recommended_split_strategy": problem_spec.recommended_split_strategy,
-                "baseline_definition": problem_spec.baseline_definition.model_dump(mode="json"),
-                "explicit_non_goals": problem_spec.explicit_non_goals[:3],
-            },
-            "eda_summary": {
-                "row_count_clean": eda_report.row_count_clean,
-                "column_count": eda_report.column_count,
-                "temporal_coverage": eda_report.temporal_coverage,
-                "preliminary_findings": eda_report.preliminary_findings[:3],
-            },
-            "modeling_result": modeling_result.model_dump(mode="json"),
-            "deterministic_audit": audit.model_dump(mode="json"),
-            "code_snippets": code_snippets,
-        }
-
-        user_prompt = (
-            "Audita con rigor escéptico senior este proyecto de Data Science. "
-            "Revisa la auditoría determinista, los números reales y el código, emite tu veredicto "
-            "honesto y redacta los textos para `docs/MODEL_CARD.md` en español."
-            + (
-                " NOTA: `already_pivoted=true` (ya estamos en modo inferencia estadística/descriptiva); "
-                "si no hay data leakage y los hallazgos son honestos, emite `APPROVE_MODEL`."
-                if already_pivoted
-                else ""
-            )
-            + "\n\n"
-            f"{json.dumps(review_payload, indent=2, ensure_ascii=False)}"
-        )
-
-        narrative, _ = self.call_structured(
-            tier=CapabilityTier.REASONING,
-            system_prompt=REVIEWER_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            response_model=SkepticalReviewNarrative,
-            temperature=0.1,
-            max_tokens=3072,
-        )
-
-        # 3. Enforce non-negotiable deterministic guardrails over LLM output
-        final_decision, leakage_passed, all_findings, retry_instructions = (
-            _enforce_deterministic_policy(
-                llm_review=narrative,
+        # 2. Pure deterministic decision gate (eliminates LLM verdict loops & saves tokens on retries/pivots)
+        det_decision, det_leakage_passed, det_findings, det_retry = (
+            determine_deterministic_verdict(
                 audit=audit,
                 modeling_result=modeling_result,
                 modeling_attempt=modeling_attempt,
@@ -1216,6 +1264,107 @@ class SkepticalSeniorReviewerAgent(BaseAgent):
                 already_pivoted=already_pivoted,
             )
         )
+
+        # 3. Call LLM ONLY once on terminal approval to craft rich Spanish MODEL_CARD.md prose
+        # (with deterministic narrative fallback if providers fail)
+        if det_decision != ReviewerDecision.APPROVE_MODEL:
+            narrative = _build_deterministic_review_narrative(
+                problem_spec=problem_spec,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                audit=audit,
+                decision=det_decision,
+                retry_instructions=det_retry,
+                pivoted=already_pivoted,
+            )
+            final_decision = det_decision
+            leakage_passed = det_leakage_passed
+            all_findings = det_findings
+            retry_instructions = det_retry
+        else:
+            code_snippets: dict[str, str] = {}
+            for rel in ("src/features/build_features.py", "src/models/train.py"):
+                fp = resolved_workspace / rel
+                if fp.exists():
+                    code_snippets[rel] = fp.read_text(encoding="utf-8")[:8000]
+
+            review_payload = {
+                "modeling_attempt": modeling_attempt,
+                "max_review_retries": modeling_cfg.max_review_retries,
+                "already_pivoted": already_pivoted,
+                "problem_spec": {
+                    "project_slug": problem_spec.project_slug,
+                    "title": problem_spec.title,
+                    "executive_question": problem_spec.executive_question,
+                    "ds_task_family": problem_spec.ds_task_family.value,
+                    "primary_ds_metric": problem_spec.primary_ds_metric,
+                    "business_or_citizen_metric": problem_spec.business_or_citizen_metric,
+                    "recommended_split_strategy": problem_spec.recommended_split_strategy,
+                    "baseline_definition": problem_spec.baseline_definition.model_dump(mode="json"),
+                    "explicit_non_goals": problem_spec.explicit_non_goals[:3],
+                },
+                "eda_summary": {
+                    "row_count_clean": eda_report.row_count_clean,
+                    "column_count": eda_report.column_count,
+                    "temporal_coverage": eda_report.temporal_coverage,
+                    "preliminary_findings": eda_report.preliminary_findings[:3],
+                },
+                "modeling_result": modeling_result.model_dump(mode="json"),
+                "deterministic_audit": audit.model_dump(mode="json"),
+                "code_snippets": code_snippets,
+            }
+
+            user_prompt = (
+                "La auditoría determinista AST + numérica ya validó este análisis. "
+                "Redacta los textos honestos y rigurosos para `docs/MODEL_CARD.md` en español "
+                "(comparación contra baseline, impacto ciudadano, metodología y limitaciones)."
+                + (
+                    " NOTA: `already_pivoted=true` (modo inferencia estadística/descriptiva aprobada)."
+                    if already_pivoted
+                    else ""
+                )
+                + "\n\n"
+                f"{json.dumps(review_payload, indent=2, ensure_ascii=False)}"
+            )
+
+            try:
+                narrative, _ = self.call_structured(
+                    tier=CapabilityTier.REASONING,
+                    system_prompt=REVIEWER_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    response_model=SkepticalReviewNarrative,
+                    temperature=0.1,
+                    max_tokens=2048,
+                )
+                final_decision, leakage_passed, all_findings, retry_instructions = (
+                    _enforce_deterministic_policy(
+                        llm_review=narrative,
+                        audit=audit,
+                        modeling_result=modeling_result,
+                        modeling_attempt=modeling_attempt,
+                        max_review_retries=modeling_cfg.max_review_retries,
+                        already_pivoted=already_pivoted,
+                    )
+                )
+            except (ValueError, AllProvidersFailedError) as exc:
+                self.logger.warning(
+                    "[%s] LLM MODEL_CARD narrative failed (%s); using deterministic Spanish fallback.",
+                    self.name,
+                    exc,
+                )
+                narrative = _build_deterministic_review_narrative(
+                    problem_spec=problem_spec,
+                    eda_report=eda_report,
+                    modeling_result=modeling_result,
+                    audit=audit,
+                    decision=det_decision,
+                    retry_instructions=det_retry,
+                    pivoted=already_pivoted,
+                )
+                final_decision = det_decision
+                leakage_passed = det_leakage_passed
+                all_findings = det_findings
+                retry_instructions = det_retry
 
         # 4. Render and write docs/MODEL_CARD.md
         model_card_rel = "docs/MODEL_CARD.md"

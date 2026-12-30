@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from dnr_ds_forge.agents.base import AgentContext
 from dnr_ds_forge.agents.data_prep_eda import _ensure_clean_main_guard
 from dnr_ds_forge.agents.feature_modeler import (
@@ -201,46 +203,13 @@ def test_feature_modeler_auto_fixes_missing_main_guard_and_reports_silent_exit0(
 
     spec, eda = _sample_spec_and_eda()
 
-    # Pure-stdlib train.py intentionally OMITTING `if __name__ == "__main__":`
-    build_features_py = (
-        "from pathlib import Path\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n"
-        "def load_rows():\n"
-        "    return (PROJECT_ROOT / 'data' / 'processed' / 'dataset_clean.csv').read_text(encoding='utf-8').splitlines()\n"
-    )
+    # Verify _ensure_module_main_guard appends __main__ guard when missing
     train_py_missing_main = (
-        "import json\n"
-        "from pathlib import Path\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n"
         "def run_training_pipeline():\n"
-        "    (PROJECT_ROOT / 'models').mkdir(parents=True, exist_ok=True)\n"
-        "    (PROJECT_ROOT / 'data' / 'processed').mkdir(parents=True, exist_ok=True)\n"
-        "    (PROJECT_ROOT / 'models' / 'best_model.joblib').write_text(json.dumps({'model': 'mean'}), encoding='utf-8')\n"
-        "    (PROJECT_ROOT / 'data' / 'processed' / 'predictions.csv').write_text('actual,prediction\\n0.2,0.25\\n0.5,0.45\\n', encoding='utf-8')\n"
-        "    metrics = {\n"
-        "        'split_strategy': 'temporal',\n"
-        "        'primary_metric_name': 'MAE',\n"
-        "        'higher_is_better': False,\n"
-        "        'baseline_metric_value': 0.42,\n"
-        "        'best_model_name': 'Ridge_L2',\n"
-        "        'best_model_metric_value': 0.31,\n"
-        "        'beats_baseline': True,\n"
-        "        'target_column': 'valor',\n"
-        "        'sample_size': 36,\n"
-        "        'n_features': 2,\n"
-        "        'comparisons': [\n"
-        "            {'model_name': 'Baseline', 'is_baseline': True, 'primary_metric_name': 'MAE', 'primary_metric_value': 0.42, 'secondary_metrics': {'RMSE': 0.50}},\n"
-        "            {'model_name': 'Ridge_L2', 'is_baseline': False, 'primary_metric_name': 'MAE', 'primary_metric_value': 0.31, 'secondary_metrics': {'RMSE': 0.39}},\n"
-        "        ],\n"
-        "        'top_features_or_shap': [\n"
-        "            {'feature': 'target_lag_1', 'importance': 0.65, 'method': 'permutation_importance'},\n"
-        "            {'feature': 'month_sin', 'importance': 0.35, 'method': 'permutation_importance'},\n"
-        "        ],\n"
-        "        'exported_artifacts': ['models/best_model.joblib', 'models/modeling_metrics.json', 'data/processed/predictions.csv'],\n"
-        "    }\n"
-        "    (PROJECT_ROOT / 'models' / 'modeling_metrics.json').write_text(json.dumps(metrics), encoding='utf-8')\n"
-        "    return metrics\n"
+        "    return {'ok': True}\n"
     )
+    guarded = _ensure_module_main_guard(train_py_missing_main, "run_training_pipeline")
+    assert 'if __name__ == "__main__":' in guarded
 
     forge_cfg = ForgeYamlConfig()
     forge_cfg.sandbox.max_self_heal_attempts = 2
@@ -253,7 +222,7 @@ def test_feature_modeler_auto_fixes_missing_main_guard_and_reports_silent_exit0(
                 discovery_mode="google_genai_list",
             )
         },
-        tier_provider_order={"coding": ["gemini"]},
+        tier_provider_order={"reasoning": ["gemini"], "coding": ["gemini"]},
     )
     settings = ForgeSettings(
         root_dir=tmp_path,
@@ -268,7 +237,10 @@ def test_feature_modeler_auto_fixes_missing_main_guard_and_reports_silent_exit0(
                 "gemini": ProviderDiscoveryResult(
                     provider="gemini",
                     active_models=["gemini-3.8-flash"],
-                    ranked_by_tier={"coding": ["gemini-3.8-flash"]},
+                    ranked_by_tier={
+                        "reasoning": ["gemini-3.8-flash"],
+                        "coding": ["gemini-3.8-flash"],
+                    },
                 )
             }
 
@@ -278,12 +250,15 @@ def test_feature_modeler_auto_fixes_missing_main_guard_and_reports_silent_exit0(
                 model="gemini-3.8-flash",
                 content=json.dumps(
                     {
-                        "build_features_py": build_features_py,
-                        "train_py": train_py_missing_main,
-                        "test_features_and_model_py": "",
-                        "inference_py": "",
-                        "evaluate_py": "",
-                        "extra_packages": [],
+                        "target_column": "valor",
+                        "date_column": "fecha",
+                        "feature_columns": [],
+                        "task_type": "regression",
+                        "split_strategy": "temporal",
+                        "primary_metric": "MAE",
+                        "use_target_lags": True,
+                        "candidate_models": ["ridge", "random_forest"],
+                        "rationale": "Pronóstico temporal causal del IPC mensual.",
                     }
                 ),
                 total_tokens=200,
@@ -308,9 +283,11 @@ def test_feature_modeler_auto_fixes_missing_main_guard_and_reports_silent_exit0(
         code_runner=runner,
         install_deps=False,
     )
-    assert result.best_model_name == "Ridge_L2"
+    assert result.best_model_name in {"Ridge_L2_alpha1", "Ridge_L2_alpha10", "RandomForestRegressor"}
     assert result.reproducibility_verified is True
     assert (ws / "models" / "modeling_metrics.json").is_file()
+    assert (ws / "models" / "04_modeling_plan.json").is_file()
+    assert 'if __name__ == "__main__":' in (ws / "src" / "models" / "train.py").read_text(encoding="utf-8")
 
 
 def test_router_circuit_breaks_provider_outage_and_scopes_groq_model_429(tmp_path: Path) -> None:
@@ -507,69 +484,17 @@ def test_data_prep_heal_includes_clean_csv_snapshot_and_snake_case_guidance(tmp_
         ],
     )
 
-    clean_py = (
-        "import csv\n"
-        "import json\n"
-        "from pathlib import Path\n\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n\n"
-        "def run_cleaning_pipeline():\n"
-        "    raw_path = PROJECT_ROOT / 'data' / 'raw' / 'mindicador_uf.csv'\n"
-        "    with raw_path.open('r', encoding='utf-8', newline='') as f:\n"
-        "        rows = list(csv.DictReader(f))\n"
-        "    cols = list(rows[0].keys())\n"
-        "    out_dir = PROJECT_ROOT / 'data' / 'processed'\n"
-        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
-        "    with (out_dir / 'dataset_clean.csv').open('w', encoding='utf-8', newline='') as f:\n"
-        "        writer = csv.DictWriter(f, fieldnames=cols)\n"
-        "        writer.writeheader()\n"
-        "        writer.writerows(rows)\n"
-        "    summary = {\n"
-        "        'row_count_clean': len(rows),\n"
-        "        'column_count': len(cols),\n"
-        "        'temporal_coverage': '2026-01-01 to 2026-01-20',\n"
-        "        'missingness_summary': {c: 0.0 for c in cols},\n"
-        "        'outlier_notes': ['Sin outliers extremos detectados.'],\n"
-        "        'preliminary_findings': ['Serie diaria verificada con 20 filas.'],\n"
-        "        'columns': [\n"
-        "            {'name': c, 'dtype': 'float64' if c != 'fecha' else 'object', 'missing_pct': 0.0, 'n_unique': len({r[c] for r in rows}), 'sample_values': [], 'stats': {}}\n"
-        "            for c in cols\n"
-        "        ],\n"
-        "    }\n"
-        "    (out_dir / 'eda_summary.json').write_text(json.dumps(summary), encoding='utf-8')\n\n"
-        "if __name__ == '__main__':\n"
-        "    run_cleaning_pipeline()\n"
-    )
-
-    buggy_test_py = (
-        "import csv\n"
-        "from pathlib import Path\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
-        "DATASET_PATH = PROJECT_ROOT / 'data' / 'processed' / 'dataset_clean.csv'\n\n"
-        "def test_clean_dataset_exists_and_rows():\n"
-        "    with DATASET_PATH.open('r', encoding='utf-8', newline='') as f:\n"
-        "        rows = list(csv.DictReader(f))\n"
-        "    cols = list(rows[0].keys())\n"
-        "    assert len(rows) >= 15\n"
-        "    assert all(col.islower() and '_' in col or col == 'date' for col in cols), 'Columns not snake_case'\n"
-    )
-    fixed_test_py = (
-        "import csv\n"
-        "import re\n"
-        "from pathlib import Path\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
-        "DATASET_PATH = PROJECT_ROOT / 'data' / 'processed' / 'dataset_clean.csv'\n\n"
-        "def test_clean_dataset_exists_and_rows():\n"
-        "    with DATASET_PATH.open('r', encoding='utf-8', newline='') as f:\n"
-        "        rows = list(csv.DictReader(f))\n"
-        "    cols = list(rows[0].keys())\n"
-        "    assert len(rows) >= 15\n"
-        "    assert all(re.fullmatch(r'[a-z][a-z0-9_]*', col) for col in cols)\n"
-    )
-
     captured_prompts: list[str] = []
     responses: list[dict[str, Any]] = [
-        {"clean_py": clean_py, "test_data_schema_py": buggy_test_py, "extra_packages": []},
-        {"clean_py": clean_py, "test_data_schema_py": fixed_test_py, "extra_packages": []},
+        {
+            "primary_file": "data/raw/mindicador_uf.csv",
+            "combine_strategy": "single_primary",
+            "secondary_files": [],
+            "rename_columns": {},
+            "drop_columns": [],
+            "derived_columns": [],
+            "rationale": "Serie diaria macroeconómica con nombres snake_case de una palabra.",
+        },
         {
             "dataset_overview": "Serie macroeconómica diaria de UF, IPC y TPM para Chile.",
             "cleaning_decisions": ["Conservadas 20 observaciones reales sin imputación sintética."],
@@ -632,11 +557,9 @@ def test_data_prep_heal_includes_clean_csv_snapshot_and_snake_case_guidance(tmp_
     )
     assert report.row_count_clean == 20
     assert report.column_count == 4
-    assert len(captured_prompts) == 3
-    # Heal prompt (2nd call) must expose the actual generated dataset_clean.csv columns
-    heal_prompt = captured_prompts[1]
-    assert "Esquema real actual de `data/processed/dataset_clean.csv`" in heal_prompt
-    assert '"column_names": ["fecha", "uf", "ipc", "tpm"]' in heal_prompt
+    # Spec-Driven DataPrep passes attempt 1 with immutable schema tests (2 LLM calls total: CleaningPlan + Dictionary)
+    assert len(captured_prompts) == 2
+    assert (ws / "data" / "processed" / "03_cleaning_plan.json").is_file()
 
 
 def test_telegram_gateway_retries_transient_transport_and_5xx_errors(tmp_path: Path) -> None:
@@ -926,69 +849,17 @@ def test_data_prep_heal_receives_preamble_metadata_sample_rows_and_zero_row_hint
         ],
     )
 
-    zero_clean_py = (
-        "import json\n"
-        "from pathlib import Path\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n"
-        "def run_cleaning_pipeline():\n"
-        "    out_dir = PROJECT_ROOT / 'data' / 'processed'\n"
-        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
-        "    (out_dir / 'dataset_clean.csv').write_text('region,comuna,total_n\\n', encoding='utf-8')\n"
-        "    (out_dir / 'eda_summary.json').write_text(json.dumps({'row_count_clean': 0, 'column_count': 3}), encoding='utf-8')\n"
-        "if __name__ == '__main__':\n"
-        "    run_cleaning_pipeline()\n"
-    )
-    fixed_clean_py = (
-        "import csv, json\n"
-        "from pathlib import Path\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[2]\n"
-        "def run_cleaning_pipeline():\n"
-        "    raw_path = PROJECT_ROOT / 'data' / 'raw' / 'bono.csv'\n"
-        "    out_dir = PROJECT_ROOT / 'data' / 'processed'\n"
-        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
-        "    lines = raw_path.read_text(encoding='utf-8-sig').splitlines()[3:]\n"
-        "    reader = csv.DictReader(lines, delimiter=';')\n"
-        "    rows = []\n"
-        "    for r in reader:\n"
-        "        rows.append({\n"
-        "            'region': r['Region'],\n"
-        "            'comuna': r['Comuna'],\n"
-        "            'total_n': int(r['TotalN'].replace('.', '')),\n"
-        "            'total_monto': int(r['TotalMonto'].replace('.', '')),\n"
-        "        })\n"
-        "    cols = ['region', 'comuna', 'total_n', 'total_monto']\n"
-        "    with (out_dir / 'dataset_clean.csv').open('w', encoding='utf-8', newline='') as f:\n"
-        "        w = csv.DictWriter(f, fieldnames=cols)\n"
-        "        w.writeheader()\n"
-        "        w.writerows(rows)\n"
-        "    summary = {\n"
-        "        'row_count_clean': len(rows),\n"
-        "        'column_count': len(cols),\n"
-        "        'temporal_coverage': None,\n"
-        "        'missingness_summary': {c: 0.0 for c in cols},\n"
-        "        'outlier_notes': [],\n"
-        "        'preliminary_findings': ['20 comunas reales limpias.'],\n"
-        "        'columns': [{'name': c, 'dtype': 'int64' if c.startswith('total') else 'object', 'missing_pct': 0.0, 'n_unique': len({str(r[c]) for r in rows}), 'sample_values': [], 'stats': {}} for c in cols],\n"
-        "    }\n"
-        "    (out_dir / 'eda_summary.json').write_text(json.dumps(summary), encoding='utf-8')\n"
-        "if __name__ == '__main__':\n"
-        "    run_cleaning_pipeline()\n"
-    )
-    schema_test_py = (
-        "import csv, re\n"
-        "from pathlib import Path\n"
-        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
-        "def test_clean_rows_and_snake_case():\n"
-        "    with (PROJECT_ROOT / 'data' / 'processed' / 'dataset_clean.csv').open('r', encoding='utf-8') as f:\n"
-        "        rows = list(csv.DictReader(f))\n"
-        "    assert len(rows) == 20\n"
-        "    assert all(re.fullmatch(r'[a-z][a-z0-9_]*', c) for c in rows[0].keys())\n"
-    )
-
     captured_prompts: list[str] = []
     responses: list[dict[str, Any]] = [
-        {"clean_py": zero_clean_py, "test_data_schema_py": schema_test_py, "extra_packages": []},
-        {"clean_py": fixed_clean_py, "test_data_schema_py": schema_test_py, "extra_packages": []},
+        {
+            "primary_file": "data/raw/bono.csv",
+            "combine_strategy": "single_primary",
+            "secondary_files": [],
+            "rename_columns": {"totaln": "total_n", "totalmonto": "total_monto"},
+            "drop_columns": [],
+            "derived_columns": [],
+            "rationale": "Procesar archivo comunal IPS con preámbulo de 3 líneas.",
+        },
         {
             "dataset_overview": "Dataset comunal del Bono Invierno.",
             "cleaning_decisions": ["Saltadas 3 líneas de encabezado y limpiados separadores de miles."],
@@ -1050,13 +921,12 @@ def test_data_prep_heal_receives_preamble_metadata_sample_rows_and_zero_row_hint
         install_deps=False,
     )
     assert report.row_count_clean == 20
-    assert len(captured_prompts) == 3
-    heal_prompt = captured_prompts[1]
-    assert '"header_row_index": 3' in heal_prompt
-    assert "BONO INVIERNO" in heal_prompt
-    assert "COMUNA_0" in heal_prompt
-    assert "dataset_clean.csv produced 0 data rows!" in heal_prompt
-    assert "skiprows=header_row_index" in heal_prompt
+    # Spec-Driven DataPrep handles preamble & Chilean thousands-dots deterministically on attempt 1 (no heal loop!)
+    assert len(captured_prompts) == 2
+    plan_prompt = captured_prompts[0]
+    assert '"header_row_index": 3' in plan_prompt
+    assert "BONO INVIERNO" in plan_prompt
+    assert "COMUNA_0" in plan_prompt
 
 
 def test_compact_kpi_formatter_and_explosive_mape_and_large_prompt_routing(tmp_path: Path) -> None:
@@ -1441,6 +1311,548 @@ def test_data_prep_deterministic_fallback_rescues_messy_chilean_ips_csv_and_mind
     assert "Total Nacional" not in clean_text
     assert "77.982" not in clean_text
     assert "COMUNA_0" in clean_text
+
+
+def test_extract_json_payload_rejects_truncated_embedded_python_fragments() -> None:
+    """Reproduces run 52641868785: truncated JSON with `parents[2]` / `{}` must NOT parse as [2] or {}."""
+    from dnr_ds_forge.llm.router import extract_json_payload
+
+    truncated_with_parents = (
+        '{"build_features_py": "from pathlib import Path\\n'
+        'PROJECT_ROOT = Path(__file__).resolve().parents[2]\\n'
+        'metrics = {}\\n'
+        'def run():\\n    return 1'
+    )
+    with pytest.raises(json.JSONDecodeError):
+        extract_json_payload(truncated_with_parents, expect_object=True)
+
+    truncated_fenced = "```json\n" + truncated_with_parents
+    with pytest.raises(json.JSONDecodeError):
+        extract_json_payload(truncated_fenced, expect_object=True)
+
+    # Prose-wrapped valid JSON object still parses cleanly (ignoring an earlier `{}` in prose)
+    prose_wrapped = 'Note: empty dict {} is ignored. Final result: {"target_column": "ipc", "task_type": "regression"}'
+    parsed = extract_json_payload(prose_wrapped, expect_object=True)
+    assert parsed == {"target_column": "ipc", "task_type": "regression"}
+
+
+def test_complete_structured_clean_retries_on_truncation_without_prompt_bloat(tmp_path: Path) -> None:
+    """On truncated JSON, router cools down model and retries cleanly with higher max_tokens instead of sending 12KB garbage."""
+    from pydantic import BaseModel
+
+    class _MiniPlan(BaseModel):
+        target_column: str
+        task_type: str
+
+    catalog = ProvidersCatalog(
+        providers={
+            "nvidia": ProviderSpec(
+                name="nvidia",
+                kind="openai_compatible",
+                base_url="https://integrate.api.nvidia.com/v1",
+                env_keys=["NVIDIA_API_KEYS"],
+                discovery_mode="openai_models",
+            )
+        },
+        tier_provider_order={"reasoning": ["nvidia"]},
+    )
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        forge=ForgeYamlConfig(),
+        providers_catalog=catalog,
+        provider_api_keys={"nvidia": ["fake-key"]},
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+
+    class _TruncatingThenCleanRouter(FreeLLMRouter):
+        def complete_text(self, **kwargs: Any) -> LLMResponse:
+            seen_calls.append(dict(kwargs))
+            if len(seen_calls) == 1:
+                return LLMResponse(
+                    provider="nvidia",
+                    model="nvidia/nemotron-3-ultra",
+                    content='{"target_column": "ipc", "code": "Path(__file__).parents[2]; x = {}' + ("a" * 800),
+                    total_tokens=500,
+                )
+            return LLMResponse(
+                provider="nvidia",
+                model="nvidia/nemotron-3.5-lightning",
+                content='{"target_column": "ipc", "task_type": "regression"}',
+                total_tokens=120,
+            )
+
+    router = _TruncatingThenCleanRouter(settings)
+    parsed, _ = router.complete_structured(
+        tier=CapabilityTier.REASONING,
+        system_prompt="Return plan.",
+        user_prompt="Build plan for ipc.",
+        response_model=_MiniPlan,
+        phase="modeling",
+        max_tokens=1000,
+    )
+    assert parsed.target_column == "ipc"
+    assert len(seen_calls) == 2
+    assert seen_calls[1]["max_tokens"] > 1000
+    assert "Broken Output:" not in seen_calls[1]["user_prompt"]
+
+
+def test_data_prep_agent_recovers_deterministically_when_all_llm_calls_fail(tmp_path: Path) -> None:
+    """DataPrepEDAAgent must catch LLM ValueError/AllProvidersFailedError and finish cleanly via deterministic fallback."""
+    import hashlib
+    from datetime import UTC, datetime
+
+    from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        DataManifestArtifact,
+        DataManifestStatus,
+        VerifiedDataFile,
+    )
+    from dnr_ds_forge.llm.router import AllProvidersFailedError
+
+    ws = tmp_path / "workspace"
+    raw_dir = ws / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    csv_lines = ["fecha;ipc;uf"] + [f"2024-{(i % 12) + 1:02d}-01;{0.2 + i * 0.05:.2f};{36000 + i * 50}" for i in range(24)]
+    raw_path = raw_dir / "macro.csv"
+    raw_bytes = ("\n".join(csv_lines) + "\n").encode("utf-8")
+    raw_path.write_bytes(raw_bytes)
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    spec, _ = _sample_spec_and_eda()
+    manifest = DataManifestArtifact(
+        dnr_id=spec.dnr_id,
+        project_slug=spec.project_slug,
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                source_name="Mindicador",
+                source_url="https://mindicador.cl/api/ipc",
+                local_path=str(raw_path),
+                file_format="csv",
+                sha256=sha,
+                size_bytes=len(raw_bytes),
+                row_count=24,
+                column_names=["fecha", "ipc", "uf"],
+                downloaded_at_utc=datetime(2026, 12, 30, 0, 0, tzinfo=UTC),
+                http_status=200,
+            )
+        ],
+    )
+
+    class _AllFailRouter:
+        budget_guard = type("BG", (), {"total_tokens": 0, "calls_by_phase": {}})()
+
+        def complete_structured(self, **kwargs: Any):
+            raise AllProvidersFailedError("All providers offline")
+
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        runs_dir=tmp_path / "runs",
+        workspaces_dir=tmp_path / "workspaces",
+        state_dir=tmp_path / "state",
+        forge=ForgeYamlConfig(),
+        providers_catalog=ProvidersCatalog(providers={}),
+        api_keys={},
+    )
+    ctx = AgentContext(
+        run_id="r_prep_allfail",
+        run_dir=tmp_path / "runs" / "r_prep_allfail",
+        artifacts_dir=tmp_path / "runs" / "r_prep_allfail" / "artifacts",
+        settings=settings,
+        router=_AllFailRouter(),  # type: ignore[arg-type]
+        checkpoint=RunCheckpoint(run_id="r_prep_allfail"),
+    )
+    runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
+    report, artifact_path = DataPrepEDAAgent(ctx).run(
+        problem_spec=spec,
+        data_manifest=manifest,
+        workspace_dir=ws,
+        code_runner=runner,
+        install_deps=False,
+    )
+    assert artifact_path.exists()
+    assert report.row_count_clean == 24
+    assert report.data_schema_tests_passed is True
+    assert (ws / "docs" / "DATA_DICTIONARY.md").is_file()
+
+
+def test_spec_driven_modeling_sanitizes_leaks_and_generates_ast_clean_sklearn_code(tmp_path: Path) -> None:
+    """_sanitize_modeling_plan strips target leaks and rendered sklearn templates pass AST audit & syntax checks."""
+    from dnr_ds_forge.agents.feature_modeler import (
+        DerivedFeatureSpec,
+        ModelingPlan,
+        _render_plan_features_py,
+        _render_plan_train_py,
+        _sanitize_modeling_plan,
+    )
+    from dnr_ds_forge.agents.skeptical_reviewer import audit_modeling_workspace
+    from dnr_ds_forge.contracts.pipeline_contracts import ModelComparisonRow, ModelingResultArtifact
+
+    spec, _ = _sample_spec_and_eda()
+    preview = {
+        "row_count": 60,
+        "column_names": ["fecha", "ipc_var", "utm_var", "imacec", "erosion_real_pct"],
+        "columns_stats": [
+            {"name": "fecha", "dtype": "str", "n_unique": 60},
+            {"name": "ipc_var", "dtype": "float64", "n_unique": 45},
+            {"name": "utm_var", "dtype": "float64", "n_unique": 42},
+            {"name": "imacec", "dtype": "float64", "n_unique": 50},
+            {"name": "erosion_real_pct", "dtype": "float64", "n_unique": 55},
+        ],
+        "sample_rows": [
+            {"fecha": "2024-01-01", "ipc_var": "0.5", "utm_var": "0.4", "imacec": "1.2", "erosion_real_pct": "-1.5"}
+        ],
+    }
+
+    leaky_plan = ModelingPlan(
+        target_column="erosion_real_pct",
+        date_column="fecha",
+        feature_columns=["erosion_real_pct", "ipc_var", "utm_var", "nonexistent_col"],
+        task_type="regression",
+        split_strategy="temporal",
+        primary_metric="MAE",
+        use_target_lags=True,
+        derived_features=[
+            DerivedFeatureSpec(name="leak_ratio", op="ratio", source_column="erosion_real_pct", secondary_column="ipc_var"),
+            DerivedFeatureSpec(name="brecha_utm_ipc", op="diff", source_column="utm_var", secondary_column="ipc_var"),
+        ],
+        candidate_models=["ridge", "hist_gb"],
+    )
+
+    # In pivot mode: target removed from features, target leak ratio stripped, use_target_lags forced False
+    sanitized_pivot = _sanitize_modeling_plan(
+        plan=leaky_plan,
+        problem_spec=spec,
+        dataset_preview=preview,
+        effective_split="descriptive_inference",
+        pivot_to_statistical_insight=True,
+    )
+    assert "erosion_real_pct" not in sanitized_pivot.feature_columns
+    assert "nonexistent_col" not in sanitized_pivot.feature_columns
+    assert sanitized_pivot.use_target_lags is False
+    assert sanitized_pivot.task_type == "descriptive_inference"
+    assert [d.name for d in sanitized_pivot.derived_features] == ["brecha_utm_ipc"]
+
+    # Validate syntax and zero critical AST leakage findings across all 3 compiled sklearn modes
+    for mode_plan in (
+        sanitized_pivot,
+        sanitized_pivot.model_copy(
+            update={"task_type": "regression", "split_strategy": "temporal", "candidate_models": ["ridge", "random_forest", "hist_gb"]}
+        ),
+        sanitized_pivot.model_copy(
+            update={"task_type": "classification", "split_strategy": "stratified", "primary_metric": "F1_macro", "candidate_models": ["logistic_regression", "rf_classifier"]}
+        ),
+    ):
+        feat_src = _render_plan_features_py(plan=mode_plan, processed_dataset_path="data/processed/dataset_clean.csv")
+        train_src = _render_plan_train_py(plan=mode_plan)
+        ast.parse(feat_src)
+        ast.parse(train_src)
+
+        mode_ws = tmp_path / f"ws_{mode_plan.task_type}"
+        (mode_ws / "src" / "features").mkdir(parents=True)
+        (mode_ws / "src" / "models").mkdir(parents=True)
+        (mode_ws / "src" / "features" / "build_features.py").write_text(feat_src, encoding="utf-8")
+        (mode_ws / "src" / "models" / "train.py").write_text(train_src, encoding="utf-8")
+
+        ruff_bin = Path(sys.executable).parent / "ruff"
+        if ruff_bin.exists():
+            ruff_res = subprocess.run(
+                [
+                    str(ruff_bin),
+                    "check",
+                    "--select",
+                    "E,F,W",
+                    "--ignore",
+                    "E501",
+                    str(mode_ws / "src"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert ruff_res.returncode == 0, f"Ruff failed on {mode_plan.task_type}:\n{ruff_res.stdout}\n{ruff_res.stderr}"
+
+        dummy_res = ModelingResultArtifact(
+            project_slug=spec.project_slug,
+            split_strategy=mode_plan.split_strategy,
+            train_script_module="src.models.train",
+            baseline_metric_value=1.0,
+            best_model_name="Ridge_L2_alpha1",
+            best_model_metric_value=0.75 if mode_plan.task_type != "classification" else 0.85,
+            beats_baseline=True,
+            comparisons=[
+                ModelComparisonRow(model_name="Baseline", is_baseline=True, primary_metric_name=mode_plan.primary_metric, primary_metric_value=0.6 if mode_plan.task_type == "classification" else 1.0),
+                ModelComparisonRow(model_name="Ridge_L2_alpha1", is_baseline=False, primary_metric_name=mode_plan.primary_metric, primary_metric_value=0.85 if mode_plan.task_type == "classification" else 0.75),
+            ],
+            top_features_or_shap=[{"feature": "ipc_var", "importance": 0.4, "method": "standardized_ols_coef"}],
+            exported_artifacts=["models/best_model.joblib"],
+            reproducibility_verified=True,
+        )
+        mode_spec = spec.model_copy(update={"recommended_split_strategy": mode_plan.split_strategy})
+        audit = audit_modeling_workspace(
+            workspace_dir=mode_ws,
+            problem_spec=mode_spec,
+            modeling_result=dummy_res,
+        )
+        assert audit.leakage_audit_passed is True, f"Unexpected AST findings for {mode_plan.task_type}: {audit.critical_findings}"
+
+
+def test_skeptical_reviewer_deterministic_gate_skips_llm_on_retry_and_approves_pivoted(tmp_path: Path) -> None:
+    """Verifies Paso 2 reviewer: 0 LLM calls on RETRY/PIVOT, guaranteed APPROVE on clean pivoted runs even if LLM fails."""
+    from dnr_ds_forge.agents.skeptical_reviewer import SkepticalSeniorReviewerAgent
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        ModelComparisonRow,
+        ModelingResultArtifact,
+        ReviewerDecision,
+    )
+    from dnr_ds_forge.llm.router import AllProvidersFailedError
+
+    spec, eda = _sample_spec_and_eda()
+    ws = tmp_path / "ws_rev"
+    (ws / "docs").mkdir(parents=True)
+    (ws / "models").mkdir(parents=True)
+
+    llm_calls = 0
+
+    class _CountingFailRouter:
+        budget_guard = type("BG", (), {"total_tokens": 0, "calls_by_phase": {}})()
+
+        def complete_structured(self, **kwargs: Any):
+            nonlocal llm_calls
+            llm_calls += 1
+            raise AllProvidersFailedError("Providers down")
+
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        runs_dir=tmp_path / "runs",
+        workspaces_dir=tmp_path / "workspaces",
+        state_dir=tmp_path / "state",
+        forge=ForgeYamlConfig(),
+        providers_catalog=ProvidersCatalog(providers={}),
+        api_keys={},
+    )
+    ctx = AgentContext(
+        run_id="r_rev_det",
+        run_dir=tmp_path / "runs" / "r_rev_det",
+        artifacts_dir=tmp_path / "runs" / "r_rev_det" / "artifacts",
+        settings=settings,
+        router=_CountingFailRouter(),  # type: ignore[arg-type]
+        checkpoint=RunCheckpoint(run_id="r_rev_det"),
+    )
+    reviewer = SkepticalSeniorReviewerAgent(ctx)
+
+    # 1. Weak predictive model (moderate miss) -> RETRY_MODELING with ZERO LLM calls
+    weak_mod = ModelingResultArtifact(
+        project_slug=spec.project_slug,
+        split_strategy="temporal",
+        train_script_module="src.models.train",
+        baseline_metric_value=2.0,
+        best_model_name="Ridge_L2_alpha1",
+        best_model_metric_value=2.2,
+        beats_baseline=False,
+        comparisons=[
+            ModelComparisonRow(model_name="Baseline", is_baseline=True, primary_metric_name="MAE", primary_metric_value=2.0),
+            ModelComparisonRow(model_name="Ridge_L2_alpha1", is_baseline=False, primary_metric_name="MAE", primary_metric_value=2.2, secondary_metrics={"R2": -0.04}),
+        ],
+        top_features_or_shap=[{"feature": "ipc", "importance": 0.3, "method": "permutation_importance"}],
+        exported_artifacts=["models/best_model.joblib"],
+        reproducibility_verified=True,
+    )
+    card_retry, _ = reviewer.run(
+        problem_spec=spec,
+        eda_report=eda,
+        modeling_result=weak_mod,
+        workspace_dir=ws,
+        modeling_attempt=1,
+        already_pivoted=False,
+    )
+    assert card_retry.decision == ReviewerDecision.RETRY_MODELING
+    assert llm_calls == 0
+
+    # 2. Already pivoted clean descriptive_inference -> APPROVE_MODEL even when LLM fails on final MODEL_CARD narration
+    pivoted_mod = weak_mod.model_copy(update={"split_strategy": "descriptive_inference"})
+    card_approved, _ = reviewer.run(
+        problem_spec=spec,
+        eda_report=eda,
+        modeling_result=pivoted_mod,
+        workspace_dir=ws,
+        modeling_attempt=2,
+        already_pivoted=True,
+    )
+    assert card_approved.decision == ReviewerDecision.APPROVE_MODEL
+    assert card_approved.leakage_audit_passed is True
+    assert llm_calls == 1
+    assert (ws / "docs" / "MODEL_CARD.md").is_file()
+
+
+def test_spec_driven_cleaning_plan_left_join_renames_drops_derived_and_ruff(tmp_path: Path) -> None:
+    """Verifies Paso 3: CleaningPlan compiles left_join_on_key, renames, drops, derived columns, and passes ruff."""
+    import csv
+    import hashlib
+    from datetime import UTC, datetime
+
+    from dnr_ds_forge.agents.data_prep_eda import (
+        CleaningDerivedColumn,
+        CleaningPlan,
+        DataPrepEDAAgent,
+    )
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        DataManifestArtifact,
+        DataManifestStatus,
+        VerifiedDataFile,
+    )
+
+    ws = tmp_path / "ws_step3"
+    raw_dir = ws / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+
+    primary_lines = ["fecha,bono_nominal,notas_admin"]
+    sec_lines = ["fecha,ipc_index"]
+    for i in range(24):
+        dt = f"2024-{(i % 12) + 1:02d}-{(i // 12) + 1:02d}"
+        bono = 60000 + (i % 5) * 1200 + i * 150
+        ipc = round(100.0 + i * 0.6 + (i % 4) * 0.9, 2)
+        primary_lines.append(f"{dt},{bono},ok")
+        sec_lines.append(f"{dt},{ipc}")
+
+    p1 = raw_dir / "bono.csv"
+    p2 = raw_dir / "ipc.csv"
+    b1 = ("\n".join(primary_lines) + "\n").encode("utf-8")
+    b2 = ("\n".join(sec_lines) + "\n").encode("utf-8")
+    p1.write_bytes(b1)
+    p2.write_bytes(b2)
+
+    spec, _ = _sample_spec_and_eda()
+    manifest = DataManifestArtifact(
+        dnr_id=spec.dnr_id,
+        project_slug=spec.project_slug,
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path=str(p1),
+                source_name="IPS Bono",
+                source_url="https://datos.gob.cl/bono.csv",
+                downloaded_at_utc=datetime(2026, 12, 30, 0, 0, tzinfo=UTC),
+                http_status=200,
+                file_format="csv",
+                sha256=hashlib.sha256(b1).hexdigest(),
+                size_bytes=len(b1),
+                row_count=24,
+                column_names=["fecha", "bono_nominal", "notas_admin"],
+            ),
+            VerifiedDataFile(
+                local_path=str(p2),
+                source_name="INE IPC",
+                source_url="https://mindicador.cl/api/ipc",
+                downloaded_at_utc=datetime(2026, 12, 30, 0, 0, tzinfo=UTC),
+                http_status=200,
+                file_format="csv",
+                sha256=hashlib.sha256(b2).hexdigest(),
+                size_bytes=len(b2),
+                row_count=24,
+                column_names=["fecha", "ipc_index"],
+            ),
+        ],
+    )
+
+    plan_payload = CleaningPlan(
+        primary_file="data/raw/bono.csv",
+        combine_strategy="left_join_on_key",
+        secondary_files=["data/raw/ipc.csv"],
+        join_key="fecha",
+        rename_columns={"bono_nominal": "monto_nominal_clp"},
+        drop_columns=["notas_admin"],
+        derived_columns=[
+            CleaningDerivedColumn(
+                name="monto_real_ratio",
+                op="ratio",
+                left_column="monto_nominal_clp",
+                right_column="ipc_index",
+            )
+        ],
+        rationale="Unir bono nominal con IPC por fecha y calcular ratio real.",
+    ).model_dump(mode="json")
+
+    dict_payload = {
+        "dataset_overview": "Serie consolidada de monto nominal del bono e índice IPC.",
+        "cleaning_decisions": ["Left join por fecha y cálculo de ratio real sin colinealidad."],
+        "column_docs": [
+            {
+                "name": "monto_real_ratio",
+                "description": "Razón entre monto nominal e índice IPC.",
+                "unit_or_format": "ratio",
+                "source_and_transformation": "Derivada determinísticamente en clean.py.",
+            }
+        ],
+        "preliminary_findings": [
+            "24 observaciones limpias con cobertura completa.",
+            "Ratio real calculado sin valores faltantes ni infinitos.",
+        ],
+        "outlier_notes": [],
+    }
+    responses = [plan_payload, dict_payload]
+
+    class _PlanRouter:
+        budget_guard = type("BG", (), {"total_tokens": 200, "calls_by_phase": {}})()
+
+        def complete_structured(self, *, response_model, **kwargs: Any):
+            payload = responses.pop(0)
+            return response_model.model_validate(payload), LLMResponse(
+                provider="gemini",
+                model="gemini-3.8-flash",
+                content=json.dumps(payload),
+                total_tokens=100,
+                latency_ms=10,
+            )
+
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        runs_dir=tmp_path / "runs",
+        workspaces_dir=tmp_path / "workspaces",
+        state_dir=tmp_path / "state",
+        forge=ForgeYamlConfig(),
+        providers_catalog=ProvidersCatalog(providers={}),
+        api_keys={},
+    )
+    ctx = AgentContext(
+        run_id="r_step3",
+        run_dir=tmp_path / "runs" / "r_step3",
+        artifacts_dir=tmp_path / "runs" / "r_step3" / "artifacts",
+        settings=settings,
+        router=_PlanRouter(),  # type: ignore[arg-type]
+        checkpoint=RunCheckpoint(run_id="r_step3"),
+    )
+    runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
+    report, _ = DataPrepEDAAgent(ctx).run(
+        problem_spec=spec,
+        data_manifest=manifest,
+        workspace_dir=ws,
+        code_runner=runner,
+        install_deps=False,
+    )
+    assert report.row_count_clean == 24
+    assert report.data_schema_tests_passed is True
+    assert (ws / "data" / "processed" / "03_cleaning_plan.json").is_file()
+
+    with (ws / "data" / "processed" / "dataset_clean.csv").open("r", encoding="utf-8") as fh:
+        clean_cols = next(csv.reader(fh))
+    assert "monto_nominal_clp" in clean_cols
+    assert "ipc_index" in clean_cols
+    assert "monto_real_ratio" in clean_cols
+    assert "notas_admin" not in clean_cols
+
+    ruff_bin = Path(sys.executable).parent / "ruff"
+    if ruff_bin.exists():
+        ruff_res = subprocess.run(
+            [str(ruff_bin), "check", "--select", "E,F,W", "--ignore", "E501", str(ws / "src" / "data" / "clean.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ruff_res.returncode == 0, f"Ruff failed on compiled clean.py:\n{ruff_res.stdout}\n{ruff_res.stderr}"
+
+
 
 
 

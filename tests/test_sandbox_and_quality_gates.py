@@ -514,22 +514,18 @@ def test_data_prep_eda_agent_self_heals_and_builds_dictionary(tmp_path: Path) ->
         ],
     )
 
-    # First LLM codegen intentionally has a bug in clean_py; second call (heal) fixes it!
+    # Spec-Driven DataPrep: LLM returns compact CleaningPlan + DataDictionaryNarrative (zero codegen/heal loop)
     router = _ScriptedRouter(
         settings,
         responses=[
             {
-                "fetch_py": _working_fetch_py(),
-                "clean_py": "def run_cleaning_pipeline():\n    raise ValueError('wrong delimiter')\nif __name__ == '__main__':\n    run_cleaning_pipeline()\n"
-                + ("# pad " * 10),
-                "test_data_schema_py": _working_schema_tests_py(),
-                "extra_packages": [],
-            },
-            {
-                "fetch_py": _working_fetch_py(),
-                "clean_py": _working_clean_py(),
-                "test_data_schema_py": _working_schema_tests_py(),
-                "extra_packages": [],
+                "primary_file": "data/raw/cortes_sec.csv",
+                "combine_strategy": "single_primary",
+                "secondary_files": [],
+                "rename_columns": {},
+                "drop_columns": [],
+                "derived_columns": [],
+                "rationale": "Procesar archivo oficial SEC en formato snake_case.",
             },
             {
                 "dataset_overview": "Dataset limpio de interrupciones eléctricas por comuna derivado de fuentes públicas.",

@@ -101,39 +101,102 @@ class AllProvidersFailedError(RuntimeError):
         self.attempts = attempts or []
 
 
-def extract_json_payload(raw_text: str) -> Any:
-    """Robustly parse JSON from model output (strips <think>, code fences, and surrounding prose)."""
+_UNCLOSED_FENCE_RE = re.compile(r"```(?:json)?\s*", flags=re.IGNORECASE)
+
+
+def extract_json_payload(raw_text: str, *, expect_object: bool = False) -> Any:
+    """Robustly parse JSON from model output (strips <think>, code fences, and surrounding prose).
+
+    When ``expect_object=True`` (the default for Pydantic BaseModel parsing), only JSON objects
+    (``dict``) are accepted and truncated top-level objects raise ``JSONDecodeError`` instead of
+    accidentally extracting inner literals such as ``{}`` or ``[2]`` from embedded Python code.
+    """
     cleaned = THINK_BLOCK_RE.sub("", raw_text).strip()
+    if not cleaned:
+        raise json.JSONDecodeError("Empty model output", raw_text, 0)
 
     # 1. Direct parse
     try:
-        return json.loads(cleaned)
+        parsed_direct = json.loads(cleaned)
+        if expect_object:
+            if isinstance(parsed_direct, dict):
+                return parsed_direct
+            raise json.JSONDecodeError(
+                f"Expected top-level JSON object, got {type(parsed_direct).__name__}",
+                cleaned,
+                0,
+            )
+        return parsed_direct
     except json.JSONDecodeError:
         pass
 
-    # 2. Markdown fenced block
+    # 2. Markdown fenced block(s)
+    best_fenced: tuple[int, Any] | None = None
     for match in FENCED_JSON_RE.finditer(cleaned):
         candidate = match.group(1).strip()
         try:
-            return json.loads(candidate)
+            parsed_block = json.loads(candidate)
         except json.JSONDecodeError:
             continue
+        if expect_object and not isinstance(parsed_block, dict):
+            continue
+        if not isinstance(parsed_block, (dict, list)):
+            continue
+        span = len(candidate)
+        if best_fenced is None or span > best_fenced[0]:
+            best_fenced = (span, parsed_block)
+    if best_fenced is not None:
+        return best_fenced[1]
 
-    # 3. Robust raw_decode scan for the first valid JSON object or array (avoids naive find/rfind brace collisions)
+    # 3. Guard against truncated/malformed top-level JSON object (bare or inside an unclosed fence)
+    # Never descend into string literals of a broken top-level object to extract inner `{}` or `[2]`.
+    candidate_top = cleaned
+    if candidate_top.startswith("```"):
+        candidate_top = _UNCLOSED_FENCE_RE.sub("", candidate_top, count=1).strip()
+
     decoder = json.JSONDecoder()
-    for start_char in ("{", "["):
+    if candidate_top.startswith("{"):
+        try:
+            parsed_top, _ = decoder.raw_decode(candidate_top, 0)
+            if isinstance(parsed_top, dict):
+                return parsed_top
+        except json.JSONDecodeError as exc:
+            raise json.JSONDecodeError(
+                f"Truncated or malformed top-level JSON object: {exc.msg}",
+                candidate_top,
+                exc.pos,
+            ) from exc
+
+    # 4. Prose-prefixed output: scan for the largest valid JSON object (or array when allowed)
+    start_chars = ("{",) if expect_object else ("{", "[")
+    best_scan: tuple[int, Any] | None = None
+    for start_char in start_chars:
         idx = 0
         while True:
-            pos = cleaned.find(start_char, idx)
+            pos = candidate_top.find(start_char, idx)
             if pos == -1:
                 break
             try:
-                parsed, _ = decoder.raw_decode(cleaned, pos)
+                parsed, end_pos = decoder.raw_decode(candidate_top, pos)
+                if expect_object and not isinstance(parsed, dict):
+                    idx = pos + 1
+                    continue
                 if isinstance(parsed, (dict, list)):
-                    return parsed
+                    span = end_pos - pos
+                    # Avoid treating a tiny `{}` snippet inside broken code/prose as a real payload
+                    if isinstance(parsed, dict) and not parsed and len(candidate_top) > 20:
+                        idx = end_pos
+                        continue
+                    if best_scan is None or span > best_scan[0]:
+                        best_scan = (span, parsed)
+                    idx = end_pos
+                    continue
             except json.JSONDecodeError:
                 pass
             idx = pos + 1
+
+    if best_scan is not None:
+        return best_scan[1]
 
     raise json.JSONDecodeError("Could not locate valid JSON in model output", cleaned, 0)
 
@@ -412,19 +475,21 @@ class FreeLLMRouter:
         for attempt in range(max_repairs + 1):
             parsed_json: Any = None
             try:
-                parsed_json = extract_json_payload(last_raw)
+                parsed_json = extract_json_payload(last_raw, expect_object=True)
                 validated = response_model.model_validate(parsed_json)
                 return validated, response
             except (json.JSONDecodeError, ValidationError) as exc:
                 last_error = str(exc)
                 if attempt >= max_repairs:
                     break
+                is_parse_or_truncation = isinstance(exc, json.JSONDecodeError)
                 schema_echoed = _looks_like_echoed_schema(parsed_json, response_model)
                 logger.warning(
-                    "Structured output validation failed (attempt %d/%d, schema_echo=%s) for %s via %s/%s: %s",
+                    "Structured output validation failed (attempt %d/%d, schema_echo=%s, parse_err=%s) for %s via %s/%s: %s",
                     attempt + 1,
                     max_repairs,
                     schema_echoed,
+                    is_parse_or_truncation,
                     response_model.__name__,
                     response.provider,
                     response.model,
@@ -457,19 +522,42 @@ class FreeLLMRouter:
                     last_raw = response.content
                     continue
 
-                if attempt >= 1:
-                    # Rotate away if the same model keeps failing validation
+                if attempt >= 1 or is_parse_or_truncation:
+                    # Rotate away if a model truncates/breaks JSON or repeatedly fails validation
                     self.health_tracker.mark_model_unavailable(
                         response.provider, response.model, cooldown_seconds=180
                     )
 
+                if is_parse_or_truncation:
+                    # Avoid bloating the prompt with 12 KB of broken/truncated JSON (which triggers timeouts);
+                    # regenerate cleanly from the original task prompt with a slightly larger token ceiling.
+                    retry_max_tokens = min(12288, max(max_tokens, int(max_tokens * 1.5)))
+                    clean_retry_prompt = (
+                        f"{user_prompt}\n\n"
+                        "CRITICAL CORRECTION: The previous response was truncated or syntactically invalid JSON. "
+                        "Keep values concise and return ONLY a single complete, valid JSON object matching the schema."
+                    )
+                    response = self.complete_text(
+                        tier=tier,
+                        system_prompt=enriched_system,
+                        user_prompt=clean_retry_prompt,
+                        phase=phase,
+                        temperature=0.0,
+                        max_tokens=retry_max_tokens,
+                        json_mode=True,
+                        image_paths=image_paths,
+                        count_toward_phase_limit=False,
+                    )
+                    last_raw = response.content
+                    continue
+
                 repair_prompt = (
-                    "The previous JSON response failed schema validation or was truncated.\n"
-                    f"Validation Error:\n{last_error}\n\n"
+                    "The previous JSON response failed schema validation.\n"
+                    f"Validation Error:\n{last_error[:1500]}\n\n"
                     f"Original Task Context (MUST preserve this exact topic, domain, and language):\n"
-                    f"{user_prompt[:8000]}\n\n"
+                    f"{user_prompt[:5000]}\n\n"
                     f"Target JSON Schema:\n{schema_json}\n\n"
-                    f"Broken Output:\n{last_raw[:12000]}\n\n"
+                    f"Broken Output:\n{last_raw[:6000]}\n\n"
                     "Return ONLY the corrected, valid JSON DATA INSTANCE matching the schema for the Original Task Context above. "
                     "Preserve all real content verbatim, keep the requested language, and NEVER invent unrelated topics or placeholder text."
                 )

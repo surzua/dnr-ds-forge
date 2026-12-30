@@ -853,12 +853,23 @@ def test_feature_and_modeling_agent_self_heals_and_verifies_reproducibility(tmp_
     ws = settings.workspaces_dir / spec.project_slug
     eda = _sample_eda_report(ws, rows=30)
 
-    # First LLM codegen has buggy train_py; second call (self-heal) fixes it!
+    # First call fails with invalid ModelingPlan schema; agent degrades cleanly to deterministic ModelingPlan
+    # and verifies reproducibility across two clean subprocess runs.
     router = _ScriptedRouter(
         settings,
         responses=[
-            _pure_stdlib_modeling_bundle(split_strategy="temporal", beat_baseline=True, buggy_train=True),
-            _pure_stdlib_modeling_bundle(split_strategy="temporal", beat_baseline=True, buggy_train=False),
+            {
+                "target_column": "duracion_horas",
+                "date_column": "fecha",
+                "group_column": "comuna",
+                "feature_columns": ["comuna", "causa", "clientes_afectados"],
+                "task_type": "regression",
+                "split_strategy": "temporal",
+                "primary_metric": "MAE",
+                "use_target_lags": False,
+                "candidate_models": ["ridge", "random_forest"],
+                "rationale": "Modelar duración de cortes con variables operativas reales.",
+            }
         ],
     )
     runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
@@ -883,9 +894,10 @@ def test_feature_and_modeling_agent_self_heals_and_verifies_reproducibility(tmp_
     assert result.reproducibility_verified is True
     assert result.beats_baseline is True
     assert result.best_model_metric_value < result.baseline_metric_value
-    assert len(result.comparisons) == 2
-    assert len(result.top_features_or_shap) == 2
+    assert len(result.comparisons) >= 2
+    assert len(result.top_features_or_shap) >= 2
     assert (ws / "models" / "best_model.joblib").exists()
+    assert (ws / "models" / "04_modeling_plan.json").exists()
     assert (ws / "data" / "processed" / "predictions.csv").exists()
 
 
@@ -895,62 +907,14 @@ def test_feature_and_modeling_agent_self_heals_and_verifies_reproducibility(tmp_
 
 
 def _prep_bundle_and_narrative(csv_filename: str = "cortes.csv") -> tuple[dict[str, Any], dict[str, Any]]:
-    clean_py = f"""\
-from __future__ import annotations
-import csv, json, statistics
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[2]
-
-def run_cleaning_pipeline() -> dict:
-    raw = ROOT / "data" / "raw" / "{csv_filename}"
-    out_csv = ROOT / "data" / "processed" / "dataset_clean.csv"
-    out_json = ROOT / "data" / "processed" / "eda_summary.json"
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-    with raw.open("r", encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh, delimiter=";"))
-    cols = ["fecha", "comuna", "causa", "clientes_afectados", "duracion_horas"]
-    with out_csv.open("w", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=cols)
-        w.writeheader()
-        w.writerows(rows)
-    durs = [float(r["duracion_horas"]) for r in rows]
-    dates = sorted(r["fecha"] for r in rows)
-    summary = {{
-        "row_count_clean": len(rows),
-        "column_count": 5,
-        "temporal_coverage": f"{{dates[0]}} to {{dates[-1]}}",
-        "missingness_summary": {{c: 0.0 for c in cols}},
-        "outlier_notes": ["Sin outliers imposibles."],
-        "preliminary_findings": [f"Se limpiaron {{len(rows)}} filas reales.", f"Mediana={{statistics.median(durs):.2f}}h."],
-        "columns": [{{"name": c, "dtype": "str", "missing_pct": 0.0, "n_unique": 5, "sample_values": [], "stats": "ok"}} for c in cols],
-    }}
-    out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
-
-if __name__ == "__main__":
-    run_cleaning_pipeline()
-"""
-    test_schema_py = """\
-from __future__ import annotations
-import csv, json
-from pathlib import Path
-ROOT = Path(__file__).resolve().parents[1]
-
-def test_clean_csv_rows():
-    with (ROOT / "data" / "processed" / "dataset_clean.csv").open("r", encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
-    assert len(rows) >= 15
-
-def test_eda_summary_valid():
-    s = json.loads((ROOT / "data" / "processed" / "eda_summary.json").read_text(encoding="utf-8"))
-    assert s["row_count_clean"] >= 15
-"""
-    prep_bundle = {
-        "clean_py": clean_py,
-        "test_data_schema_py": test_schema_py,
-        "fetch_py": "",
-        "extra_packages": [],
+    cleaning_plan = {
+        "primary_file": f"data/raw/{csv_filename}",
+        "combine_strategy": "single_primary",
+        "secondary_files": [],
+        "rename_columns": {},
+        "drop_columns": [],
+        "derived_columns": [],
+        "rationale": "Limpieza determinista del archivo oficial SEC.",
     }
     dict_narrative = {
         "dataset_overview": "Dataset limpio de interrupciones eléctricas reales.",
@@ -969,7 +933,7 @@ def test_eda_summary_valid():
         ],
         "outlier_notes": ["Sin anomalías extremas."],
     }
-    return prep_bundle, dict_narrative
+    return cleaning_plan, dict_narrative
 
 
 def _sample_semicolon_csv(rows: int = 30) -> bytes:
@@ -1013,6 +977,18 @@ def test_engine_layer3_retries_on_leakage_then_approves_with_model_card(tmp_path
     spec = _sample_spec(split="temporal")
     prep_bundle, dict_narrative = _prep_bundle_and_narrative("ckan_sec_cortes.csv")
 
+    clean_modeling_plan = {
+        "target_column": "duracion_horas",
+        "date_column": "fecha",
+        "group_column": "comuna",
+        "feature_columns": ["comuna", "causa", "clientes_afectados"],
+        "task_type": "regression",
+        "split_strategy": "temporal",
+        "primary_metric": "MAE",
+        "use_target_lags": False,
+        "candidate_models": ["ridge", "random_forest"],
+        "rationale": "Modelar duración de cortes con variables reales sin leakage.",
+    }
     router = _ScriptedRouter(
         settings,
         responses=[
@@ -1032,13 +1008,12 @@ def test_engine_layer3_retries_on_leakage_then_approves_with_model_card(tmp_path
             },
             prep_bundle,
             dict_narrative,
-            # Modeling attempt 1: INJECTED LEAKAGE (shift(-1) + R2=0.9996)
-            _pure_stdlib_modeling_bundle(split_strategy="temporal", beat_baseline=True, inject_leakage=True),
-            # Reviewer attempt 1: even if LLM says APPROVE, deterministic gate forces RETRY_MODELING!
-            _review_narrative_payload("APPROVE_MODEL"),
-            # Modeling attempt 2: CLEAN leak-free pipeline beating baseline
-            _pure_stdlib_modeling_bundle(split_strategy="temporal", beat_baseline=True, inject_leakage=False),
-            # Reviewer attempt 2: APPROVE_MODEL
+            # Modeling attempt 1 (we inject a leaky train.py on attempt 1 below to exercise the retry gate)
+            clean_modeling_plan,
+            # Reviewer attempt 1 is 100% deterministic (0 LLM calls) -> forces RETRY_MODELING!
+            # Modeling attempt 2: clean spec-driven pipeline beating baseline
+            clean_modeling_plan,
+            # Reviewer attempt 2 (terminal approval): calls LLM once for MODEL_CARD.md prose
             _review_narrative_payload("APPROVE_MODEL"),
         ],
     )
@@ -1055,20 +1030,38 @@ def test_engine_layer3_retries_on_leakage_then_approves_with_model_card(tmp_path
         ]
     )
 
-    engine = ForgeEngine(
-        settings,
-        router=router,
-        dnr_bridge=DNRBridge(settings),
-        open_data_toolkit=toolkit,
-        install_sandbox_deps=False,
-        code_runner_factory=lambda ws: SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws)),
-    )
-    res = engine.run(
-        window_days=7,
-        stop_after=PipelinePhase.VALIDATION,
-        dry_run=True,
-        reference_time_utc=datetime(2026, 12, 15, 4, 0, tzinfo=UTC),
-    )
+    # Inject a leaky AST artifact on iteration 1 to prove ForgeEngine + SkepticalSeniorReviewerAgent retry cleanly
+    orig_modeler_run = FeatureAndModelingAgent.run
+
+    def _inject_leak_on_iter1(self_agent, *args, **kwargs):
+        res_art, art_path = orig_modeler_run(self_agent, *args, **kwargs)
+        if kwargs.get("iteration", 1) == 1:
+            ws_dir = kwargs["workspace_dir"]
+            train_fp = ws_dir / "src" / "models" / "train.py"
+            train_fp.write_text(
+                train_fp.read_text(encoding="utf-8") + "\n# simulated leak\n_future = df['duracion_horas'].shift(-1)\n",
+                encoding="utf-8",
+            )
+        return res_art, art_path
+
+    FeatureAndModelingAgent.run = _inject_leak_on_iter1  # type: ignore[method-assign]
+    try:
+        engine = ForgeEngine(
+            settings,
+            router=router,
+            dnr_bridge=DNRBridge(settings),
+            open_data_toolkit=toolkit,
+            install_sandbox_deps=False,
+            code_runner_factory=lambda ws: SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws)),
+        )
+        res = engine.run(
+            window_days=7,
+            stop_after=PipelinePhase.VALIDATION,
+            dry_run=True,
+            reference_time_utc=datetime(2026, 12, 15, 4, 0, tzinfo=UTC),
+        )
+    finally:
+        FeatureAndModelingAgent.run = orig_modeler_run  # type: ignore[method-assign]
 
     assert res.checkpoint.status == RunStatus.STOPPED_EARLY
     assert res.checkpoint.modeling_iterations == 2
@@ -1121,6 +1114,28 @@ def test_engine_layer3_pivots_to_statistical_insight_when_ml_cannot_beat_baselin
     spec = _sample_spec(split="temporal")
     prep_bundle, dict_narrative = _prep_bundle_and_narrative("ckan_sec_cortes.csv")
 
+    weak_plan = {
+        "target_column": "duracion_horas",
+        "date_column": "fecha",
+        "feature_columns": ["comuna"],
+        "task_type": "regression",
+        "split_strategy": "temporal",
+        "primary_metric": "MAE",
+        "use_target_lags": False,
+        "candidate_models": ["ridge"],
+        "rationale": "Intento predictivo inicial.",
+    }
+    pivot_plan = {
+        "target_column": "duracion_horas",
+        "date_column": "fecha",
+        "feature_columns": ["comuna", "causa", "clientes_afectados"],
+        "task_type": "descriptive_inference",
+        "split_strategy": "descriptive_inference",
+        "primary_metric": "MAE",
+        "use_target_lags": False,
+        "candidate_models": ["ols_inference", "ridge"],
+        "rationale": "Análisis descriptivo/econométrico transparente tras pivote.",
+    }
     router = _ScriptedRouter(
         settings,
         responses=[
@@ -1140,17 +1155,12 @@ def test_engine_layer3_pivots_to_statistical_insight_when_ml_cannot_beat_baselin
             },
             prep_bundle,
             dict_narrative,
-            # Attempt 1: Clean predictive model that FAILS to beat honest baseline
-            _pure_stdlib_modeling_bundle(split_strategy="temporal", beat_baseline=False, inject_leakage=False),
-            # Reviewer 1: deterministic policy enforces PIVOT_TO_STATISTICAL_INSIGHT
-            _review_narrative_payload("PIVOT_TO_STATISTICAL_INSIGHT"),
+            # Attempt 1: Clean predictive model (we mark weak baseline on iter 1 to test deterministic pivot)
+            weak_plan,
+            # Reviewer 1 is 100% deterministic (0 LLM calls) -> enforces PIVOT_TO_STATISTICAL_INSIGHT
             # Attempt 2 (Pivot mode): Honest descriptive_inference analysis
-            _pure_stdlib_modeling_bundle(
-                split_strategy="descriptive_inference",
-                beat_baseline=False,
-                inject_leakage=False,
-            ),
-            # Reviewer 2: approves transparent statistical insight!
+            pivot_plan,
+            # Reviewer 2 (terminal approval): calls LLM once for MODEL_CARD.md prose
             _review_narrative_payload("APPROVE_MODEL"),
         ],
     )
@@ -1167,20 +1177,38 @@ def test_engine_layer3_pivots_to_statistical_insight_when_ml_cannot_beat_baselin
         ]
     )
 
-    engine = ForgeEngine(
-        settings,
-        router=router,
-        dnr_bridge=DNRBridge(settings),
-        open_data_toolkit=toolkit,
-        install_sandbox_deps=False,
-        code_runner_factory=lambda ws: SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws)),
-    )
-    res = engine.run(
-        window_days=7,
-        stop_after=PipelinePhase.VALIDATION,
-        dry_run=True,
-        reference_time_utc=datetime(2026, 12, 15, 4, 0, tzinfo=UTC),
-    )
+    orig_modeler_run = FeatureAndModelingAgent.run
+
+    def _force_weak_baseline_iter1(self_agent, *args, **kwargs):
+        res_art, art_path = orig_modeler_run(self_agent, *args, **kwargs)
+        if kwargs.get("iteration", 1) == 1:
+            weak_art = res_art.model_copy(
+                update={
+                    "beats_baseline": False,
+                    "best_model_metric_value": round(res_art.baseline_metric_value * 1.15, 6),
+                }
+            )
+            return weak_art, art_path
+        return res_art, art_path
+
+    FeatureAndModelingAgent.run = _force_weak_baseline_iter1  # type: ignore[method-assign]
+    try:
+        engine = ForgeEngine(
+            settings,
+            router=router,
+            dnr_bridge=DNRBridge(settings),
+            open_data_toolkit=toolkit,
+            install_sandbox_deps=False,
+            code_runner_factory=lambda ws: SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws)),
+        )
+        res = engine.run(
+            window_days=7,
+            stop_after=PipelinePhase.VALIDATION,
+            dry_run=True,
+            reference_time_utc=datetime(2026, 12, 15, 4, 0, tzinfo=UTC),
+        )
+    finally:
+        FeatureAndModelingAgent.run = orig_modeler_run  # type: ignore[method-assign]
 
     assert res.checkpoint.status == RunStatus.STOPPED_EARLY
     assert res.checkpoint.pivoted_to_statistical_insight is True
