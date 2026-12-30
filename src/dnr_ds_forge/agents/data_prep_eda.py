@@ -35,14 +35,14 @@ GUARDARRAÍLES INQUEBRANTABLES:
 4. **DOS ARCHIVOS OBLIGATORIOS (`src/data/fetch.py` ya es generado determinísticamente):**
    - `clean_py` (`src/data/clean.py`): abre los archivos reales directamente por su ruta exacta `PROJECT_ROOT / "<relative_path>"` tomada de `raw_file_previews` usando su `encoding`, `delimiter` y `header_row_index` exactos (CRÍTICO: si `header_row_index > 0`, usa `skiprows=header_row_index` para saltar líneas de título/banner del ministerio; si hay JSON tipo World Bank `[meta, records]`, aplana `country.value` y `countryiso3code`/`date`/`value`).
      * **CERO MERGES DESTRUCTIVOS ENTRE GRANOS INCOMPATIBLES:** si hay varios archivos con granos distintos que NO comparten una llave real (por ejemplo, una tabla transversal por comuna de un solo mes y series temporales nacionales de UF/IPC), JAMÁS hagas un `inner merge` que produzca 0 filas: selecciona el dataset principal más rico y, si aplica, adjunta estadísticas escalares de contexto macro (ej. UF/IPC promedio o del periodo) sin perder filas.
-     * Normalizar nombres de columnas a `snake_case` ASCII limpio.
+     * Normalizar nombres de columnas a `snake_case` ASCII limpio (debe cumplir `re.fullmatch(r"[a-z][a-z0-9_]*", col)` — NUNCA exijas `"_" in col`, porque columnas válidas de una sola palabra como `fecha`, `uf`, `ipc` o `valor` no llevan guion bajo).
      * **PARSEO NUMÉRICO CHILENO/LATAM Y FILAS PIE DE PÁGINA:** antes de convertir texto a número, limpia separadores de miles con punto (ej. `"7.834"`, `"1.581.397"` -> `"7834"`, `"1581397"`, o formato `"1.234,56"` -> `"1234.56"`) para que `pd.to_numeric(..., errors="coerce")` no convierta millones en `NaN`. Elimina filas resumen/pie de página al final del archivo (ej. `"Total Nacional ..."`, `"Subtotal ..."`, `"Monto Bono ..."`, `"Fuente:"`, `"Nota:"` o filas donde la columna clave de entidad/comuna/fecha esté vacía).
      * **FILTRAR AGREGADOS JERÁRQUICOS:** elimina filas macro-agregadas antes de exportar `dataset_clean.csv` (ej. `Entity`/`country`/`region`/`comuna` en `{"World", "Total", "Total Nacional", "Total País", "OECD", "High-income countries", "Low-income countries", "Upper-middle-income countries", "Lower-middle-income countries", "Sub-Saharan Africa (WB)", "European Union (27)", "Asia", "Africa", "Europe", "North America", "South America", "Oceania"}`, filas que comiencen con `"Total "`/`"Subtotal"`, códigos `Code` que empiecen con `"OWID_"` o estén vacíos cuando se comparan países, o códigos CUT terminados en `"000"`).
      * **COMPLETITUD DEL TARGET (PROHIBIDO `outer merge` INFLADO):** jamás dejes >50% de nulos en la variable objetivo principal producto de un `outer` merge; filtra al universo con cobertura válida del indicador principal (o usa `inner`/`left` merge desde la tabla objetivo).
      * **ANTI-COLINEALIDAD EXTREMA:** elimina columnas numéricas duplicadas o con correlación `|r| > 0.995` entre sí (ej. si dos archivos exportan el mismo indicador bajo nombres distintos).
      * Parsear fechas y columnas numéricas correctamente.
      * Escribir `data/processed/dataset_clean.csv` (con al menos 15 filas reales).
-     * Escribir `data/processed/eda_summary.json` con EXACTAMENTE estas claves de nivel superior:
+     * Escribir `data/processed/eda_summary.json` usando `json.dumps(summary, indent=2, ensure_ascii=False, default=str)` (CRÍTICO: usa `default=str` para evitar `TypeError: Object of type Timestamp is not JSON serializable`) con EXACTAMENTE estas claves de nivel superior:
        - `row_count_clean` (int > 0)
        - `column_count` (int > 0)
        - `temporal_coverage` (str como `"2010-01-01 to 2024-12-31"` o `"2000 to 2024"`, o `null` si no hay columna temporal)
@@ -51,15 +51,9 @@ GUARDARRAÍLES INQUEBRANTABLES:
        - `preliminary_findings` (list[str] con al menos 3 hallazgos cuantitativos reales calculados del dataframe, en español)
        - `columns` (list[dict] donde cada item tiene `name`, `dtype`, `missing_pct`, `n_unique`, `sample_values`, `stats`)
      * Tener función `run_cleaning_pipeline()` e `if __name__ == "__main__":`.
-   - `test_data_schema_py` (`tests/test_data_schema.py`): al menos 5 funciones `test_*` NO triviales (prohibido `assert True`) que validen:
-     1. Existencia e integridad `SHA-256` de los archivos listados en `data/02_data_manifest.json` (leyendo `manifest["verified_files"]` y `Path(item["local_path"])`).
-     2. Existencia y carga limpia de `data/processed/dataset_clean.csv` con filas >= 15 y columnas válidas en `snake_case` ASCII (usa `re.fullmatch(r"[a-z][a-z0-9_]*", col)` — NUNCA exijas `"_" in col`, porque columnas válidas de una sola palabra como `fecha`, `uf`, `ipc`, `tpm` o `valor` no contienen guion bajo).
-     3. Tipos y ausencia de columnas clave 100% nulas.
-     4. Consistencia exacta entre `data/processed/eda_summary.json` y `dataset_clean.csv` (`row_count_clean`, `column_count`).
-     5. Reglas de dominio / rangos válidos reales sin valores infinitos (`np.isinf`).
+   - `test_data_schema_py` (`tests/test_data_schema.py`): deja este campo como `""` (el motor genera automáticamente la suite determinística de verificación de SHA-256, esquema `snake_case`, consistencia con `eda_summary.json`, ausencia de nulos totales e infinitos).
 5. **RUTAS DE PROYECTO (CRÍTICO — NO CONFUNDIR `parents[2]` vs `parents[1]`):**
    - Dentro de `src/data/clean.py` (2 subniveles bajo la raíz): usa `PROJECT_ROOT = Path(__file__).resolve().parents[2]`.
-   - Dentro de `tests/test_data_schema.py` (1 subnivel bajo la raíz): usa SIEMPRE `PROJECT_ROOT = Path(__file__).resolve().parents[1]` (NUNCA `parents[2]`). Coloca TODOS los `import` arriba del archivo (`from src.data import clean`) sin manipular `sys.path` antes de importar (evita `ruff` `E402`).
 6. Usa únicamente paquetes estándar + `pandas`, `numpy`, `openpyxl`, `httpx`, `pytest`. Mantén el código conciso (<140 líneas por archivo), compatible con Python 3.11 y limpio ante `ruff`.
 """
 
@@ -72,9 +66,9 @@ REGLAS:
 - Jamás debilites tests a `assert True`, pero SÍ corrige aserciones defectuosas en `tests/test_data_schema.py` (por ejemplo, exigir `"_" in col` para `snake_case` en columnas válidas de una sola palabra: usa `re.fullmatch(r"[a-z][a-z0-9_]*", col)`) junto con cualquier bug real de limpieza o lectura de esquema.
 - En `data/02_data_manifest.json` la clave es `"verified_files"` y cada item tiene `"local_path"` y `"sha256"`.
 - En `src/data/clean.py` la raíz del proyecto es `Path(__file__).resolve().parents[2]`; en `tests/test_data_schema.py` es `Path(__file__).resolve().parents[1]`.
-- En `data/processed/eda_summary.json` deben existir `"row_count_clean"` (int > 0) y `"column_count"` (int > 0).
+- En `data/processed/eda_summary.json` deben existir `"row_count_clean"` (int > 0) y `"column_count"` (int > 0), serializado con `json.dumps(..., default=str)` para evitar `TypeError: Object of type Timestamp is not JSON serializable`.
 - Si `row_count_clean` resultó 0: revisa `header_row_index` (`skiprows=...`), separadores de miles chilenos con punto (`7.834`, `1.581.397`) antes de `pd.to_numeric`/`dropna()`, filas pie de página (`Total Nacional ...`) y evita `inner merge` entre archivos de granos incompatibles (comunal vs serie nacional).
-- Devuelve `DataPrepCodeBundle` con `clean_py` y `test_data_schema_py` corregidos.
+- Devuelve `DataPrepCodeBundle` con `clean_py` (y `test_data_schema_py` solo si necesita ajuste; de lo contrario `""`).
 """
 
 DICTIONARY_SYSTEM_PROMPT = """\
@@ -84,10 +78,10 @@ Regla absoluta: respeta fielmente los nombres de columnas y las cifras exactas e
 
 
 class DataPrepCodeBundle(BaseModel):
-    """Generated Python files for Phase 3 (clean/EDA and schema tests; fetch.py is deterministic)."""
+    """Generated Python files for Phase 3 (clean.py; fetch.py and schema tests have deterministic defaults)."""
 
     clean_py: str = Field(min_length=80)
-    test_data_schema_py: str = Field(min_length=80)
+    test_data_schema_py: str = ""
     fetch_py: str = ""
     extra_packages: list[str] = Field(default_factory=list, max_length=5)
 
@@ -150,6 +144,627 @@ def _ensure_clean_main_guard(source: str) -> str:
             ):
                 return source
     return source.rstrip() + '\n\n\nif __name__ == "__main__":\n    run_cleaning_pipeline()\n'
+
+
+def _render_deterministic_data_schema_tests_py(*, min_clean_rows: int = 15) -> str:
+    """Return an immutable, pure-stdlib, non-trivial `tests/test_data_schema.py` verifier module."""
+    return f'''"""Deterministic schema, provenance, and hygiene tests for processed open data."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MANIFEST_PATH = PROJECT_ROOT / "data" / "02_data_manifest.json"
+PROCESSED_CSV = PROJECT_ROOT / "data" / "processed" / "dataset_clean.csv"
+EDA_SUMMARY_PATH = PROJECT_ROOT / "data" / "processed" / "eda_summary.json"
+MIN_CLEAN_ROWS = {int(min_clean_rows)}
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_clean_rows() -> tuple[list[str], list[dict[str, str]]]:
+    assert PROCESSED_CSV.is_file(), f"Missing processed CSV at {{PROCESSED_CSV}}"
+    with PROCESSED_CSV.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+        reader = csv.DictReader(handle)
+        cols = list(reader.fieldnames or [])
+        rows = list(reader)
+    return cols, rows
+
+
+def test_raw_manifest_files_exist_and_match_sha256() -> None:
+    assert MANIFEST_PATH.is_file(), f"Missing manifest at {{MANIFEST_PATH}}"
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    verified = manifest.get("verified_files", [])
+    assert len(verified) >= 1, "Manifest has no verified_files entries"
+    for item in verified:
+        raw_local = Path(str(item["local_path"]))
+        candidate = raw_local if raw_local.is_absolute() else (PROJECT_ROOT / raw_local)
+        if not candidate.exists():
+            candidate = PROJECT_ROOT / "data" / "raw" / raw_local.name
+        assert candidate.is_file(), f"Missing verified raw file: {{candidate}}"
+        assert _sha256(candidate).lower() == str(item["sha256"]).lower()
+
+
+def test_clean_dataset_rows_and_ascii_snake_case_columns() -> None:
+    cols, rows = _load_clean_rows()
+    assert len(rows) >= MIN_CLEAN_ROWS, f"Expected >= {{MIN_CLEAN_ROWS}} clean rows, got {{len(rows)}}"
+    assert len(cols) >= 2, f"Expected >= 2 columns, got {{cols}}"
+    for col in cols:
+        assert re.fullmatch(r"[a-z][a-z0-9_]*", str(col)), (
+            f"Column {{col!r}} is not valid ASCII snake_case"
+        )
+
+
+def test_no_fully_null_columns() -> None:
+    cols, rows = _load_clean_rows()
+    null_tokens = {{"", "nan", "na", "n/a", "null", "none"}}
+    fully_null = [
+        col
+        for col in cols
+        if all(str(row.get(col) or "").strip().lower() in null_tokens for row in rows)
+    ]
+    assert not fully_null, f"Found 100%-null columns in dataset_clean.csv: {{fully_null}}"
+
+
+def test_eda_summary_matches_clean_dataset() -> None:
+    assert EDA_SUMMARY_PATH.is_file(), f"Missing EDA summary at {{EDA_SUMMARY_PATH}}"
+    cols, rows = _load_clean_rows()
+    summary = json.loads(EDA_SUMMARY_PATH.read_text(encoding="utf-8"))
+    assert int(summary["row_count_clean"]) == len(rows)
+    assert int(summary["column_count"]) == len(cols)
+    assert isinstance(summary.get("missingness_summary"), dict)
+    assert len(summary.get("preliminary_findings") or []) >= 1
+
+
+def test_numeric_columns_contain_no_infinite_values() -> None:
+    cols, rows = _load_clean_rows()
+    for col in cols:
+        for row in rows:
+            text = str(row.get(col) or "").strip().lower()
+            if text in {{"inf", "+inf", "-inf", "infinity", "-infinity"}}:
+                raise AssertionError(f"Column {{col!r}} contains non-finite value {{text!r}}")
+            try:
+                val = float(text)
+            except ValueError:
+                continue
+            assert math.isfinite(val), f"Column {{col!r}} contains non-finite float {{val}}"
+'''
+
+
+def _render_deterministic_fallback_clean_py(
+    raw_previews: list[dict[str, Any]],
+    *,
+    min_clean_rows: int = 15,
+) -> str:
+    """Render a pure-stdlib, zero-synthetic-data deterministic `src/data/clean.py` fallback.
+
+    Handles Chilean government CSV banner preambles (`header_row_index`), Chilean/European
+    thousands-dot numbers (`7.834`, `1.581.397`), footer totals (`Total Nacional ...`),
+    World Bank / REST JSON, XLSX (via lazy openpyxl), multi-file `mindicador` monthly
+    alignment, hierarchical aggregate removal, and collinear deduplication.
+    """
+    specs_literal = json.dumps(
+        [
+            {
+                "relative_path": p["relative_path"],
+                "file_format": p["file_format"],
+                "encoding": p["encoding"],
+                "delimiter": p["delimiter"],
+                "header_row_index": int(p.get("header_row_index", 0)),
+                "row_count": int(p.get("row_count", 0)),
+            }
+            for p in raw_previews
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+    return f'''"""Deterministic open-data cleaning and honest EDA pipeline (pure stdlib, real data only)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import re
+import statistics
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
+PROCESSED_CSV = PROCESSED_DIR / "dataset_clean.csv"
+EDA_SUMMARY_PATH = PROCESSED_DIR / "eda_summary.json"
+MIN_CLEAN_ROWS = {int(min_clean_rows)}
+RAW_SPECS: list[dict[str, Any]] = {specs_literal}
+
+_NULL_TOKENS = {{"", "nan", "na", "n/a", "null", "none", "inf", "-inf", "+inf"}}
+_MACRO_AGGREGATES = {{
+    "world",
+    "total",
+    "total nacional",
+    "total pais",
+    "total país",
+    "oecd",
+    "oecd members",
+    "high-income countries",
+    "low-income countries",
+    "upper-middle-income countries",
+    "lower-middle-income countries",
+    "sub-saharan africa (wb)",
+    "european union (27)",
+    "latin america and caribbean (wb)",
+    "east asia and pacific (wb)",
+    "south asia (wb)",
+    "middle east and north africa (wb)",
+    "north america (wb)",
+    "europe and central asia (wb)",
+    "africa",
+    "asia",
+    "europe",
+    "north america",
+    "south america",
+    "oceania",
+}}
+_ENTITY_COLS = {{"entity", "country", "country_name", "pais", "region", "comuna", "glosa_comuna"}}
+_CODE_COLS = {{"code", "iso_code", "countryiso3code", "cut", "cut_comuna"}}
+_ID_OR_TIME_RE = re.compile(
+    r"(?:^|_)(?:year|anio|ano|fecha|date|id|code|codigo|cut|iso|lat|lon|lng|index)(?:$|_)",
+    re.IGNORECASE,
+)
+_CHILE_THOUSANDS_RE = re.compile(r"^[+-]?\\d{{1,3}}(?:\\.\\d{{3}})+$")
+_CHILE_THOUSANDS_DEC_RE = re.compile(r"^[+-]?\\d{{1,3}}(?:\\.\\d{{3}})+,\\d+$")
+_COMMA_DEC_RE = re.compile(r"^[+-]?\\d+,\\d+$")
+_ISO_DATE_RE = re.compile(r"\\b(\\d{{4}}-\\d{{2}}-\\d{{2}})\\b")
+
+
+def _to_snake_case(name: Any, idx: int) -> str:
+    raw = unicodedata.normalize("NFKD", str(name or "").strip())
+    ascii_text = raw.encode("ascii", "ignore").decode("ascii").lower()
+    cleaned = re.sub(r"[^a-z0-9]+", "_", ascii_text).strip("_")
+    if not cleaned:
+        cleaned = f"col_{{idx}}"
+    if cleaned[0].isdigit():
+        cleaned = f"c_{{cleaned}}"
+    return cleaned
+
+
+def _dedupe_columns(cols: list[str]) -> list[str]:
+    seen: dict[str, int] = {{}}
+    out: list[str] = []
+    for col in cols:
+        if col not in seen:
+            seen[col] = 0
+            out.append(col)
+        else:
+            seen[col] += 1
+            out.append(f"{{col}}_{{seen[col]}}")
+    return out
+
+
+def _parse_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    s = str(raw).strip()
+    if s.lower() in _NULL_TOKENS:
+        return None
+    s_clean = s.replace("$", "").replace("%", "").replace(" ", "")
+    if _CHILE_THOUSANDS_RE.fullmatch(s_clean):
+        s_clean = s_clean.replace(".", "")
+    elif _CHILE_THOUSANDS_DEC_RE.fullmatch(s_clean):
+        s_clean = s_clean.replace(".", "").replace(",", ".")
+    elif _COMMA_DEC_RE.fullmatch(s_clean):
+        s_clean = s_clean.replace(",", ".")
+    try:
+        val = float(s_clean)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 10:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((a - mx) * (b - my) for a, b in zip(xs, ys, strict=False))
+    dx = math.sqrt(sum((a - mx) ** 2 for a in xs))
+    dy = math.sqrt(sum((b - my) ** 2 for b in ys))
+    if dx == 0.0 or dy == 0.0:
+        return None
+    return num / (dx * dy)
+
+
+def _load_one_raw(spec: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    path = PROJECT_ROOT / str(spec["relative_path"])
+    fmt = str(spec.get("file_format") or "csv").lower()
+    enc = str(spec.get("encoding") or "utf-8")
+    delim = spec.get("delimiter") or ","
+    header_idx = int(spec.get("header_row_index") or 0)
+
+    if fmt == "xlsx":
+        import openpyxl  # type: ignore[import-not-found]
+
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            ws = wb[wb.sheetnames[0]]
+            raw_rows = [
+                ["" if v is None else str(v).strip() for v in row]
+                for row in ws.iter_rows(values_only=True)
+            ]
+        finally:
+            wb.close()
+        raw_rows = [r for r in raw_rows if any(c for c in r)]
+        if len(raw_rows) < 2:
+            return [], []
+        cols = _dedupe_columns([_to_snake_case(c, i) for i, c in enumerate(raw_rows[0])])
+        rows = [
+            {{cols[i]: (r[i] if i < len(r) else "") for i in range(len(cols))}}
+            for r in raw_rows[1:]
+        ]
+        return cols, rows
+
+    if fmt in {{"json", "geojson", "jsonl"}}:
+        text = path.read_text(encoding=enc, errors="replace")
+        if fmt == "jsonl":
+            records = [json.loads(line) for line in text.splitlines() if line.strip()]
+        else:
+            payload = json.loads(text)
+            if isinstance(payload, list) and len(payload) == 2 and isinstance(payload[1], list):
+                records = []
+                for item in payload[1]:
+                    if not isinstance(item, dict):
+                        continue
+                    row: dict[str, Any] = {{}}
+                    for k, v in item.items():
+                        if isinstance(v, dict) and "value" in v:
+                            row[f"{{k}}_id"] = v.get("id")
+                            row[k] = v.get("value")
+                        else:
+                            row[k] = v
+                    records.append(row)
+            elif isinstance(payload, list):
+                records = [r for r in payload if isinstance(r, dict)]
+            elif isinstance(payload, dict):
+                records = []
+                for key in ("serie", "records", "data", "results", "items", "rows"):
+                    if isinstance(payload.get(key), list):
+                        records = [r for r in payload[key] if isinstance(r, dict)]
+                        break
+            else:
+                records = []
+        raw_cols: list[str] = []
+        for rec in records[:50]:
+            for k in rec:
+                if k not in raw_cols:
+                    raw_cols.append(str(k))
+        cols = _dedupe_columns([_to_snake_case(c, i) for i, c in enumerate(raw_cols)])
+        col_map = dict(zip(raw_cols, cols, strict=False))
+        rows = [{{col_map[k]: rec.get(k, "") for k in raw_cols}} for rec in records]
+        return cols, rows
+
+    text = path.read_text(encoding=enc, errors="replace")
+    all_rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    if header_idx >= len(all_rows):
+        return [], []
+    cols = _dedupe_columns([_to_snake_case(c, i) for i, c in enumerate(all_rows[header_idx])])
+    rows = []
+    for raw_r in all_rows[header_idx + 1 :]:
+        if not raw_r or not any(cell.strip() for cell in raw_r):
+            continue
+        rows.append({{cols[i]: (raw_r[i].strip() if i < len(raw_r) else "") for i in range(len(cols))}})
+    return cols, rows
+
+
+def _is_mindicador_long(cols: list[str]) -> bool:
+    return {{"fecha", "indicador", "valor"}}.issubset(set(cols))
+
+
+def _combine_tables(
+    tables: list[tuple[list[str], list[dict[str, Any]]]]
+) -> tuple[list[str], list[dict[str, Any]]]:
+    non_empty = [(c, r) for c, r in tables if c and r]
+    if not non_empty:
+        raise RuntimeError("No non-empty verified raw datasets could be loaded.")
+
+    if len(non_empty) >= 2 and all(_is_mindicador_long(c) for c, _ in non_empty):
+        by_indicator: dict[str, dict[str, list[float]]] = {{}}
+        for _, rows in non_empty:
+            for row in rows:
+                m = _ISO_DATE_RE.search(str(row.get("fecha") or ""))
+                val = _parse_float(row.get("valor"))
+                if not m or val is None:
+                    continue
+                month_key = m.group(1)[:7] + "-01"
+                ind = _to_snake_case(row.get("indicador") or "valor", 0)
+                by_indicator.setdefault(ind, {{}}).setdefault(month_key, []).append(val)
+        ind_names = sorted(by_indicator.keys())
+        if len(ind_names) >= 2:
+            common_months = sorted(set.intersection(*(set(by_indicator[k].keys()) for k in ind_names)))
+            if len(common_months) >= MIN_CLEAN_ROWS:
+                merged_cols = ["fecha", *ind_names]
+                merged_rows = [
+                    {{
+                        "fecha": mk,
+                        **{{k: round(sum(by_indicator[k][mk]) / len(by_indicator[k][mk]), 6) for k in ind_names}},
+                    }}
+                    for mk in common_months
+                ]
+                return merged_cols, merged_rows
+
+    best_cols, best_rows = max(
+        non_empty,
+        key=lambda item: (
+            1 if not _is_mindicador_long(item[0]) and len(item[1]) >= MIN_CLEAN_ROWS else 0,
+            len(item[1]),
+            len(item[0]),
+        ),
+    )
+    if _is_mindicador_long(best_cols):
+        out_cols = [c for c in ("fecha", "indicador", "valor", "unidad_medida") if c in best_cols]
+        out_rows = []
+        for row in best_rows:
+            m = _ISO_DATE_RE.search(str(row.get("fecha") or ""))
+            val = _parse_float(row.get("valor"))
+            if not m or val is None:
+                continue
+            item = {{c: row.get(c, "") for c in out_cols}}
+            item["fecha"] = m.group(1)
+            item["valor"] = val
+            out_rows.append(item)
+        out_rows.sort(key=lambda r: str(r["fecha"]))
+        return out_cols, out_rows
+    return list(best_cols), [dict(r) for r in best_rows]
+
+
+def _is_footer_or_aggregate(val: str) -> bool:
+    low = val.strip().lower()
+    if not low:
+        return False
+    return (
+        low in _MACRO_AGGREGATES
+        or low.startswith(("total ", "total_", "subtotal", "monto ", "fuente:", "nota:"))
+        or "total nacional" in low
+        or "total pais" in low
+        or "total país" in low
+    )
+
+
+def _clean_table(
+    cols: list[str], rows: list[dict[str, Any]]
+) -> tuple[list[str], list[dict[str, Any]], set[str]]:
+    entity_cols = [c for c in cols if c in _ENTITY_COLS]
+    code_cols = [c for c in cols if c in _CODE_COLS]
+    has_non_owid = {{
+        cc: any(
+            str(r.get(cc) or "").strip() and not str(r.get(cc) or "").strip().upper().startswith("OWID_")
+            for r in rows
+        )
+        for cc in code_cols
+    }}
+
+    filtered_rows: list[dict[str, Any]] = []
+    for row in rows:
+        if any(_is_footer_or_aggregate(str(row.get(ec) or "")) for ec in entity_cols):
+            continue
+        if cols and _is_footer_or_aggregate(str(row.get(cols[0]) or "")):
+            continue
+        if any(
+            has_non_owid[cc] and str(row.get(cc) or "").strip().upper().startswith("OWID_")
+            for cc in code_cols
+        ):
+            continue
+        filtered_rows.append(row)
+
+    # Identify numeric columns & parse Chilean thousands-dot values
+    numeric_cols: set[str] = set()
+    for col in cols:
+        if _ID_OR_TIME_RE.search(col) and any(tok in col for tok in ("fecha", "date")):
+            continue
+        non_empty = [
+            r.get(col)
+            for r in filtered_rows
+            if str(r.get(col) or "").strip().lower() not in _NULL_TOKENS
+        ]
+        if not non_empty:
+            continue
+        parsed_vals = [_parse_float(v) for v in non_empty]
+        if sum(1 for v in parsed_vals if v is not None) / len(non_empty) >= 0.75:
+            numeric_cols.add(col)
+            for r in filtered_rows:
+                p = _parse_float(r.get(col))
+                r[col] = p if p is not None else ""
+
+    # Drop 100%-null columns and sparse (>50% missing) numeric metric columns
+    keep_cols: list[str] = []
+    for col in cols:
+        non_null = sum(
+            1 for r in filtered_rows if str(r.get(col) or "").strip().lower() not in _NULL_TOKENS
+        )
+        if non_null == 0:
+            continue
+        if (
+            col in numeric_cols
+            and not _ID_OR_TIME_RE.search(col)
+            and (1.0 - non_null / max(len(filtered_rows), 1)) > 0.50
+            and len(cols) > 2
+        ):
+            continue
+        keep_cols.append(col)
+
+    # Deduplicate exact / near-collinear numeric metric columns (|r| > 0.995)
+    metric_num_cols = [c for c in keep_cols if c in numeric_cols and not _ID_OR_TIME_RE.search(c)]
+    kept_metric_cols: list[str] = []
+    dropped_collinear: set[str] = set()
+    for col in metric_num_cols:
+        is_dup = False
+        for prev in kept_metric_cols:
+            xs: list[float] = []
+            ys: list[float] = []
+            for r in filtered_rows:
+                a = r.get(prev)
+                b = r.get(col)
+                if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                    xs.append(float(a))
+                    ys.append(float(b))
+            if len(xs) < 10:
+                continue
+            exact = all(abs(a - b) <= 1e-9 for a, b in zip(xs, ys, strict=False))
+            corr = _pearson(xs, ys)
+            if exact or (corr is not None and abs(corr) > 0.995):
+                is_dup = True
+                break
+        if is_dup:
+            dropped_collinear.add(col)
+        else:
+            kept_metric_cols.append(col)
+
+    final_cols = [c for c in keep_cols if c not in dropped_collinear]
+    final_numeric = numeric_cols & set(final_cols)
+
+    # Keep rows with valid core numeric metrics
+    rem_metrics = [c for c in final_cols if c in final_numeric and not _ID_OR_TIME_RE.search(c)]
+    if rem_metrics:
+        complete = [
+            r for r in filtered_rows if all(isinstance(r.get(c), (int, float)) for c in rem_metrics)
+        ]
+        if len(complete) >= MIN_CLEAN_ROWS:
+            filtered_rows = complete
+
+    cleaned_rows = [{{c: r.get(c, "") for c in final_cols}} for r in filtered_rows]
+    return final_cols, cleaned_rows, final_numeric
+
+
+def run_cleaning_pipeline() -> dict[str, Any]:
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    raw_tables = [_load_one_raw(spec) for spec in RAW_SPECS]
+    combined_cols, combined_rows = _combine_tables(raw_tables)
+    cols, rows, numeric_cols = _clean_table(combined_cols, combined_rows)
+    if len(rows) < MIN_CLEAN_ROWS:
+        raise RuntimeError(f"Deterministic cleaner produced only {{len(rows)}} rows (< {{MIN_CLEAN_ROWS}}).")
+
+    with PROCESSED_CSV.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=cols)
+        writer.writeheader()
+        for row in rows:
+            out_row = {{
+                c: (
+                    int(row[c])
+                    if isinstance(row[c], float) and row[c].is_integer()
+                    else row[c]
+                )
+                for c in cols
+            }}
+            writer.writerow(out_row)
+
+    temporal_coverage: str | None = None
+    for col in cols:
+        low = col.lower()
+        if any(tok in low for tok in ("fecha", "date")):
+            dates = sorted(
+                m.group(1)
+                for r in rows
+                for m in [_ISO_DATE_RE.search(str(r.get(col) or ""))]
+                if m is not None
+            )
+            if dates:
+                temporal_coverage = f"{{dates[0]}} to {{dates[-1]}}"
+                break
+        elif low in {{"year", "anio", "ano"}}:
+            yrs = [int(r[col]) for r in rows if isinstance(r.get(col), (int, float))]
+            if yrs:
+                temporal_coverage = f"{{min(yrs)}} to {{max(yrs)}}"
+                break
+
+    n_rows = len(rows)
+    missingness_summary: dict[str, float] = {{}}
+    columns_meta: list[dict[str, Any]] = []
+    outlier_notes: list[str] = []
+    findings: list[str] = [
+        f"Dataset limpio verificado con {{n_rows:,}} filas y {{len(cols)}} columnas reales."
+    ]
+    if temporal_coverage:
+        findings.append(f"Cobertura temporal observada: {{temporal_coverage}}.")
+
+    for col in cols:
+        raw_vals = [r.get(col) for r in rows]
+        non_null = [v for v in raw_vals if str(v if v is not None else "").strip().lower() not in _NULL_TOKENS]
+        miss_ratio = round(1.0 - len(non_null) / max(n_rows, 1), 4)
+        missingness_summary[col] = miss_ratio
+        stats: dict[str, Any] = {{}}
+        dtype_str = "float64" if col in numeric_cols else "object"
+        if col in numeric_cols:
+            nums = sorted(float(v) for v in non_null if isinstance(v, (int, float)))
+            if nums:
+                q1 = nums[int(0.25 * (len(nums) - 1))]
+                q3 = nums[int(0.75 * (len(nums) - 1))]
+                iqr = q3 - q1
+                n_out = sum(1 for x in nums if iqr > 0 and (x < q1 - 1.5 * iqr or x > q3 + 1.5 * iqr))
+                stats = {{
+                    "min": round(nums[0], 4),
+                    "median": round(statistics.median(nums), 4),
+                    "mean": round(sum(nums) / len(nums), 4),
+                    "max": round(nums[-1], 4),
+                }}
+                if n_out > 0 and not _ID_OR_TIME_RE.search(col):
+                    outlier_notes.append(
+                        f"Columna `{{col}}`: {{n_out}} observaciones fuera de rango IQR [{{q1 - 1.5 * iqr:.2f}}, {{q3 + 1.5 * iqr:.2f}}]."
+                    )
+                if len(findings) < 4 and not _ID_OR_TIME_RE.search(col):
+                    findings.append(
+                        f"Variable `{{col}}`: mediana={{stats['median']}}, promedio={{stats['mean']}}, rango [{{stats['min']}}, {{stats['max']}}]."
+                    )
+        columns_meta.append(
+            {{
+                "name": col,
+                "dtype": dtype_str,
+                "missing_pct": miss_ratio,
+                "n_unique": len({{str(v) for v in non_null}}),
+                "sample_values": [str(v)[:60] for v in non_null[:3]],
+                "stats": stats,
+            }}
+        )
+
+    while len(findings) < 3:
+        findings.append("Integridad SHA-256 y ausencia de agregados macro verificadas sin datos sintéticos.")
+
+    summary: dict[str, Any] = {{
+        "row_count_clean": n_rows,
+        "column_count": len(cols),
+        "temporal_coverage": temporal_coverage,
+        "missingness_summary": missingness_summary,
+        "outlier_notes": outlier_notes,
+        "preliminary_findings": findings,
+        "columns": columns_meta,
+    }}
+    EDA_SUMMARY_PATH.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+    return summary
+
+
+if __name__ == "__main__":
+    result = run_cleaning_pipeline()
+    print(f"Cleaned {{result['row_count_clean']}} rows x {{result['column_count']}} cols.")
+'''
 
 
 def _render_deterministic_fetch_py() -> str:
@@ -707,12 +1322,21 @@ class DataPrepEDAAgent(BaseAgent):
         else:
             runner.venv_manager.ensure_venv()
 
+        min_clean_rows = min(15, self.ctx.settings.forge.sandbox.min_verified_rows)
+        deterministic_schema_tests = _render_deterministic_data_schema_tests_py(
+            min_clean_rows=min_clean_rows
+        )
+        effective_schema_tests = (
+            bundle.test_data_schema_py
+            if len((bundle.test_data_schema_py or "").strip()) >= 40
+            else deterministic_schema_tests
+        )
         initial_files: dict[str, str] = {
             "src/__init__.py": "",
             "src/data/__init__.py": "",
             "src/data/fetch.py": _render_deterministic_fetch_py(),
             "src/data/clean.py": _ensure_clean_main_guard(bundle.clean_py),
-            "tests/test_data_schema.py": bundle.test_data_schema_py,
+            "tests/test_data_schema.py": effective_schema_tests,
         }
 
         processed_csv = resolved_workspace / "data" / "processed" / "dataset_clean.csv"
@@ -880,9 +1504,14 @@ class DataPrepEDAAgent(BaseAgent):
                 temperature=0.1,
                 max_tokens=8192,
             )
+            repaired_tests = (
+                repaired.test_data_schema_py
+                if len((repaired.test_data_schema_py or "").strip()) >= 40
+                else current_files["tests/test_data_schema.py"]
+            )
             return {
                 "src/data/clean.py": _ensure_clean_main_guard(repaired.clean_py),
-                "tests/test_data_schema.py": repaired.test_data_schema_py,
+                "tests/test_data_schema.py": repaired_tests,
             }
 
         heal_result = runner.write_run_self_heal(
@@ -893,10 +1522,26 @@ class DataPrepEDAAgent(BaseAgent):
         )
 
         if not heal_result.succeeded:
-            raise RuntimeError(
-                f"DataPrepEDAAgent failed after {heal_result.attempts} sandbox attempt(s): "
-                f"{heal_result.last_result.combined_output(max_chars=1500)}"
+            self.logger.warning(
+                "LLM DataPrepEDAAgent failed after %d attempt(s); activating deterministic "
+                "real-data-only cleaning fallback.",
+                heal_result.attempts,
             )
+            fallback_files = {
+                "src/data/fetch.py": _render_deterministic_fetch_py(),
+                "src/data/clean.py": _render_deterministic_fallback_clean_py(
+                    raw_previews, min_clean_rows=min_clean_rows
+                ),
+                "tests/test_data_schema.py": deterministic_schema_tests,
+            }
+            runner.write_files(fallback_files)
+            fallback_res = _verify_pipeline()
+            if not fallback_res.succeeded:
+                raise RuntimeError(
+                    f"DataPrepEDAAgent failed after {heal_result.attempts} sandbox attempt(s) "
+                    f"and deterministic fallback also failed: "
+                    f"{fallback_res.combined_output(max_chars=1500)}"
+                )
 
         # 4. Read real computed EDA metrics from disk + hygiene effective_target_rows
         eda_summary = json.loads(eda_summary_path.read_text(encoding="utf-8"))

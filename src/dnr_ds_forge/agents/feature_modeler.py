@@ -127,8 +127,9 @@ GUARDARRAÍLES INQUEBRANTABLES:
        - PROHIBIDO evaluar medias por entidad in-sample (`y.groupby(groups).transform("mean")`) sin validación cruzada out-of-fold / Leave-One-Out ni penalización por grados de libertad (Empirical Bayes / shrinkage hacia la media global cuando un grupo tiene <5 observaciones).
        - PROHIBIDO ejecutar pruebas degeneradas o vacuas (ej. `ttest_1samp(y, 0.0)` sobre una variable no negativa, o reportar `kruskal_wallis` con `statistic=0.0, p_value=1.0` por falta de grupos suficientes).
        - `top_features_or_shap` debe corresponder al mismo estimador declarado en `best_model_name` (o a un modelo regularizado Ridge/OLS con VIF verificado y sin columnas colineales). NO fuerces ML predictivo si la señal no existe.
-3. **BASELINE HONESTO OBLIGATORIO:**
+3. **BASELINE HONESTO OBLIGATORIO Y MÉTRICAS VÁLIDAS:**
    - Evalúa SIEMPRE al menos 1 baseline honesto (`is_baseline: true`, p. ej. `DummyRegressor`/`DummyClassifier`, persistencia `t-1`, mediana grupal o modelo nulo) y al menos 2 modelos candidatos (p. ej. `Ridge`/`LogisticRegression` + `HistGradientBoostingRegressor`/`RandomForestRegressor` o `LightGBM` SOLO si está en `available_packages`), usando el MISMO split y la MISMA métrica primaria.
+   - **PROHIBIDO `MAPE` EN TARGETS CON CEROS O NEGATIVOS:** JAMÁS uses `mean_absolute_percentage_error` / `MAPE` cuando el target puede tomar valores `0`, cercanos a `0` (`|y| < 1e-3`) o negativos (ej. `IPC %`, `IMACEC %`, variaciones porcentuales, tasas): divide por `~1e-16` y explota a `1e14`. Usa SIEMPRE `MAE`, `RMSE` o `sMAPE` en esos casos.
    - Fija `random_state=42` en todos los modelos, splits y `permutation_importance` para reproducibilidad determinista exacta.
 4. **ARCHIVOS A GENERAR (`ModelingCodeBundle` — `evaluate.py`, `inference.py` y `tests/test_features_and_model.py` se generan determinísticamente):**
    - `build_features_py` (`src/features/build_features.py`, máx ~85 líneas):
@@ -163,7 +164,7 @@ HEAL_SYSTEM_PROMPT = """\
 Eres un Staff Python & ML Debugger reparando SOLO `src/features/build_features.py` y/o `src/models/train.py` que fallaron en la fase 4.
 
 REGLAS ESTRICTAS:
-- Analiza el traceback real y corrige la causa raíz (NaNs -> `SimpleImputer` en `Pipeline`, categorías no vistas -> `handle_unknown="ignore"`, cardinalidad, tamaños de fold, datasets pequeños/univariados, ausencia de `if __name__ == "__main__": run_training_pipeline()`, o rutas `parents[2]`).
+- Analiza el traceback real y corrige la causa raíz (NaNs -> `SimpleImputer` en `Pipeline`, categorías no vistas -> `handle_unknown="ignore"`, cardinalidad, tamaños de fold, datasets pequeños/univariados, ausencia de `if __name__ == "__main__": run_training_pipeline()`, `MAPE` explosivo por ceros en el target -> reemplazar por `MAE`/`RMSE`, o rutas `parents[2]`).
 - RUTAS EXACTAS: `src/features/*.py` y `src/models/*.py` usan SIEMPRE `Path(__file__).resolve().parents[2]`.
 - `src/models/train.py` DEBE terminar con `if __name__ == "__main__": run_training_pipeline()` y crear realmente `models/modeling_metrics.json`, `models/best_model.joblib` y `data/processed/predictions.csv`.
 - JAMÁS inventes datos sintéticos ni introduzcas data leakage.
@@ -872,10 +873,18 @@ def load_and_validate_metrics(metrics_path: Path = METRICS_PATH) -> dict[str, An
     if missing:
         raise ValueError(f"modeling_metrics.json missing required keys: {missing}")
 
+    primary_metric_norm = str(payload.get("primary_metric_name") or "").strip().lower()
+    is_raw_mape = "mape" in primary_metric_norm and "smape" not in primary_metric_norm
+
     for num_key in ("baseline_metric_value", "best_model_metric_value"):
         val = float(payload[num_key])
         if not math.isfinite(val):
             raise ValueError(f"Non-finite metric value for {num_key}: {val}")
+        if is_raw_mape and abs(val) > 1e6:
+            raise ValueError(
+                f"Explosive MAPE detected for {num_key} ({val:.3e}): target contains zero or near-zero "
+                "values. Replace MAPE with MAE, RMSE, or sMAPE in src/models/train.py."
+            )
 
     comparisons = payload["comparisons"]
     if not isinstance(comparisons, list) or len(comparisons) < 2:
@@ -889,6 +898,12 @@ def load_and_validate_metrics(metrics_path: Path = METRICS_PATH) -> dict[str, An
         val = float(row["primary_metric_value"])
         if not math.isfinite(val):
             raise ValueError(f"Non-finite primary_metric_value for {row.get('model_name')}")
+        row_metric_norm = str(row.get("primary_metric_name") or primary_metric_norm).strip().lower()
+        if "mape" in row_metric_norm and "smape" not in row_metric_norm and abs(val) > 1e6:
+            raise ValueError(
+                f"Explosive MAPE detected for {row.get('model_name')} ({val:.3e}): target contains zero "
+                "or near-zero values. Replace MAPE with MAE, RMSE, or sMAPE in src/models/train.py."
+            )
         for sec_k, sec_v in (row.get("secondary_metrics") or {}).items():
             if sec_v is None:
                 continue

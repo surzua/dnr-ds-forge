@@ -39,8 +39,9 @@ providers:
         - "gemini-3.7-flash"
         - "gemini-3.6-flash"
         - "gemini-3.5-flash"
-        - "gemini-3.5-flash-lite"
         - "gemini-3-flash-preview"
+        - "gemini-flash-latest"
+        - "gemini-3.5-flash-lite"
         - "gemma-4"
       structured_fast:
         - "gemini-3.5-flash-lite"
@@ -91,11 +92,12 @@ providers:
         - "nvidia/nemotron"
         - "meta/llama-3.3-70b-instruct"
       coding:
-        - "qwen/qwen4"
+        - "deepseek-ai/deepseek-v3"
+        - "nvidia/nemotron-3-ultra"
         - "nvidia/nemotron-3.5-lightning"
+        - "qwen/qwen4"
         - "qwen/qwen3"
         - "qwen/qwen2.5-coder"
-        - "deepseek-ai/deepseek-v3"
         - "nvidia/nemotron"
         - "meta/llama-3.3-70b-instruct"
       structured_fast:
@@ -223,6 +225,6 @@ providers:
         - "ministral"
 
 tier_provider_order:
-  reasoning: ["gemini", "groq", "nvidia", "openrouter", "cerebras", "mistral"]
-  coding: ["groq", "gemini", "nvidia", "openrouter", "cerebras", "mistral"]
+  reasoning: ["gemini", "nvidia", "groq", "openrouter", "cerebras", "mistral"]
+  coding: ["nvidia", "gemini", "openrouter", "groq", "cerebras", "mistral"]
   structured_fast: ["groq", "gemini", "openrouter", "nvidia", "cerebras", "mistral"]

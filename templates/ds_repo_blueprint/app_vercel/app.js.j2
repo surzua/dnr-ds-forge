@@ -47,6 +47,22 @@ function formatCellValue(col, val) {
 
 function formatNumber(val, digits = 2) {
   if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  const absVal = Math.abs(val);
+  if (absVal >= 1e12) {
+    return val.toExponential(2).replace(".", ",");
+  }
+  if (absVal >= 1e9) {
+    return `${(val / 1e9).toFixed(2).replace(".", ",")} B`;
+  }
+  if (absVal >= 1e6) {
+    return `${(val / 1e6).toFixed(2).replace(".", ",")} M`;
+  }
+  if (absVal >= 1000) {
+    return new Intl.NumberFormat("es-CL", {
+      minimumFractionDigits: Math.min(digits, 2),
+      maximumFractionDigits: Math.min(digits, 2),
+    }).format(val);
+  }
   return new Intl.NumberFormat("es-CL", {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,

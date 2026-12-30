@@ -88,6 +88,29 @@ IMPORT_TO_PYPI_SPEC: dict[str, str] = {
 }
 
 
+def _format_compact_kpi_es(value: float) -> str:
+    """Format KPI metric value compactly in es-CL style so it never overflows narrow KPI cards."""
+    if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return "—"
+    val = float(value)
+    abs_val = abs(val)
+    if abs_val >= 1e12:
+        return f"{val:.2e}".replace(".", ",")
+    if abs_val >= 1e9:
+        return f"{val / 1e9:.2f} B".replace(".", ",")
+    if abs_val >= 1e6:
+        return f"{val / 1e6:.2f} M".replace(".", ",")
+    if abs_val >= 1e4:
+        return f"{val / 1e3:.1f} K".replace(".", ",")
+    if abs_val >= 100.0:
+        # Spanish thousands dot, comma decimal: e.g. 1.234,56
+        us_fmt = f"{val:,.2f}"
+        return us_fmt.replace(",", "_").replace(".", ",").replace("_", ".")
+    if abs_val == 0.0 or abs_val >= 1e-4:
+        return f"{val:.4f}".replace(".", ",")
+    return f"{val:.2e}".replace(".", ",")
+
+
 def _detect_third_party_dependencies(
     workspace_dir: Path | None,
     *,
@@ -1351,8 +1374,10 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             ],
             "split_strategy": modeling_result.split_strategy,
             "baseline_metric_value": modeling_result.baseline_metric_value,
+            "baseline_metric_display": _format_compact_kpi_es(modeling_result.baseline_metric_value),
             "best_model_name": modeling_result.best_model_name,
             "best_model_metric_value": modeling_result.best_model_metric_value,
+            "best_model_metric_display": _format_compact_kpi_es(modeling_result.best_model_metric_value),
             "beats_baseline": modeling_result.beats_baseline,
             "comparisons": [c.model_dump(mode="json") for c in modeling_result.comparisons],
             "baseline_comparison_summary": validation_card.baseline_comparison_summary,
@@ -1463,8 +1488,10 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             "primary_metric_name": primary_metric_name,
             "higher_is_better": is_higher_better_metric(primary_metric_name),
             "baseline_metric_value": modeling_result.baseline_metric_value,
+            "baseline_metric_display": _format_compact_kpi_es(modeling_result.baseline_metric_value),
             "best_model_name": modeling_result.best_model_name,
             "best_model_metric_value": modeling_result.best_model_metric_value,
+            "best_model_metric_display": _format_compact_kpi_es(modeling_result.best_model_metric_value),
             "beats_baseline": modeling_result.beats_baseline,
             "reproducibility_verified": modeling_result.reproducibility_verified,
             "comparisons": comparisons_view,

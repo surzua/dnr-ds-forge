@@ -31,11 +31,11 @@ GUARDARRAÍLES NO NEGOCIABLES:
    - `empirical_simulation_or_optimization`
 3. Anti-leakage desde el diseño: define `recommended_split_strategy` (`temporal` si hay eje temporal, `grouped` si hay entidades/comunas repetidas, `stratified`, o `descriptive_inference` si el objetivo es inferencia/clustering sin predicción supervisada).
 4. Baseline honesto obligatorio (`baseline_definition`): siempre define un benchmark simple y defendible contra el cual cualquier modelo o hallazgo debe demostrar valor real.
-5. Traducción ciudadana (`business_or_citizen_metric`): además de la métrica técnica (`primary_ds_metric`), define una métrica comprensible para ciudadanos/periodistas/tomadores de decisión.
+5. Traducción ciudadana (`business_or_citizen_metric`): además de la métrica técnica (`primary_ds_metric` — NUNCA elijas `MAPE` si el target puede incluir ceros o valores negativos como `IPC %` o `IMACEC %`; usa `MAE`, `RMSE` o `R2`), define una métrica comprensible para ciudadanos/periodistas/tomadores de decisión.
 6. `project_slug`: corto (3 a 6 palabras), en kebab-case ASCII en minúsculas (solo a-z, 0-9 y guiones, sin tildes ni ñ), ideal para nombre de repositorio en GitHub `github.com/surzua/<project-slug>`.
 7. `preferred_deployment_platform`:
-   - `hf_spaces` si la app requiere Python vivo / Streamlit / inferencia o simulación interactiva.
-   - `vercel` si los datos y predicciones son precomputables y conviene una web ligera ultrarrápida (<1s en móvil).
+   - Prioriza `vercel` por defecto ($0, web estática precomputada ultrarrápida <1s en móvil, sin requerir plan HF PRO para Docker Spaces).
+   - Elige `hf_spaces` solo si la app requiere estrictamente ejecución Python en vivo en servidor.
 8. Escribe todo el contenido descriptivo en español claro y profesional.
 """
 

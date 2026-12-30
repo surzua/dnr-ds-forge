@@ -1059,4 +1059,389 @@ def test_data_prep_heal_receives_preamble_metadata_sample_rows_and_zero_row_hint
     assert "skiprows=header_row_index" in heal_prompt
 
 
+def test_compact_kpi_formatter_and_explosive_mape_and_large_prompt_routing(tmp_path: Path) -> None:
+    """Covers run 52639041871 fixes: compact KPI formatting, explosive MAPE block, and large-prompt routing."""
+    import subprocess
+    import sys
+
+    from dnr_ds_forge.agents.craft_publisher import _format_compact_kpi_es
+    from dnr_ds_forge.agents.feature_modeler import _render_deterministic_evaluate_py
+    from dnr_ds_forge.agents.skeptical_reviewer import audit_modeling_workspace
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        ModelComparisonRow,
+        ModelingResultArtifact,
+    )
+    from dnr_ds_forge.llm.router import _reorder_route_for_prompt_size
+
+    # 1. Compact KPI formatting prevents overflow on massive metrics (e.g. 1.35e14 or CLP millions)
+    assert _format_compact_kpi_es(135878635999807.88) == "1,36e+14"
+    assert len(_format_compact_kpi_es(135878635999807.88)) <= 11
+    assert _format_compact_kpi_es(137501762.0) == "137,50 M"
+    assert _format_compact_kpi_es(77982.0) == "78,0 K"
+    assert _format_compact_kpi_es(1234.56) == "1.234,56"
+    assert _format_compact_kpi_es(0.3422) == "0,3422"
+    assert _format_compact_kpi_es(float("nan")) == "—"
+
+    # 2. Deterministic evaluate.py rejects explosive MAPE caused by zero-valued targets (like IPC=0.0%)
+    ws_eval = tmp_path / "ws_mape"
+    (ws_eval / "src" / "models").mkdir(parents=True)
+    (ws_eval / "models").mkdir(parents=True)
+    (ws_eval / "data" / "processed").mkdir(parents=True)
+    (ws_eval / "models" / "best_model.joblib").write_bytes(b"stub")
+    (ws_eval / "data" / "processed" / "predictions.csv").write_text("y,pred\n0.0,0.2\n", encoding="utf-8")
+    (ws_eval / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "split_strategy": "temporal",
+                "primary_metric_name": "MAPE",
+                "baseline_metric_value": 1.35e14,
+                "best_model_name": "RidgeRegression",
+                "best_model_metric_value": 1.18e14,
+                "beats_baseline": True,
+                "comparisons": [
+                    {
+                        "model_name": "Baseline",
+                        "is_baseline": True,
+                        "primary_metric_name": "MAPE",
+                        "primary_metric_value": 1.35e14,
+                        "secondary_metrics": {"RMSE": 0.37},
+                    },
+                    {
+                        "model_name": "RidgeRegression",
+                        "is_baseline": False,
+                        "primary_metric_name": "MAPE",
+                        "primary_metric_value": 1.18e14,
+                        "secondary_metrics": {"RMSE": 0.34},
+                    },
+                ],
+                "exported_artifacts": [
+                    "models/best_model.joblib",
+                    "models/modeling_metrics.json",
+                    "data/processed/predictions.csv",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    eval_script = ws_eval / "src" / "models" / "evaluate.py"
+    eval_script.write_text(_render_deterministic_evaluate_py(), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(eval_script)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Explosive MAPE detected" in proc.stderr
+
+    # 3. SkepticalSeniorReviewer deterministic audit flags EXPLOSIVE_PERCENTAGE_METRIC as critical
+    mod_res = ModelingResultArtifact(
+        project_slug="ipc-mape-test",
+        split_strategy="temporal",
+        train_script_module="src.models.train",
+        baseline_metric_value=1.35e14,
+        best_model_name="RidgeRegression",
+        best_model_metric_value=1.18e14,
+        beats_baseline=True,
+        comparisons=[
+            ModelComparisonRow(
+                model_name="Baseline",
+                is_baseline=True,
+                primary_metric_name="MAPE",
+                primary_metric_value=1.35e14,
+            ),
+            ModelComparisonRow(
+                model_name="RidgeRegression",
+                is_baseline=False,
+                primary_metric_name="MAPE",
+                primary_metric_value=1.18e14,
+            ),
+        ],
+        top_features_or_shap=[
+            {"feature": "ipc_lag_1", "importance": 0.4, "method": "standardized_coef"}
+        ],
+        exported_artifacts=["models/best_model.joblib"],
+        reproducibility_verified=True,
+    )
+    spec_mape = ProblemSpecArtifact(
+        dnr_id="2026-12-29-001",
+        project_slug="ipc-mape-test",
+        title="IPC Temporal Chile",
+        executive_question="¿Cómo evoluciona el IPC mensual?",
+        ds_task_family=DSTaskFamily.TIME_SERIES_FORECASTING,
+        target_audience="Analistas",
+        community_value_proposition="Seguimiento macro.",
+        hypotheses=[
+            HypothesisItem(
+                id="H1",
+                statement="El IPC tiene inercia mensual.",
+                testable_signal="Autocorrelación",
+                expected_direction="positiva",
+            ),
+            HypothesisItem(
+                id="H2",
+                statement="La UF refleja rezagos de IPC.",
+                testable_signal="Correlación cruzada",
+                expected_direction="positiva",
+            ),
+        ],
+        primary_ds_metric="MAPE",
+        baseline_definition=BaselineDefinition(
+            name="RandomWalk",
+            description="Persistencia t-1 como referencia temporal.",
+            why_honest_benchmark="Referencia ingenua",
+        ),
+        business_or_citizen_metric="Error mensual IPC",
+        recommended_split_strategy="temporal",
+        data_requirements=["mindicador IPC"],
+        candidate_data_queries=["ipc"],
+        explicit_non_goals=["Sin sintéticos", "Sin microdatos"],
+        preferred_deployment_platform="vercel",
+        deployment_rationale="Dashboard ligero",
+    )
+    audit_report = audit_modeling_workspace(
+        workspace_dir=ws_eval,
+        problem_spec=spec_mape,
+        modeling_result=mod_res,
+    )
+    assert audit_report.leakage_audit_passed is False
+    assert any(
+        f.code == "EXPLOSIVE_PERCENTAGE_METRIC" and f.severity == "critical"
+        for f in audit_report.findings
+    )
+
+    # 4. Router defers Groq and tiny coding models (flash-lite / gpt-oss-20b) for large >5.5k-token prompts
+    route = [
+        ("groq", "openai/gpt-oss-120b"),
+        ("groq", "openai/gpt-oss-20b"),
+        ("gemini", "gemini-3.5-flash-lite"),
+        ("nvidia", "deepseek-ai/deepseek-v3"),
+        ("gemini", "gemini-3.8-flash"),
+    ]
+    small_order = _reorder_route_for_prompt_size(
+        route, tier=CapabilityTier.CODING, estimated_input_tokens=1200
+    )
+    assert small_order == route
+
+    large_order = _reorder_route_for_prompt_size(
+        route, tier=CapabilityTier.CODING, estimated_input_tokens=9000
+    )
+    assert large_order[:2] == [
+        ("nvidia", "deepseek-ai/deepseek-v3"),
+        ("gemini", "gemini-3.8-flash"),
+    ]
+    assert large_order[2] == ("gemini", "gemini-3.5-flash-lite")
+    assert large_order[3:] == [
+        ("groq", "openai/gpt-oss-120b"),
+        ("groq", "openai/gpt-oss-20b"),
+    ]
+
+
+def test_data_prep_deterministic_fallback_rescues_messy_chilean_ips_csv_and_mindicador(
+    tmp_path: Path,
+) -> None:
+    """When LLM clean.py fails all 3 attempts, deterministic fallback cleans real messy Chilean IPS CSV + mindicador cleanly."""
+    import hashlib
+    from datetime import UTC, datetime
+
+    from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        DataManifestArtifact,
+        DataManifestStatus,
+        VerifiedDataFile,
+    )
+    from dnr_ds_forge.tools.http_data_inspector import inspect_tabular_file
+
+    ws = tmp_path / "ws_fallback_ips"
+    raw_dir = ws / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+
+    # Real-world Chilean IPS bi-2024.csv format: 4 preamble lines, ';' sep, '.' thousands, collinear Monto=77.982*N, 2 footer rows
+    ips_path = raw_dir / "ckan_bi_2024.csv"
+    ips_lines = [
+        "\ufeffBONO INVIERNO ;;;;;;;;",
+        "may-24;;;;;;;;",
+        "(monto en miles de $);;;;;;;;",
+        ";;;;;;;;",
+        "Región;Cód.Comuna;Glosa Comuna;N° Hombre;Monto (m$) Hombre;N°  Mujer;Monto (m$) Mujer;Total N°;Total Monto (m$)",
+    ]
+    for i in range(25):
+        n_h = 1000 + i * 37 + (i % 5) * 41
+        n_m = 1200 + i * 29 + (i % 7) * 93
+        n_tot = n_h + n_m
+        m_h = round(n_h * 77.982)
+        m_m = round(n_m * 77.982)
+        m_tot = m_h + m_m
+        fmt = lambda v: f"{v:,}".replace(",", ".")  # noqa: E731
+        ips_lines.append(
+            f"13;{13101 + i};COMUNA_{i};{fmt(n_h)};{fmt(m_h)};{fmt(n_m)};{fmt(m_m)};{fmt(n_tot)};{fmt(m_tot)}"
+        )
+    ips_lines.append("Total Nacional Bono Invierno Mayo 2024;;;673.151;52.493.661;1.090.099;85.008.100;1.763.250;137.501.762")
+    ips_lines.append(";;;;;;;;")
+    ips_lines.append("Monto Bono Invierno $77.982.-;;;;;;;;")
+    ips_bytes = "\r\n".join(ips_lines).encode("utf-8")
+    ips_path.write_bytes(ips_bytes)
+    ips_sha = hashlib.sha256(ips_bytes).hexdigest()
+    ips_insp = inspect_tabular_file(ips_path)
+
+    # Also add a mindicador UF file with incompatible grain (to verify fallback doesn't inner-merge to 0 rows!)
+    uf_path = raw_dir / "mindicador_uf_2024.csv"
+    uf_lines = ["fecha,indicador,valor,unidad_medida,fuente_url"]
+    for d in range(1, 21):
+        uf_lines.append(f"2024-05-{d:02d}T04:00:00.000Z,uf,{37200 + d * 1.5:.2f},Pesos,https://mindicador.cl/api/uf/2024")
+    uf_bytes = ("\n".join(uf_lines) + "\n").encode("utf-8")
+    uf_path.write_bytes(uf_bytes)
+    uf_sha = hashlib.sha256(uf_bytes).hexdigest()
+
+    spec = ProblemSpecArtifact(
+        dnr_id="2026-12-29-001",
+        project_slug="bono-invierno-fallback",
+        title="Bono Invierno Comunal Chile",
+        executive_question="¿Cómo se distribuyen los beneficiarios del Bono Invierno por comuna?",
+        ds_task_family=DSTaskFamily.STATISTICAL_OR_ECONOMETRIC_INFERENCE,
+        target_audience="Analistas de políticas públicas",
+        community_value_proposition="Análisis comunal reproducible con datos IPS.",
+        hypotheses=[
+            HypothesisItem(
+                id="H1",
+                statement="Existen brechas de género significativas entre comunas.",
+                testable_signal="Ratio mujeres/hombres",
+                expected_direction="positiva",
+            ),
+            HypothesisItem(
+                id="H2",
+                statement="La concentración de beneficiarios varía fuertemente entre comunas.",
+                testable_signal="IQR de beneficiarios",
+                expected_direction="positiva",
+            ),
+        ],
+        primary_ds_metric="MAE",
+        baseline_definition=BaselineDefinition(
+            name="Mediana comunal",
+            description="Mediana histórica comunal sin covariables.",
+            why_honest_benchmark="Referencia ingenua verificable",
+        ),
+        business_or_citizen_metric="Beneficiarios por comuna",
+        recommended_split_strategy="grouped",
+        data_requirements=["IPS Bono Invierno 2024"],
+        candidate_data_queries=["bono invierno"],
+        explicit_non_goals=["Sin datos sintéticos", "Sin predicción individual"],
+        preferred_deployment_platform="vercel",
+        deployment_rationale="Dashboard estático ultrarrápido $0",
+    )
+    manifest = DataManifestArtifact(
+        dnr_id="2026-12-29-001",
+        project_slug="bono-invierno-fallback",
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path=str(ips_path),
+                source_name="datos_gob_cl: Bono Invierno 2024",
+                source_url="https://datos.gob.cl/bi-2024.csv",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                content_type="text/csv",
+                sha256=ips_sha,
+                size_bytes=len(ips_bytes),
+                row_count=ips_insp.row_count,
+                column_names=ips_insp.column_names,
+                encoding=ips_insp.encoding,
+            ),
+            VerifiedDataFile(
+                local_path=str(uf_path),
+                source_name="mindicador.cl UF",
+                source_url="https://mindicador.cl/api/uf/2024",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                content_type="text/csv",
+                sha256=uf_sha,
+                size_bytes=len(uf_bytes),
+                row_count=20,
+                column_names=["fecha", "indicador", "valor", "unidad_medida", "fuente_url"],
+                encoding="utf-8",
+            ),
+        ],
+    )
+
+    # Simulate an LLM that fails all 3 attempts with a JSON serialization TypeError
+    broken_clean_py = (
+        "import json\n"
+        "from datetime import datetime\n"
+        "def run_cleaning_pipeline():\n"
+        "    json.dumps({'ts': datetime(2024, 5, 1)})\n"
+        "if __name__ == '__main__':\n"
+        "    run_cleaning_pipeline()\n"
+    )
+    responses: list[dict[str, Any]] = [
+        {"clean_py": broken_clean_py, "test_data_schema_py": "", "extra_packages": []},
+        {"clean_py": broken_clean_py, "test_data_schema_py": "", "extra_packages": []},
+        {"clean_py": broken_clean_py, "test_data_schema_py": "", "extra_packages": []},
+        {
+            "dataset_overview": "Dataset comunal del Bono Invierno limpiado por fallback determinístico.",
+            "cleaning_decisions": ["Saltadas 4 líneas de portada, limpiados separadores de miles y totales."],
+            "column_docs": [
+                {
+                    "name": "glosa_comuna",
+                    "description": "Nombre de la comuna chilena.",
+                    "unit_or_format": "Texto",
+                    "source_and_transformation": "IPS datos.gob.cl",
+                }
+            ],
+            "preliminary_findings": [
+                "25 comunas limpias sin agregados nacionales ni colinealidad extrema.",
+                "Separadores de miles chilenos parseados correctamente.",
+            ],
+            "outlier_notes": [],
+        },
+    ]
+
+    class _AlwaysFailingCleanRouter:
+        budget_guard = type("_Budget", (), {"total_tokens": 300, "calls_by_phase": {}})()
+
+        def complete_structured(self, *, response_model, **kwargs: Any):
+            payload = responses.pop(0)
+            parsed = response_model.model_validate(payload)
+            return parsed, LLMResponse(
+                provider="gemini",
+                model="gemini-3.5-flash",
+                content=json.dumps(payload),
+                total_tokens=100,
+                latency_ms=10,
+            )
+
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        runs_dir=tmp_path / "runs",
+        workspaces_dir=tmp_path / "workspaces",
+        state_dir=tmp_path / "state",
+        forge=ForgeYamlConfig(),
+        providers_catalog=ProvidersCatalog(providers={}),
+        api_keys={},
+    )
+    runner = SandboxCodeRunner(ws, venv_manager=_HostVenvManager(ws))
+    ctx = AgentContext(
+        run_id="r_ips_fb",
+        run_dir=tmp_path / "runs" / "r_ips_fb",
+        artifacts_dir=tmp_path / "runs" / "r_ips_fb" / "artifacts",
+        settings=settings,
+        router=_AlwaysFailingCleanRouter(),  # type: ignore[arg-type]
+        checkpoint=RunCheckpoint(run_id="r_ips_fb"),
+    )
+
+    report, _ = DataPrepEDAAgent(ctx).run(
+        problem_spec=spec,
+        data_manifest=manifest,
+        workspace_dir=ws,
+        code_runner=runner,
+        install_deps=False,
+    )
+    assert report.row_count_clean == 25
+    assert report.data_schema_tests_passed is True
+    clean_text = (ws / "data" / "processed" / "dataset_clean.csv").read_text(encoding="utf-8")
+    assert "Total Nacional" not in clean_text
+    assert "77.982" not in clean_text
+    assert "COMUNA_0" in clean_text
+
+
+
 

@@ -172,6 +172,8 @@
       display: flex;
       flex-direction: column;
       justify-content: space-between;
+      min-width: 0;
+      overflow: hidden;
     }
     .kpi-label {
       font-size: 0.76rem;
@@ -179,14 +181,19 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
       font-weight: 600;
+      overflow-wrap: anywhere;
     }
     .kpi-value {
-      font-size: 1.75rem;
+      font-size: clamp(1.15rem, 2vw, 1.65rem);
+      line-height: 1.2;
       font-weight: 700;
       margin-top: 0.35rem;
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       color: var(--text);
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .kpi-sub {
       font-size: 0.82rem;
@@ -506,12 +513,12 @@
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Baseline Honesto ({{ primary_metric_name }})</div>
-        <div class="kpi-value" id="kpi-baseline">{{ ("%.4f"|format(baseline_metric_value)).replace(".", ",") }}</div>
+        <div class="kpi-value" id="kpi-baseline" title="{{ baseline_metric_value }}">{{ baseline_metric_display or ("%.4f"|format(baseline_metric_value)).replace(".", ",") }}</div>
         <div class="kpi-sub">Referencia sin complejidad adicional</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Mejor Enfoque ({{ primary_metric_name }})</div>
-        <div class="kpi-value" id="kpi-best">{{ ("%.4f"|format(best_model_metric_value)).replace(".", ",") }}</div>
+        <div class="kpi-value" id="kpi-best" title="{{ best_model_metric_value }}">{{ best_model_metric_display or ("%.4f"|format(best_model_metric_value)).replace(".", ",") }}</div>
         <div class="kpi-sub" id="kpi-best-name">{{ best_model_name }}</div>
       </div>
       <div class="card kpi-card">

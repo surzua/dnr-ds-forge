@@ -49,6 +49,39 @@ def _looks_like_echoed_schema(parsed: Any, response_model: type[BaseModel]) -> b
     return len(matched_distinctive) == 0
 
 
+_GROQ_LARGE_PROMPT_TOKEN_THRESHOLD = 5500
+_SMALL_CODING_MODEL_TOKENS = ("flash-lite", "8b-instant", "gpt-oss-20b")
+
+
+def _estimate_prompt_tokens(system_prompt: str, user_prompt: str) -> int:
+    """Conservative input token estimate (~3 chars/token for code/JSON/Spanish)."""
+    return (len(system_prompt) + len(user_prompt)) // 3
+
+
+def _reorder_route_for_prompt_size(
+    route: list[tuple[str, str]],
+    *,
+    tier: CapabilityTier,
+    estimated_input_tokens: int,
+) -> list[tuple[str, str]]:
+    """Defer low-TPM Groq and tiny models when prompts exceed free-tier TPM caps (~8k TPM)."""
+    if estimated_input_tokens <= _GROQ_LARGE_PROMPT_TOKEN_THRESHOLD or len(route) <= 1:
+        return route
+
+    primary: list[tuple[str, str]] = []
+    deferred_small: list[tuple[str, str]] = []
+    deferred_groq: list[tuple[str, str]] = []
+    for prov, model in route:
+        low_model = model.lower()
+        if prov == "groq":
+            deferred_groq.append((prov, model))
+        elif tier == CapabilityTier.CODING and any(tok in low_model for tok in _SMALL_CODING_MODEL_TOKENS):
+            deferred_small.append((prov, model))
+        else:
+            primary.append((prov, model))
+    return [*primary, *deferred_small, *deferred_groq]
+
+
 def _provider_error_cooldown_seconds(exc: LLMProviderError) -> int:
     """Choose cooldown duration based on failure class (longer for 503/504/timeout outages)."""
     msg_lower = str(exc).lower()
@@ -187,6 +220,10 @@ class FreeLLMRouter:
                 f"No active LLM providers/models available for tier '{tier.value}'. "
                 "Run `ds-forge llm check` to diagnose API keys and discovery."
             )
+        est_tokens = _estimate_prompt_tokens(system_prompt, user_prompt)
+        route = _reorder_route_for_prompt_size(
+            route, tier=tier, estimated_input_tokens=est_tokens
+        )
 
         attempts: list[str] = []
         provider_outage_counts: dict[str, int] = {}

@@ -35,14 +35,14 @@ on:
         required: false
         default: false
       platform:
-        description: "Override de plataforma (auto, hf_spaces, vercel)"
+        description: "Override de plataforma (vercel recomendado $0, auto, hf_spaces)"
         type: choice
         required: false
-        default: "auto"
+        default: "vercel"
         options:
+          - vercel
           - auto
           - hf_spaces
-          - vercel
       revise_instruction:
         description: "Instrucción de revisión opcional para Agente 6 (usada con action=resume)"
         type: string
@@ -243,6 +243,20 @@ jobs:
             state/telegram_offset.json
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Upload failed workspace code & JSON diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds-forge-debug-workspace-${{ github.run_id }}
+          path: |
+            workspaces/*/*/src/**
+            workspaces/*/*/tests/**
+            workspaces/*/*/app/**
+            workspaces/*/*/data/processed/*.json
+            workspaces/*/*/models/*.json
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Notify failure to Telegram
         if: failure() && inputs.dry_run != true

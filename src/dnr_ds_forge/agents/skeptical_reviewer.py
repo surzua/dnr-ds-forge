@@ -713,6 +713,18 @@ def audit_modeling_workspace(
                         ),
                     )
                 )
+            elif "mape" in norm and "smape" not in norm and abs(m_val) > 1e6:
+                findings.append(
+                    AuditFinding(
+                        code="EXPLOSIVE_PERCENTAGE_METRIC",
+                        severity="critical",
+                        location="04_modeling_result.json",
+                        message=(
+                            f"Explosive {m_name}={m_val:.3e} for `{row.model_name}` indicates "
+                            "division by zero/near-zero target values. Replace MAPE with MAE, RMSE, or sMAPE."
+                        ),
+                    )
+                )
 
     # Numerical Check 3b: Degenerate statistical tests in `modeling_metrics.json` (e.g. Kruskal 0.0 / p=1.0)
     stat_tests = metrics_raw.get("statistical_tests")
