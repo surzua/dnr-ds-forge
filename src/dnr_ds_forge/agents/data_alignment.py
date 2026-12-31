@@ -41,6 +41,23 @@ SUBNATIONAL_CHILE_PROMISE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Sectoral / policy domains that CANNOT be answered using ONLY generic mindicador.cl macro series (UF/TPM/IPC)
+SECTORAL_NON_MACRO_TARGET_RE = re.compile(
+    r"\b(?:vivienda[s]?|inmobiliari[oa]s?|arriendo[s]?|hipotecari[oa]s?|dividendo[s]?|"
+    r"subsidio[s]?|exenci[oó]n|iva|tributari[oa]s?|isapre[s]?|fonasa|hospital(?:es)?|"
+    r"colegio[s]?|universidad(?:es)?|delincuencia|homicidio[s]?|seguridad|transporte|"
+    r"metro|cortes?\s+de\s+luz|apag[oó]n|apagones|distribuidora[s]?|tarifa[s]?\s+el[eé]ctrica[s]?|"
+    r"sequ[ií]a|incendio[s]?|pension(?:es)?|afp)\b",
+    re.IGNORECASE,
+)
+
+# Topics whose primary analytical target genuinely IS Chilean macroeconomics
+PURE_MACRO_TOPIC_RE = re.compile(
+    r"\b(?:inflaci[oó]n|ipc|tpm|pol[ií]tica\s+monetaria|banco\s+central|tipo\s+de\s+cambio|"
+    r"d[oó]lar\s+observado|imacec|desempleo|cesant[ií]a|libra\s+de\s+cobre|recesi[oó]n)\b",
+    re.IGNORECASE,
+)
+
 CHILE_PORTALS = frozenset(
     {
         "datos_gob_cl",
@@ -435,12 +452,45 @@ def evaluate_data_question_alignment(
 
     all_global_panels = all(fi["is_global_panel"] for fi in file_infos)
     has_any_chile_portal = any(fi["is_chile_portal"] for fi in file_infos)
+    all_mindicador_only = all(
+        "mindicador" in (fi["vf"].source_name.lower() + " " + fi["vf"].source_url.lower())
+        for fi in file_infos
+    )
 
     spec_tokens = _extract_tokens(spec_text)
     data_tokens = _extract_tokens(" ".join(data_text_parts))
     overlap = sorted(spec_tokens & data_tokens)
 
     reasons: list[str] = []
+
+    # Rule 2.5: Macro-only mismatch — every verified dataset is a generic mindicador.cl series
+    # (UF/TPM/IPC/etc.) while the headline/question asks for a sectoral outcome (e.g. vivienda/IVA,
+    # hipotecario, isapres, cortes de luz) with zero domain-specific datasets.
+    core_question_text = f"{problem_spec.title} {problem_spec.executive_question}"
+    sectoral_matches = sorted(
+        {m.group(0).lower() for m in SECTORAL_NON_MACRO_TARGET_RE.finditer(core_question_text)}
+    )
+    if all_mindicador_only and sectoral_matches:
+        title_is_pure_macro = bool(PURE_MACRO_TOPIC_RE.search(problem_spec.title)) and not bool(
+            SECTORAL_NON_MACRO_TARGET_RE.search(problem_spec.title)
+        )
+        if not title_is_pure_macro:
+            reasons.append(
+                "Todos los archivos verificados provienen exclusivamente de series macro genéricas "
+                "de `mindicador.cl` (p. ej. UF/TPM/IPC), sin ningún dataset sectorial para responder "
+                f"el objetivo principal ({', '.join(sectoral_matches[:5])}). "
+                "Se rechaza para evitar un 'Frankenstein analítico' y saltar al siguiente candidato."
+            )
+            return DataAlignmentReport(
+                decision=DataAlignmentDecision.UNVIABLE_DOMAIN_MISMATCH,
+                detected_grain=detected_grain,
+                is_chile_scoped_request=is_chile_scoped,
+                chile_row_count=total_chile_rows,
+                total_effective_rows=total_effective_rows,
+                chile_latest_year=chile_latest_year,
+                domain_overlap_terms=overlap,
+                reasons=reasons,
+            )
 
     # Rule 1: Total effective rows floor
     if total_effective_rows < 15:

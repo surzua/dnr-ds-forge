@@ -1,0 +1,544 @@
+"""Regression tests for frontend UX fixes, Agent 7 checks, Gate 2.5 macro guard, and Agent 5 rigor."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import respx
+
+from dnr_ds_forge.agents.craft_publisher import (
+    _detect_category_column,
+    _humanize_model_name,
+    _texts_substantially_duplicate,
+)
+from dnr_ds_forge.agents.data_alignment import evaluate_data_question_alignment
+from dnr_ds_forge.agents.skeptical_reviewer import audit_modeling_workspace
+from dnr_ds_forge.agents.ux_reviewer import (
+    _serve_local_app,
+    audit_url_with_browser,
+    extract_raw_identifier_leaks,
+    load_expected_categories,
+    load_expected_negative_feature_count,
+)
+from dnr_ds_forge.contracts.pipeline_contracts import (
+    BaselineDefinition,
+    DataAlignmentDecision,
+    DataManifestArtifact,
+    DataManifestStatus,
+    DSTaskFamily,
+    EDAReportArtifact,
+    HypothesisItem,
+    ModelComparisonRow,
+    ModelingResultArtifact,
+    ProblemSpecArtifact,
+    VerifiedDataFile,
+)
+from dnr_ds_forge.tools.economic_chile import MindicadorChileConnector
+
+ROOT = Path(__file__).resolve().parents[1]
+TPL = ROOT / "templates" / "ds_repo_blueprint" / "app_vercel"
+
+
+def _make_housing_iva_spec() -> ProblemSpecArtifact:
+    return ProblemSpecArtifact(
+        dnr_id="2026-12-29-003",
+        project_slug="exencion-iva-vivienda-chile",
+        title="Simulación Nacional del Ahorro por Exención de IVA en Vivienda 2027",
+        executive_question=(
+            "¿Cuál sería el ahorro estimado en UF y pesos para compradores de vivienda "
+            "al activarse la exención del IVA en 2027 según rango de precio y plazo del crédito hipotecario?"
+        ),
+        target_audience="Compradores de vivienda y analistas de política pública en Chile",
+        community_value_proposition="Evaluar el ahorro real en vivienda nueva para compradores en Chile.",
+        ds_task_family=DSTaskFamily.EMPIRICAL_SIMULATION_OR_OPTIMIZATION,
+        hypotheses=[
+            HypothesisItem(
+                id="H1",
+                statement="La exención del 19% de IVA reduce el dividendo hipotecario mensual.",
+                testable_signal="Diferencia en dividendo en UF con y sin IVA 19%",
+                expected_direction="negativo",
+            ),
+            HypothesisItem(
+                id="H2",
+                statement="El ahorro absoluto aumenta proporcionalmente con el valor de la vivienda en UF.",
+                testable_signal="Correlación positiva entre precio de vivienda y ahorro tributario",
+                expected_direction="positivo",
+            ),
+        ],
+        primary_ds_metric="RMSE",
+        business_or_citizen_metric="Ahorro estimado en UF y pesos chilenos",
+        baseline_definition=BaselineDefinition(
+            name="NullMeanBenchmark",
+            description="Media histórica de la serie macroeconómica.",
+            why_honest_benchmark="Referencia trivial sin variables explicativas.",
+        ),
+        recommended_split_strategy="descriptive_inference",
+        data_requirements=["Precios de vivienda nueva por comuna", "UF, TPM e IPC"],
+        explicit_non_goals=[
+            "No recomendar inversiones inmobiliarias",
+            "No reemplazar simulaciones bancarias oficiales",
+        ],
+        preferred_deployment_platform="vercel",
+        deployment_rationale="App estática liviana y reproducible en Vercel.",
+    )
+
+
+def _make_pure_macro_spec() -> ProblemSpecArtifact:
+    return ProblemSpecArtifact(
+        dnr_id="2026-12-29-004",
+        project_slug="ipc-tpm-chile",
+        title="Relación Histórica entre Inflación (IPC) y Tasa de Política Monetaria (TPM) en Chile",
+        executive_question="¿Cómo se asocia la trayectoria mensual del IPC con los cambios de la TPM en Chile entre 2020 y 2025?",
+        target_audience="Ciudadanía y analistas macroeconómicos en Chile",
+        community_value_proposition="Transparentar el ciclo inflacionario y de tasas del Banco Central.",
+        ds_task_family=DSTaskFamily.TIME_SERIES_FORECASTING,
+        hypotheses=[
+            HypothesisItem(
+                id="H1",
+                statement="Aumentos en la TPM siguen a alzas sostenidas del IPC mensual.",
+                testable_signal="Correlación entre IPC rezagado y nivel de TPM",
+                expected_direction="positivo",
+            ),
+            HypothesisItem(
+                id="H2",
+                statement="La desaceleración del IPC precede recortes graduales de la TPM.",
+                testable_signal="Cambio negativo de TPM tras caídas del promedio móvil del IPC",
+                expected_direction="positivo",
+            ),
+        ],
+        primary_ds_metric="RMSE",
+        business_or_citizen_metric="Puntos porcentuales de inflación mensual",
+        baseline_definition=BaselineDefinition(
+            name="NullMeanBenchmark",
+            description="Media histórica de la serie mensual.",
+            why_honest_benchmark="Benchmark nulo sin variables exógenas.",
+        ),
+        recommended_split_strategy="descriptive_inference",
+        data_requirements=["Series mensuales de IPC y TPM de mindicador.cl"],
+        explicit_non_goals=[
+            "No proyectar decisiones futuras del Banco Central",
+            "No entregar asesoría financiera",
+        ],
+        preferred_deployment_platform="vercel",
+        deployment_rationale="Visualización estática rápida en Vercel.",
+    )
+
+
+def test_detect_category_column_rejects_dates_and_prefers_entities() -> None:
+    ts_records = [
+        {"fecha": f"2024-{m:02d}-01", "ipc": 0.4, "tpm": 5.5, "uf": 37000 + m * 100}
+        for m in range(1, 13)
+    ]
+    assert _detect_category_column(["fecha", "ipc", "tpm", "uf"], ts_records) == ""
+
+    panel_records = [
+        {"fecha": "2024-01-01", "comuna": "Santiago", "valor": 10.0},
+        {"fecha": "2024-02-01", "comuna": "Valparaíso", "valor": 12.0},
+    ]
+    assert _detect_category_column(["fecha", "comuna", "valor"], panel_records) == "comuna"
+
+    url_only = [
+        {"fuente_url": "https://a.cl/1", "valor": 1.0},
+        {"fuente_url": "https://a.cl/2", "valor": 2.0},
+    ]
+    assert _detect_category_column(["fuente_url", "valor"], url_only) == ""
+
+
+def test_humanize_model_name_and_duplicate_text_detection() -> None:
+    assert _humanize_model_name("OLS_Statistical_Inference") == "Inferencia Estadística (OLS)"
+    assert _humanize_model_name("NullMeanBenchmark") == "Baseline: Media Histórica"
+    assert _humanize_model_name("Ridge_Econometric_L2") == "Regresión Ridge (L2)"
+    assert "_" not in _humanize_model_name("Custom_Model_V2")
+
+    p1 = (
+        "La exención del IVA en vivienda representa un ahorro sustancial para compradores en Chile, "
+        "pero con 72 meses de datos macroeconómicos ningún modelo supera la media como predictor."
+    )
+    p2 = (
+        "El análisis confirma que la exención del IVA en vivienda representa un ahorro sustancial "
+        "para compradores en Chile, pero con 72 meses de datos macroeconómicos ningún modelo supera la media."
+    )
+    p3 = "Las tasas hipotecarias efectivas dependen de los spreads bancarios y del plazo del crédito."
+    assert _texts_substantially_duplicate(p1, p2) is True
+    assert _texts_substantially_duplicate(p1, p3) is False
+
+
+def test_vercel_template_fixes_signs_hides_date_ranking_and_shows_secondary_metrics() -> None:
+    html = (TPL / "index.html.j2").read_text(encoding="utf-8")
+    js = (TPL / "app.js.j2").read_text(encoding="utf-8")
+
+    assert "Buscar por país" not in html
+    assert 'id="serie-temporal"' in html
+    assert "Métricas Secundarias" in html
+    assert "standardized_beta" in js
+    assert "setupTemporalChart" in js
+    assert "formatSecondaryMetrics" in js
+    assert "showObsPill" in js
+    assert "hideRanking" in js
+    assert "Observado (Actual)" not in js
+
+
+def test_ux_reviewer_catches_raw_model_names_and_handles_pure_time_series(tmp_path: Path) -> None:
+    leaks = extract_raw_identifier_leaks(
+        [
+            "Inferencia Estadística (OLS)",
+            "OLS_Statistical_Inference",
+            "NullMeanBenchmark",
+            "Ridge_Econometric_L2",
+        ]
+    )
+    assert "OLS_Statistical_Inference" in leaks
+    assert "NullMeanBenchmark" in leaks
+    assert "Ridge_Econometric_L2" in leaks
+
+    ws = tmp_path / "ts_ws"
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "app" / "data").mkdir(parents=True)
+    (ws / "data" / "processed" / "dataset_clean.csv").write_text(
+        "fecha,ipc,tpm,uf\n2024-01-01,0.5,5.0,36800\n2024-02-01,0.4,5.0,36900\n",
+        encoding="utf-8",
+    )
+    (ws / "app" / "data" / "bundle.json").write_text(
+        json.dumps(
+            {
+                "category_column": "",
+                "top_features": [
+                    {"feature": "tpm", "importance": 1.6, "standardized_beta": 1.6},
+                    {"feature": "tpm_lag_1", "importance": 0.9, "standardized_beta": -0.9},
+                    {"feature": "ipc", "importance": 0.1, "standardized_beta": -0.1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_expected_categories(ws) == set()
+    assert load_expected_negative_feature_count(ws) == 2
+
+
+def test_gate_25_rejects_macro_only_data_for_sectoral_housing_iva_question(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_iva"
+    raw = ws / "data" / "raw"
+    raw.mkdir(parents=True)
+
+    uf_csv = raw / "mindicador_uf_2020_2026.csv"
+    rows = ["fecha,indicador,valor,unidad_medida,fuente_url"]
+    rows.extend(
+        f"2024-{m:02d}-01,uf,{37000 + m * 80},Pesos,https://mindicador.cl/api/uf"
+        for m in range(1, 13)
+    )
+    rows.extend(
+        f"2025-{m:02d}-01,uf,{38000 + m * 80},Pesos,https://mindicador.cl/api/uf"
+        for m in range(1, 13)
+    )
+    uf_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    manifest = DataManifestArtifact(
+        dnr_id="2026-12-29-003",
+        project_slug="exencion-iva-vivienda-chile",
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path="data/raw/mindicador_uf_2020_2026.csv",
+                source_name="mindicador.cl — Unidad de Fomento (UF) (2020-2026)",
+                source_url="https://mindicador.cl/api/uf",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                sha256="a" * 64,
+                size_bytes=uf_csv.stat().st_size,
+                row_count=24,
+                column_names=["fecha", "indicador", "valor", "unidad_medida", "fuente_url"],
+            )
+        ],
+    )
+
+    housing_report = evaluate_data_question_alignment(
+        workspace_dir=ws,
+        problem_spec=_make_housing_iva_spec(),
+        data_manifest=manifest,
+        reference_year=2026,
+    )
+    assert housing_report.decision == DataAlignmentDecision.UNVIABLE_DOMAIN_MISMATCH
+    assert any("mindicador.cl" in r for r in housing_report.reasons)
+
+    # Pure macro topic with the same mindicador.cl series MUST remain ALIGNED
+    macro_report = evaluate_data_question_alignment(
+        workspace_dir=ws,
+        problem_spec=_make_pure_macro_spec(),
+        data_manifest=manifest,
+        reference_year=2026,
+    )
+    assert macro_report.decision == DataAlignmentDecision.ALIGNED
+
+
+def test_skeptical_reviewer_flags_negative_r2_and_circular_uf_ipc_target(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_audit"
+    (ws / "models").mkdir(parents=True)
+    (ws / "src" / "features").mkdir(parents=True)
+    (ws / "src" / "models").mkdir(parents=True)
+    (ws / "src" / "features" / "build_features.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "src" / "models" / "train.py").write_text("y = 1\n", encoding="utf-8")
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps({"target_column": "uf", "higher_is_better": False}),
+        encoding="utf-8",
+    )
+
+    mod = ModelingResultArtifact(
+        project_slug="exencion-iva-vivienda-chile",
+        train_script_module="src.models.train",
+        split_strategy="descriptive_inference",
+        comparisons=[
+            ModelComparisonRow(
+                model_name="NullMeanBenchmark",
+                is_baseline=True,
+                primary_metric_name="RMSE",
+                primary_metric_value=5121.04,
+                secondary_metrics={"MAE": 4790.75, "RMSE": 5121.04, "R2": -1.6765},
+            ),
+            ModelComparisonRow(
+                model_name="OLS_Statistical_Inference",
+                is_baseline=False,
+                primary_metric_name="RMSE",
+                primary_metric_value=4450.42,
+                secondary_metrics={"MAE": 3975.28, "RMSE": 4450.42, "R2": -1.0214},
+            ),
+        ],
+        best_model_name="OLS_Statistical_Inference",
+        baseline_metric_value=5121.04,
+        best_model_metric_value=4450.42,
+        beats_baseline=True,
+        top_features_or_shap=[
+            {"feature": "tpm", "importance": 1.66, "standardized_beta": 1.66},
+            {"feature": "ipc", "importance": 0.11, "standardized_beta": -0.11},
+        ],
+        reproducibility_verified=True,
+    )
+
+    audit = audit_modeling_workspace(
+        workspace_dir=ws,
+        problem_spec=_make_housing_iva_spec(),
+        modeling_result=mod,
+    )
+    codes = {f.code for f in audit.findings}
+    assert "NEGATIVE_OOS_R2" in codes
+    assert "CIRCULAR_MACRO_TARGET" in codes
+
+
+@respx.mock
+def test_mindicador_connector_exposes_official_endpoint_and_year_range(tmp_path: Path) -> None:
+    for yr in (2024, 2025):
+        respx.get(f"https://mindicador.cl/api/ipc/{yr}").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "codigo": "ipc",
+                    "unidad_medida": "Porcentaje",
+                    "serie": [
+                        {"fecha": f"{yr}-{m:02d}-01T03:00:00.000Z", "valor": 0.2 + m * 0.02}
+                        for m in range(1, 13)
+                    ],
+                },
+            )
+        )
+    vf = MindicadorChileConnector().fetch_multi_year_csv(
+        "ipc", years=[2024, 2025], dest_dir=tmp_path, min_rows=20
+    )
+    assert vf.source_url == "https://mindicador.cl/api/ipc"
+    assert "2024-2025" in vf.source_name
+
+
+def test_pure_time_series_vercel_app_renders_cleanly_in_headless_chrome(tmp_path: Path) -> None:
+    """End-to-end Playwright check on a 72-row monthly time series mirroring exencion-iva-vivienda-chile."""
+    from jinja2 import Environment, FileSystemLoader
+    from playwright.sync_api import sync_playwright
+
+    from dnr_ds_forge.agents.craft_publisher import (
+        _build_precomputed_vercel_bundle,
+        _humanize_model_name,
+    )
+    from dnr_ds_forge.agents.ux_reviewer import find_browser_executable
+    from dnr_ds_forge.contracts.pipeline_contracts import ReviewerDecision, ValidationCardArtifact
+
+    ws = tmp_path / "ts_e2e"
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "models").mkdir(parents=True)
+    (ws / "app" / "data").mkdir(parents=True)
+
+    rows = ["fecha,ipc,tpm,uf"]
+    for yr in range(2020, 2026):
+        for mo in range(1, 13):
+            idx = (yr - 2020) * 12 + mo
+            rows.append(f"{yr}-{mo:02d}-01,{0.3 + (mo % 4) * 0.2:.2f},{2.0 + (idx % 10) * 0.5:.2f},{28000 + idx * 160:.2f}")
+    (ws / "data" / "processed" / "dataset_clean.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    pred_rows = ["row_index,actual,prediction,is_out_of_fold"]
+    for idx in range(72):
+        actual = 28000 + (idx + 1) * 160
+        pred = 31000 + (idx % 12) * 100
+        pred_rows.append(f"{idx},{actual:.2f},{pred:.2f},{'False' if idx < 16 else 'True'}")
+    (ws / "data" / "processed" / "predictions.csv").write_text("\n".join(pred_rows) + "\n", encoding="utf-8")
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps({"target_column": "uf", "higher_is_better": False}), encoding="utf-8"
+    )
+
+    spec = _make_pure_macro_spec()
+    manifest = DataManifestArtifact(
+        dnr_id=spec.dnr_id,
+        project_slug=spec.project_slug,
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path="data/raw/mindicador_uf.csv",
+                source_name="mindicador.cl — Unidad de Fomento (UF) (2020-2025)",
+                source_url="https://mindicador.cl/api/uf",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                sha256="a" * 64,
+                size_bytes=5000,
+                row_count=2190,
+                column_names=["fecha", "indicador", "valor"],
+            )
+        ],
+    )
+    eda = EDAReportArtifact(
+        project_slug=spec.project_slug,
+        fetch_script_path="src/data/fetch.py",
+        clean_script_path="src/data/clean.py",
+        processed_dataset_path="data/processed/dataset_clean.csv",
+        row_count_clean=72,
+        column_count=4,
+        temporal_coverage="2020-01-01 to 2025-12-01",
+        data_dictionary_path="docs/DATA_DICTIONARY.md",
+        missingness_summary={},
+        outlier_notes=[],
+        preliminary_findings=["Serie mensual consolidada"],
+    )
+    modeling = ModelingResultArtifact(
+        project_slug=spec.project_slug,
+        train_script_module="src.models.train",
+        split_strategy="descriptive_inference",
+        comparisons=[
+            ModelComparisonRow(
+                model_name="NullMeanBenchmark",
+                is_baseline=True,
+                primary_metric_name="RMSE",
+                primary_metric_value=5121.04,
+                secondary_metrics={"MAE": 4790.75, "RMSE": 5121.04, "R2": -1.6765},
+            ),
+            ModelComparisonRow(
+                model_name="OLS_Statistical_Inference",
+                is_baseline=False,
+                primary_metric_name="RMSE",
+                primary_metric_value=4450.42,
+                secondary_metrics={"MAE": 3975.28, "RMSE": 4450.42, "R2": -1.0214},
+            ),
+        ],
+        best_model_name="OLS_Statistical_Inference",
+        baseline_metric_value=5121.04,
+        best_model_metric_value=4450.42,
+        beats_baseline=True,
+        top_features_or_shap=[
+            {"feature": "tpm", "importance": 1.66, "standardized_beta": 1.66, "p_value": 0.0603, "method": "standardized_ols_coef"},
+            {"feature": "tpm_lag_1", "importance": 0.96, "standardized_beta": -0.96, "p_value": 0.2763, "method": "standardized_ols_coef"},
+            {"feature": "ipc", "importance": 0.11, "standardized_beta": -0.11, "p_value": 0.2821, "method": "standardized_ols_coef"},
+        ],
+        reproducibility_verified=True,
+    )
+    validation = ValidationCardArtifact(
+        project_slug=spec.project_slug,
+        decision=ReviewerDecision.APPROVE_MODEL,
+        leakage_audit_passed=True,
+        baseline_comparison_summary="OLS reduce RMSE en 13,1%, pero con R² negativo (-1,02).",
+        citizen_impact_translation="Evidencia descriptiva sin proyecciones puntuales confiables.",
+        limitations=["Solo 72 observaciones mensuales."],
+        model_card_path="docs/MODEL_CARD.md",
+    )
+
+    col_labels = {
+        "fecha": "Fecha (mensual)",
+        "ipc": "IPC (%)",
+        "tpm": "TPM (%)",
+        "uf": "Valor UF (CLP)",
+        "tpm_lag_1": "TPM rezago 1 mes",
+    }
+    bundle = _build_precomputed_vercel_bundle(
+        workspace_dir=ws,
+        problem_spec=spec,
+        data_manifest=manifest,
+        eda_report=eda,
+        modeling_result=modeling,
+        validation_card=validation,
+        column_labels=col_labels,
+    )
+    assert bundle["category_column"] == ""
+    assert bundle["precomputed_rankings"] == {}
+
+    (ws / "app" / "data" / "bundle.json").write_text(
+        json.dumps(bundle, ensure_ascii=False), encoding="utf-8"
+    )
+    (ws / "app" / "data" / "app_spec.json").write_text(
+        json.dumps({"primary_view": "time_series", "default_metric": "uf"}), encoding="utf-8"
+    )
+    env = Environment(loader=FileSystemLoader(str(TPL)), autoescape=False)
+    tpl_ctx = {
+        "project_slug": spec.project_slug,
+        "title": spec.title,
+        "executive_tagline": "Análisis reproducible de series macroeconómicas chilenas.",
+        "executive_question": spec.executive_question,
+        "split_strategy_label": "Inferencia Estadística / Benchmark Agrupado",
+        "row_count_clean": 72,
+        "temporal_coverage": "2020-01-01 - 2025-12-01",
+        "primary_metric_name": "RMSE",
+        "baseline_metric_value": 5121.04,
+        "baseline_metric_display": "5.121,04",
+        "best_model_name": "OLS_Statistical_Inference",
+        "best_model_display_name": _humanize_model_name("OLS_Statistical_Inference"),
+        "best_model_metric_value": 4450.42,
+        "best_model_metric_display": "4.450,42",
+        "best_model_r2": -1.0214,
+        "best_model_r2_display": "-1,02",
+        "target_label": "Valor UF (CLP)",
+        "verified_files": manifest.verified_files,
+        "headline_finding": "Resultados auditados en CLP con R² negativo.",
+        "citizen_impact_translation": "Evidencia descriptiva sin proyecciones puntuales confiables.",
+        "show_citizen_impact": True,
+        "baseline_comparison_summary": validation.baseline_comparison_summary,
+        "sources_aggregated_note": "Las 2.190 filas crudas se agregaron en 72 observaciones mensuales.",
+        "author_name": "Sebastian Urzua",
+        "github_url": "https://github.com/surzua/ipc-tpm-chile",
+    }
+    (ws / "app" / "index.html").write_text(
+        env.get_template("index.html.j2").render(**tpl_ctx), encoding="utf-8"
+    )
+    (ws / "app" / "app.js").write_text(
+        env.get_template("app.js.j2").render(**tpl_ctx), encoding="utf-8"
+    )
+
+    with _serve_local_app(ws, "vercel") as url:
+        audit = audit_url_with_browser(
+            url,
+            expected_categories=load_expected_categories(ws) or None,
+            expected_negative_feature_count=load_expected_negative_feature_count(ws),
+        )
+        assert audit.deterministic_passed, [f.model_dump() for f in audit.findings]
+
+        # Also assert concrete DOM improvements directly in headless Chrome
+        exe = find_browser_executable()
+        launch_kw = {"headless": True, **({"executable_path": exe} if exe else {})}
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(**launch_kw)
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(url, wait_until="networkidle")
+            page.wait_for_timeout(500)
+            assert not page.locator("#ranking").is_visible()
+            assert not page.locator("#category-filter").is_visible()
+            assert page.locator("#serie-temporal").is_visible()
+            assert page.locator("#features-chart .bar-fill.neg").count() == 2
+            assert page.locator("#features-chart .pval-pill").count() == 3
+            assert page.locator("#records-table tbody tr").count() == 72
+            assert "R²" in page.locator("#comparisons-table").inner_text()
+            assert "Ver Código en GitHub" in page.locator("nav").inner_text()
+            browser.close()
+

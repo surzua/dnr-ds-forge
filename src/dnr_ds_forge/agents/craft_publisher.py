@@ -219,7 +219,9 @@ TU MISIÓN:
 
 REGLAS ABSOLUTAS:
 - Jamás inventes cifras, fechas ni porcentajes que no estén en el contexto provisto.
-- Si el proyecto pivotó a inferencia estadística/descriptiva (`descriptive_inference`), celébrenlo con rigor honesto en lugar de vender ML mágico.
+- Verifica siempre las UNIDADES reales de la variable objetivo (`target_column`): por ejemplo, si el target es `uf` (valor de la UF), sus valores y el `RMSE`/`MAE` están en **pesos chilenos (CLP)**, JAMÁS en "UF". Nunca confundas el nombre de la variable con su unidad de medida.
+- No repitas ni parafrasees casi textualmente `citizen_impact_translation` dentro de `headline_finding`: `headline_finding` debe ser una síntesis ejecutiva breve (1-2 frases con cifras exactas y unidades correctas) que complemente, no duplique, el párrafo de impacto ciudadano.
+- Si el proyecto pivotó a inferencia estadística/descriptiva (`descriptive_inference`) o tiene `R² < 0`, sé riguroso y honesto con el límite predictivo en lugar de vender ML mágico.
 - Sé conciso y directo para que la salida JSON sea siempre válida y completa.
 """
 
@@ -244,6 +246,143 @@ class EditorialCraftOutput(BaseModel):
     linkedin_draft: str = Field(min_length=60)
     reddit_draft: str = Field(min_length=60)
     x_draft: str = Field(min_length=40)
+
+
+MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "NullMeanBenchmark": "Baseline: Media Histórica",
+    "NaivePersistenceBenchmark": "Baseline: Persistencia (Último Valor)",
+    "PersistenceBaseline": "Baseline: Persistencia (Último Valor)",
+    "DummyRegressor": "Baseline Nulo (Media)",
+    "DummyClassifier": "Baseline Nulo (Clase Mayoritaria)",
+    "OLS_Statistical_Inference": "Inferencia Estadística (OLS)",
+    "Ridge_Econometric_L2": "Regresión Ridge (L2)",
+    "LinearRegression": "Regresión Lineal",
+    "Ridge": "Regresión Ridge",
+    "Lasso": "Regresión Lasso",
+    "ElasticNet": "Regresión ElasticNet",
+    "LogisticRegression": "Regresión Logística",
+    "RandomForestRegressor": "Random Forest",
+    "RandomForestClassifier": "Random Forest",
+    "GradientBoostingRegressor": "Gradient Boosting",
+    "GradientBoostingClassifier": "Gradient Boosting",
+    "HistGradientBoostingRegressor": "HistGradientBoosting",
+    "HistGradientBoostingClassifier": "HistGradientBoosting",
+    "ExtraTreesRegressor": "Extra Trees",
+    "ExtraTreesClassifier": "Extra Trees",
+    "LGBMRegressor": "LightGBM",
+    "LGBMClassifier": "LightGBM",
+    "XGBRegressor": "XGBoost",
+    "XGBClassifier": "XGBoost",
+}
+
+NON_CATEGORY_COLUMN_NAMES: frozenset[str] = frozenset(
+    {
+        "fecha",
+        "date",
+        "datetime",
+        "timestamp",
+        "periodo",
+        "period",
+        "year",
+        "anio",
+        "ano",
+        "año",
+        "month",
+        "mes",
+        "quarter",
+        "trimestre",
+        "semana",
+        "week",
+        "dia",
+        "day",
+        "id",
+        "row_id",
+        "uuid",
+        "url",
+        "fuente_url",
+        "source_url",
+        "sha256",
+        "hash",
+    }
+)
+
+PREFERRED_CATEGORY_COLUMN_NAMES: tuple[str, ...] = (
+    "entity",
+    "country",
+    "pais",
+    "país",
+    "region",
+    "región",
+    "comuna",
+    "provincia",
+    "distribuidora",
+    "empresa",
+    "institucion",
+    "sector",
+    "categoria",
+    "categoría",
+    "tipo",
+    "grupo",
+    "rubro",
+)
+
+DATE_LIKE_VALUE_RE = re.compile(
+    r"^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[T\s]\d{2}:\d{2}.*)?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}[-\s]?Q[1-4])$",
+    re.IGNORECASE,
+)
+
+
+def _humanize_model_name(raw_name: str) -> str:
+    """Convert internal technical model identifiers into clean, human-readable Spanish labels."""
+    clean = (raw_name or "").strip()
+    if not clean:
+        return "Modelo"
+    if clean in MODEL_DISPLAY_NAMES:
+        return MODEL_DISPLAY_NAMES[clean]
+    spaced = re.sub(r"[_-]+", " ", clean)
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", spaced)
+    return " ".join(spaced.split())
+
+
+def _texts_substantially_duplicate(text_a: str, text_b: str, *, threshold: float = 0.55) -> bool:
+    """Return True when two prose paragraphs share too many content tokens (redundant copy-paste)."""
+    tokens_a = {t for t in re.findall(r"[a-zA-ZáéíóúñÁÉÍÓÚÑ0-9]{4,}", (text_a or "").lower())}
+    tokens_b = {t for t in re.findall(r"[a-zA-ZáéíóúñÁÉÍÓÚÑ0-9]{4,}", (text_b or "").lower())}
+    if not tokens_a or not tokens_b:
+        return False
+    overlap = len(tokens_a & tokens_b) / min(len(tokens_a), len(tokens_b))
+    return overlap >= threshold
+
+
+def _detect_category_column(columns: list[str], all_records: list[dict[str, Any]]) -> str:
+    """Pick a true categorical/entity column, never a date/timestamp/ID/URL column."""
+    if not columns or not all_records:
+        return ""
+    sample = all_records[:200]
+    candidates: list[str] = []
+    for col in columns:
+        low = col.strip().lower()
+        if low in NON_CATEGORY_COLUMN_NAMES or low.endswith(("_date", "_fecha", "_id", "_url")):
+            continue
+        vals = [r.get(col) for r in sample if r.get(col) is not None and str(r.get(col)).strip() != ""]
+        if not vals or not all(isinstance(v, str) for v in vals):
+            continue
+        date_hits = sum(1 for v in vals if DATE_LIKE_VALUE_RE.match(v.strip()))
+        if date_hits / len(vals) >= 0.6:
+            continue
+        unique_vals = {v.strip() for v in vals}
+        if len(unique_vals) < 2:
+            continue
+        candidates.append(col)
+
+    if not candidates:
+        return ""
+    # Prefer semantic entity/geography/category columns first
+    by_low = {c.strip().lower(): c for c in candidates}
+    for pref in PREFERRED_CATEGORY_COLUMN_NAMES:
+        if pref in by_low:
+            return by_low[pref]
+    return candidates[0]
 
 
 SPLIT_STRATEGY_LABELS: dict[str, str] = {
@@ -440,6 +579,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -451,6 +591,48 @@ MODELING_RESULT_JSON = PROJECT_ROOT / "models" / "04_modeling_result.json"
 MANIFEST_JSON = PROJECT_ROOT / "data" / "02_data_manifest.json"
 BUNDLE_META_JSON = PROJECT_ROOT / "app" / "data" / "bundle_meta.json"
 BUNDLE_OUT_JSON = PROJECT_ROOT / "app" / "data" / "bundle.json"
+
+_NON_CAT_COLS = frozenset(
+    {
+        "fecha", "date", "datetime", "timestamp", "periodo", "period",
+        "year", "anio", "ano", "año", "month", "mes", "quarter", "trimestre",
+        "semana", "week", "dia", "day", "id", "row_id", "uuid",
+        "url", "fuente_url", "source_url", "sha256", "hash",
+    }
+)
+_PREF_CAT_COLS = (
+    "entity", "country", "pais", "país", "region", "región", "comuna",
+    "provincia", "distribuidora", "empresa", "institucion", "sector",
+    "categoria", "categoría", "tipo", "grupo", "rubro",
+)
+_DATE_VAL_RE = re.compile(
+    r"^(?:\\d{4}[-/]\\d{1,2}(?:[-/]\\d{1,2})?(?:[T\\s]\\d{2}:\\d{2}.*)?|\\d{1,2}[-/]\\d{1,2}[-/]\\d{4}|\\d{4}[-\\s]?Q[1-4])$",
+    re.IGNORECASE,
+)
+
+
+def _detect_category_column(columns: list[str], all_records: list[dict[str, Any]]) -> str:
+    sample = all_records[:200]
+    candidates: list[str] = []
+    for col in columns:
+        low = col.strip().lower()
+        if low in _NON_CAT_COLS or low.endswith(("_date", "_fecha", "_id", "_url")):
+            continue
+        vals = [r.get(col) for r in sample if r.get(col) is not None and str(r.get(col)).strip() != ""]
+        if not vals or not all(isinstance(v, str) for v in vals):
+            continue
+        if sum(1 for v in vals if _DATE_VAL_RE.match(v.strip())) / len(vals) >= 0.6:
+            continue
+        if len({v.strip() for v in vals}) < 2:
+            continue
+        candidates.append(col)
+    if not candidates:
+        return ""
+    by_low = {c.strip().lower(): c for c in candidates}
+    for pref in _PREF_CAT_COLS:
+        if pref in by_low:
+            return by_low[pref]
+    return candidates[0]
 
 
 def _parse_cell(raw: str | None) -> Any:
@@ -569,11 +751,7 @@ def build_bundle(
             columns = list(reader.fieldnames or [])
             for row in reader:
                 all_records.append({k: _parse_cell(v) for k, v in row.items() if k})
-        for col in columns:
-            vals = [r.get(col) for r in all_records[:200] if r.get(col) is not None]
-            if vals and all(isinstance(v, str) for v in vals):
-                category_column = col
-                break
+        category_column = _detect_category_column(columns, all_records)
 
     predictions: list[dict[str, Any]] = []
     if pred_csv.is_file():
@@ -672,12 +850,8 @@ def _build_precomputed_vercel_bundle(
                 cleaned_row = {k: _parse_cell_preserving_codes(v) for k, v in row.items() if k}
                 all_records.append(cleaned_row)
 
-        # Pick first non-numeric categorical column for the interactive dropdown filter
-        for col in columns:
-            vals = [r.get(col) for r in all_records[:200] if r.get(col) is not None]
-            if vals and all(isinstance(v, str) for v in vals):
-                category_column = col
-                break
+        # Pick a true categorical/entity column (never date/timestamp/ID columns)
+        category_column = _detect_category_column(columns, all_records)
 
     predictions = _load_predictions_preview(workspace_dir)
     unique_categories = (
@@ -697,6 +871,50 @@ def _build_precomputed_vercel_bundle(
         max_records=max_records,
     )
 
+    metrics_path = workspace_dir / "models" / "modeling_metrics.json"
+    target_column = ""
+    if metrics_path.is_file():
+        try:
+            metrics_obj = json.loads(metrics_path.read_text(encoding="utf-8"))
+            target_column = str(metrics_obj.get("target_column") or "")
+        except Exception:
+            target_column = ""
+
+    resolved_labels = _build_complete_column_labels(
+        raw_names=list(
+            dict.fromkeys(
+                [
+                    *columns,
+                    *(
+                        str(item.get("feature") or item.get("name") or "")
+                        for item in modeling_result.top_features_or_shap
+                    ),
+                    *([target_column] if target_column else []),
+                ]
+            )
+        ),
+        llm_labels=column_labels or {},
+    )
+    target_label = resolved_labels.get(target_column, "") if target_column else ""
+
+    best_comp = next(
+        (c for c in modeling_result.comparisons if c.model_name == modeling_result.best_model_name),
+        None,
+    )
+    best_r2_raw = (best_comp.secondary_metrics or {}).get("R2") if best_comp else None
+    best_r2 = (
+        round(float(best_r2_raw), 4)
+        if isinstance(best_r2_raw, (int, float)) and math.isfinite(float(best_r2_raw))
+        else None
+    )
+    raw_total_rows = sum(int(vf.row_count or 0) for vf in data_manifest.verified_files)
+
+    comparisons_payload = []
+    for row in modeling_result.comparisons:
+        dumped = row.model_dump(mode="json")
+        dumped["model_display_name"] = _humanize_model_name(row.model_name)
+        comparisons_payload.append(dumped)
+
     return {
         "metadata": {
             "project_slug": problem_spec.project_slug,
@@ -704,7 +922,12 @@ def _build_precomputed_vercel_bundle(
             "executive_question": problem_spec.executive_question,
             "ds_task_family": problem_spec.ds_task_family.value,
             "split_strategy": modeling_result.split_strategy,
+            "target_column": target_column,
+            "target_label": target_label,
+            "best_model_display_name": _humanize_model_name(modeling_result.best_model_name),
+            "best_model_r2": best_r2,
             "row_count_clean": eda_report.row_count_clean,
+            "raw_total_rows": raw_total_rows,
             "effective_target_rows": eda_report.effective_target_rows or eda_report.row_count_clean,
             "total_records_exported": len(records),
             "unique_category_count": len(unique_categories),
@@ -712,7 +935,7 @@ def _build_precomputed_vercel_bundle(
             "temporal_coverage": eda_report.temporal_coverage,
             "predictions_exported": len(predictions),
         },
-        "comparisons": [row.model_dump(mode="json") for row in modeling_result.comparisons],
+        "comparisons": comparisons_payload,
         "top_features": modeling_result.top_features_or_shap[:12],
         "limitations": validation_card.limitations,
         "sources": [
@@ -726,20 +949,7 @@ def _build_precomputed_vercel_bundle(
             for vf in data_manifest.verified_files
         ],
         "columns": columns,
-        "column_labels": _build_complete_column_labels(
-            raw_names=list(
-                dict.fromkeys(
-                    [
-                        *columns,
-                        *(
-                            str(item.get("feature") or item.get("name") or "")
-                            for item in modeling_result.top_features_or_shap
-                        ),
-                    ]
-                )
-            ),
-            llm_labels=column_labels or {},
-        ),
+        "column_labels": resolved_labels,
         "category_column": category_column,
         "categories": unique_categories,
         "precomputed_rankings": precomputed_rankings,
@@ -987,6 +1197,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             target_platform=target_platform,
             raw_columns_and_features=raw_columns,
             revision_instruction=revision_instruction,
+            workspace_dir=ws,
         )
         editorial.column_labels = _build_complete_column_labels(
             raw_names=raw_columns,
@@ -994,6 +1205,11 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         )
 
         # 2. Render full portfolio repository blueprint + app + app tests
+        prospective_github_url = (
+            f"https://github.com/{self.ctx.settings.github_owner}/{problem_spec.project_slug}"
+            if not dry_run and self.ctx.settings.github_owner
+            else None
+        )
         self._render_repository_blueprint(
             workspace_dir=ws,
             problem_spec=problem_spec,
@@ -1003,7 +1219,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             validation_card=validation_card,
             editorial=editorial,
             target_platform=target_platform,
-            github_url=None,
+            github_url=prospective_github_url,
             app_url=None,
         )
 
@@ -1053,6 +1269,11 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             if unique_slug != problem_spec.project_slug:
                 problem_spec = problem_spec.model_copy(update={"project_slug": unique_slug})
                 self.ctx.checkpoint.project_slug = unique_slug
+                updated_github_url = (
+                    f"https://github.com/{self.ctx.settings.github_owner}/{unique_slug}"
+                    if self.ctx.settings.github_owner
+                    else None
+                )
                 self._render_repository_blueprint(
                     workspace_dir=ws,
                     problem_spec=problem_spec,
@@ -1062,7 +1283,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                     validation_card=validation_card,
                     editorial=editorial,
                     target_platform=target_platform,
-                    github_url=None,
+                    github_url=updated_github_url,
                     app_url=None,
                 )
 
@@ -1357,13 +1578,26 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         target_platform: Literal["hf_spaces", "vercel"],
         raw_columns_and_features: list[str] | None = None,
         revision_instruction: str | None = None,
+        workspace_dir: Path | None = None,
     ) -> EditorialCraftOutput:
+        target_column = ""
+        if workspace_dir is not None:
+            metrics_path = workspace_dir / "models" / "modeling_metrics.json"
+            if metrics_path.is_file():
+                try:
+                    target_column = str(
+                        json.loads(metrics_path.read_text(encoding="utf-8")).get("target_column")
+                        or ""
+                    )
+                except Exception:
+                    target_column = ""
         context = {
             "project_slug": problem_spec.project_slug,
             "title": problem_spec.title,
             "executive_question": problem_spec.executive_question,
             "community_value_proposition": problem_spec.community_value_proposition,
             "ds_task_family": problem_spec.ds_task_family.value,
+            "target_column": target_column,
             "target_platform": target_platform,
             "raw_columns_and_features": raw_columns_and_features or [],
             "row_count_clean": eda_report.row_count_clean,
@@ -1471,6 +1705,47 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             '"src", "app", "tests"' if target_platform == "hf_spaces" else '"src", "tests"'
         )
 
+        best_comp = next(
+            (c for c in modeling_result.comparisons if c.model_name == modeling_result.best_model_name),
+            None,
+        )
+        best_r2_raw = (best_comp.secondary_metrics or {}).get("R2") if best_comp else None
+        best_model_r2 = (
+            round(float(best_r2_raw), 4)
+            if isinstance(best_r2_raw, (int, float)) and math.isfinite(float(best_r2_raw))
+            else None
+        )
+        best_model_r2_display = (
+            f"{best_model_r2:.2f}".replace(".", ",") if best_model_r2 is not None else None
+        )
+
+        target_column = ""
+        if workspace_dir is not None:
+            metrics_path = workspace_dir / "models" / "modeling_metrics.json"
+            if metrics_path.is_file():
+                try:
+                    target_column = str(
+                        json.loads(metrics_path.read_text(encoding="utf-8")).get("target_column")
+                        or ""
+                    )
+                except Exception:
+                    target_column = ""
+        target_label = (
+            editorial.column_labels.get(target_column)
+            or (_humanize_column_fallback(target_column) if target_column else "")
+        )
+        raw_total_rows = sum(int(vf.row_count or 0) for vf in data_manifest.verified_files)
+        sources_aggregated_note = (
+            f"Las {raw_total_rows:,} filas crudas descargadas se agregaron y alinearon temporalmente en "
+            f"{eda_report.row_count_clean:,} observaciones analíticas consolidadas."
+            .replace(",", ".")
+            if raw_total_rows > max(eda_report.row_count_clean, 1) * 1.5
+            else None
+        )
+        show_citizen_impact = not _texts_substantially_duplicate(
+            editorial.headline_finding, validation_card.citizen_impact_translation
+        )
+
         return {
             "project_slug": problem_spec.project_slug,
             "title": problem_spec.title,
@@ -1479,20 +1754,27 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             "executive_question": problem_spec.executive_question,
             "community_value_proposition": problem_spec.community_value_proposition,
             "headline_finding": editorial.headline_finding,
+            "show_citizen_impact": show_citizen_impact,
             "ds_task_family": problem_spec.ds_task_family.value,
             "split_strategy": modeling_result.split_strategy,
             "split_strategy_label": SPLIT_STRATEGY_LABELS.get(
                 modeling_result.split_strategy, modeling_result.split_strategy
             ),
             "column_labels": editorial.column_labels,
+            "target_column": target_column,
+            "target_label": target_label,
             "primary_metric_name": primary_metric_name,
             "higher_is_better": is_higher_better_metric(primary_metric_name),
             "baseline_metric_value": modeling_result.baseline_metric_value,
             "baseline_metric_display": _format_compact_kpi_es(modeling_result.baseline_metric_value),
             "best_model_name": modeling_result.best_model_name,
+            "best_model_display_name": _humanize_model_name(modeling_result.best_model_name),
             "best_model_metric_value": modeling_result.best_model_metric_value,
             "best_model_metric_display": _format_compact_kpi_es(modeling_result.best_model_metric_value),
+            "best_model_r2": best_model_r2,
+            "best_model_r2_display": best_model_r2_display,
             "beats_baseline": modeling_result.beats_baseline,
+            "sources_aggregated_note": sources_aggregated_note,
             "reproducibility_verified": modeling_result.reproducibility_verified,
             "comparisons": comparisons_view,
             "decision": validation_card.decision.value,
@@ -1670,14 +1952,30 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                 encoding="utf-8",
             )
             ranking_keys = list((bundle.get("precomputed_rankings") or {}).keys())
+            target_col_bundle = str((bundle.get("metadata") or {}).get("target_column") or "")
+            numeric_bundle_cols = [
+                c
+                for c in (bundle.get("columns") or [])
+                if c.strip().lower() not in {"year", "anio", "año"}
+                and any(isinstance(r.get(c), (int, float)) for r in (bundle.get("records") or [])[:50])
+            ]
+            default_metric = (
+                target_col_bundle
+                if target_col_bundle and target_col_bundle in numeric_bundle_cols
+                else (ranking_keys[0] if ranking_keys else (numeric_bundle_cols[0] if numeric_bundle_cols else ""))
+            )
             app_spec = {
                 "ds_task_family": problem_spec.ds_task_family.value,
                 "primary_view": (
-                    "predicted_vs_observed"
-                    if bundle.get("predictions")
-                    else ("time_series" if eda_report.temporal_coverage else "ranking")
+                    "time_series"
+                    if eda_report.temporal_coverage and not bundle.get("category_column")
+                    else (
+                        "predicted_vs_observed"
+                        if bundle.get("predictions")
+                        else ("time_series" if eda_report.temporal_coverage else "ranking")
+                    )
                 ),
-                "default_metric": ranking_keys[0] if ranking_keys else "",
+                "default_metric": default_metric,
                 "highlighted_entity": "Chile" if "Chile" in (bundle.get("categories") or []) else "",
             }
             (app_dir / "data" / "app_spec.json").write_text(

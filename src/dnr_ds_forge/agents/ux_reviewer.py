@@ -38,6 +38,25 @@ logger = logging.getLogger(__name__)
 RAW_SNAKE_ID_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+){1,}\b")
 # Also catches 2-segment coded metrics like ic_elc or eg_elc when mixed with technical prefixes
 TECHNICAL_PREFIX_ID_RE = re.compile(r"\b(?:ic|eg|sp|ny|sh|se|sl|ag|en|er|fp|gc|ne|nv|tx)_[a-z0-9_]+\b")
+# Catches unhumanized internal model identifiers (e.g. OLS_Statistical_Inference, Ridge_Econometric_L2, NullMeanBenchmark)
+RAW_MODEL_ID_RE = re.compile(
+    r"\b(?:"
+    r"(?:OLS|Ridge|Lasso|ElasticNet|LightGBM|LGBM|XGB|CatBoost|RandomForest|GradientBoosting|HistGradientBoosting|Linear|Logistic|Dummy|Null)[A-Za-z0-9]*_[A-Za-z0-9_]+"
+    r"|NullMeanBenchmark|NaivePersistenceBenchmark|DummyMeanBaseline|DummyRegressor|DummyClassifier"
+    r")\b"
+)
+_DATE_LABEL_RE = re.compile(
+    r"^(?:\d+\.\s*)?(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}[-\s]?Q[1-4])$",
+    re.IGNORECASE,
+)
+_NON_CATEGORY_COLS = frozenset(
+    {
+        "fecha", "date", "datetime", "timestamp", "periodo", "period",
+        "year", "anio", "ano", "año", "month", "mes", "quarter", "trimestre",
+        "semana", "week", "dia", "day", "id", "row_id", "uuid",
+        "url", "fuente_url", "source_url", "sha256", "hash",
+    }
+)
 
 CHROME_CANDIDATE_PATHS: tuple[str, ...] = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -117,9 +136,11 @@ DOM_AUDIT_JS = """
     }
   }
 
-  // 3. Collect visible UI labels (headers, chart labels, table headers, dropdown options)
+  // 3. Collect visible UI labels (headers, chart labels, table headers, KPI subtitles, model names, dropdown options)
   const uiLabels = [];
-  for (const el of document.querySelectorAll('h1, h2, h3, th, .bar-label, .bar-row span, option, .kpi-label')) {
+  for (const el of document.querySelectorAll('h1, h2, h3, th, .bar-label, .bar-row span, option, .kpi-label, .kpi-sub, #comparisons-table td:first-child')) {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
     const txt = (el.innerText || el.textContent || '').trim();
     if (txt) uiLabels.push(txt.slice(0, 120));
   }
@@ -154,13 +175,35 @@ DOM_AUDIT_JS = """
     emptySections.push('#features-chart');
   }
 
-  // 6. Inspect rendered category dropdown options for coverage parity
+  // 6. Inspect rendered category dropdown options for coverage parity (only when visible)
   const catSelect = document.querySelector('#category-filter');
-  const categoryOptions = catSelect
+  const catSelectVisible = Boolean(
+    catSelect &&
+    window.getComputedStyle(catSelect).display !== 'none' &&
+    window.getComputedStyle(catSelect).visibility !== 'hidden'
+  );
+  const categoryOptions = catSelectVisible
     ? Array.from(catSelect.querySelectorAll('option'))
         .map((o) => (o.value || '').trim())
         .filter((v) => v.length > 0)
     : [];
+
+  // 7. Inspect visible ranking items (catch nonsensical date rankings or uniform '1 obs.' pills)
+  const rankingSec = document.querySelector('#ranking');
+  const rankingVisible = Boolean(
+    rankingSec &&
+    window.getComputedStyle(rankingSec).display !== 'none' &&
+    window.getComputedStyle(rankingSec).visibility !== 'hidden'
+  );
+  const rankingLabels = rankingVisible
+    ? Array.from(document.querySelectorAll('#ranking-chart .bar-label')).map((el) => (el.innerText || '').trim())
+    : [];
+  const rankingPills = rankingVisible
+    ? Array.from(document.querySelectorAll('#ranking-chart .dir-pill')).map((el) => (el.innerText || '').trim())
+    : [];
+
+  // 8. Count rendered negative feature bars to verify signed coefficients are never flipped positive
+  const renderedNegFeatureCount = document.querySelectorAll('#features-chart .bar-fill.neg').length;
 
   return {
     viewportWidth: vw,
@@ -172,8 +215,12 @@ DOM_AUDIT_JS = """
     uiLabels,
     brokenLiterals: [...new Set(brokenLiterals)],
     emptySections,
-    hasCategoryFilter: Boolean(catSelect),
+    hasCategoryFilter: catSelectVisible,
     categoryOptions,
+    rankingVisible,
+    rankingLabels,
+    rankingPills,
+    renderedNegFeatureCount,
   };
 }
 """
@@ -301,16 +348,34 @@ def _serve_local_app(
 
 
 def extract_raw_identifier_leaks(labels: list[str]) -> list[str]:
-    """Identify raw snake_case machine column identifiers exposed in visible UI labels."""
+    """Identify raw snake_case column/model identifiers exposed in visible UI labels."""
     leaks: list[str] = []
     seen: set[str] = set()
     for text in labels:
-        for pattern in (RAW_SNAKE_ID_RE, TECHNICAL_PREFIX_ID_RE):
+        for pattern in (RAW_SNAKE_ID_RE, TECHNICAL_PREFIX_ID_RE, RAW_MODEL_ID_RE):
             for match in pattern.findall(text):
                 if match not in seen:
                     seen.add(match)
                     leaks.append(match)
     return leaks
+
+
+def load_expected_negative_feature_count(workspace_dir: Path) -> int:
+    """Count top features with negative `standardized_beta` in `app/data/bundle.json`."""
+    bundle_json = workspace_dir.resolve() / "app" / "data" / "bundle.json"
+    if not bundle_json.is_file():
+        return 0
+    try:
+        bundle = json.loads(bundle_json.read_text(encoding="utf-8"))
+        feats = (bundle.get("top_features") or [])[:10]
+        return sum(
+            1
+            for item in feats
+            if isinstance(item.get("standardized_beta"), (int, float))
+            and float(item["standardized_beta"]) < 0
+        )
+    except Exception:
+        return 0
 
 
 def load_expected_categories(workspace_dir: Path) -> set[str]:
@@ -320,13 +385,19 @@ def load_expected_categories(workspace_dir: Path) -> set[str]:
     if not clean_csv.is_file():
         return set()
 
-    preferred_col = ""
+    preferred_col: str | None = None
     bundle_json = ws / "app" / "data" / "bundle.json"
     if bundle_json.is_file():
         try:
-            preferred_col = str(json.loads(bundle_json.read_text(encoding="utf-8")).get("category_column") or "")
+            bundle_obj = json.loads(bundle_json.read_text(encoding="utf-8"))
+            if "category_column" in bundle_obj:
+                preferred_col = str(bundle_obj.get("category_column") or "")
         except Exception:
-            preferred_col = ""
+            preferred_col = None
+
+    # Bundle explicitly determined this dataset has no categorical dimension (e.g. pure time series)
+    if preferred_col == "":
+        return set()
 
     with clean_csv.open("r", encoding="utf-8", errors="replace") as fh:
         reader = csv.DictReader(fh)
@@ -336,9 +407,12 @@ def load_expected_categories(workspace_dir: Path) -> set[str]:
     if not rows or not cols:
         return set()
 
-    cat_col = preferred_col if preferred_col in cols else ""
+    cat_col = preferred_col if (preferred_col and preferred_col in cols) else ""
     if not cat_col:
         for col in cols:
+            low = col.strip().lower()
+            if low in _NON_CATEGORY_COLS or low.endswith(("_date", "_fecha", "_id", "_url")):
+                continue
             sample = [r.get(col) for r in rows[:200] if r.get(col)]
             if sample:
                 all_non_numeric = True
@@ -350,6 +424,9 @@ def load_expected_categories(workspace_dir: Path) -> set[str]:
                     except ValueError:
                         continue
                 if all_non_numeric:
+                    date_hits = sum(1 for v in sample if _DATE_LABEL_RE.match(str(v).strip()))
+                    if date_hits / len(sample) >= 0.6:
+                        continue
                     cat_col = col
                     break
     if not cat_col:
@@ -363,6 +440,7 @@ def audit_url_with_browser(
     screenshots_dir: Path | None = None,
     wait_after_load_ms: int = 900,
     expected_categories: set[str] | None = None,
+    expected_negative_feature_count: int = 0,
 ) -> BrowserUXAuditResult:
     """Run deterministic Desktop (1440x900) and Mobile (390x844) browser UX audit."""
     from playwright.sync_api import sync_playwright
@@ -429,19 +507,26 @@ def audit_url_with_browser(
                             search.fill("")
                             page.wait_for_timeout(150)
                         cat_sel = page.locator("#category-filter")
-                        if cat_sel.count() > 0:
+                        if cat_sel.count() > 0 and cat_sel.is_visible():
                             opts = cat_sel.locator("option").count()
                             if opts > 1:
                                 cat_sel.select_option(index=1)
                                 page.wait_for_timeout(150)
                                 cat_sel.select_option(index=0)
                         rank_sel = page.locator("#ranking-metric-select")
-                        if rank_sel.count() > 0:
+                        if rank_sel.count() > 0 and rank_sel.is_visible():
                             opts = rank_sel.locator("option").count()
                             if opts > 1:
                                 rank_sel.select_option(index=1)
                                 page.wait_for_timeout(150)
                                 rank_sel.select_option(index=0)
+                        temp_sel = page.locator("#temporal-metric-select")
+                        if temp_sel.count() > 0 and temp_sel.is_visible():
+                            opts = temp_sel.locator("option").count()
+                            if opts > 1:
+                                temp_sel.select_option(index=1)
+                                page.wait_for_timeout(150)
+                                temp_sel.select_option(index=0)
                     except Exception as exc:
                         result.interaction_checks_passed = False
                         result.findings.append(
@@ -569,6 +654,54 @@ def audit_url_with_browser(
                 raw_leaks = extract_raw_identifier_leaks(metrics.get("uiLabels", []))
                 for leak in raw_leaks:
                     all_raw_leaks.add(leak)
+
+                if vp_name == "desktop" and metrics.get("rankingVisible"):
+                    r_labels = [str(x).strip() for x in (metrics.get("rankingLabels") or []) if str(x).strip()]
+                    r_pills = [str(x).strip().lower() for x in (metrics.get("rankingPills") or []) if str(x).strip()]
+                    if r_labels and sum(1 for lbl in r_labels if _DATE_LABEL_RE.match(lbl)) / len(r_labels) >= 0.6:
+                        result.findings.append(
+                            UXFinding(
+                                code="DATE_RANKING_NONSENSE",
+                                severity="critical",
+                                viewport="both",
+                                location="#ranking",
+                                message=(
+                                    "Ranking section displays date strings as entity categories "
+                                    f"(e.g. {', '.join(r_labels[:3])}); hide #ranking for pure time series."
+                                ),
+                            )
+                        )
+                    elif r_pills and all(p == "1 obs." for p in r_pills):
+                        result.findings.append(
+                            UXFinding(
+                                code="REDUNDANT_SINGLE_OBS_RANKING",
+                                severity="warning",
+                                viewport="both",
+                                location="#ranking",
+                                message=(
+                                    "All ranking bars display a noisy '1 obs.' pill; omit observation-count "
+                                    "badges when every entity has count=1."
+                                ),
+                            )
+                        )
+
+                if (
+                    vp_name == "desktop"
+                    and expected_negative_feature_count > 0
+                    and int(metrics.get("renderedNegFeatureCount") or 0) == 0
+                ):
+                    result.findings.append(
+                        UXFinding(
+                            code="FEATURE_SIGN_MISMATCH",
+                            severity="critical",
+                            viewport="both",
+                            location="#features-chart",
+                            message=(
+                                f"Bundle contains {expected_negative_feature_count} feature(s) with negative "
+                                "`standardized_beta`, but #features-chart rendered 0 negative bars (sign bug)."
+                            ),
+                        )
+                    )
 
                 if vp_name == "desktop" and metrics.get("hasCategoryFilter"):
                     rendered_cats = {str(v) for v in metrics.get("categoryOptions", []) if v}
@@ -702,6 +835,9 @@ class UXVisualReviewerAgent(BaseAgent):
         screenshots_dir = self.ctx.artifacts_dir / "ux_screenshots"
 
         expected_cats = load_expected_categories(workspace_dir) if workspace_dir is not None else None
+        expected_neg_feats = (
+            load_expected_negative_feature_count(workspace_dir) if workspace_dir is not None else 0
+        )
         if browser_audit_override is not None:
             browser_audit = browser_audit_override
         elif live_url:
@@ -709,6 +845,7 @@ class UXVisualReviewerAgent(BaseAgent):
                 live_url,
                 screenshots_dir=screenshots_dir,
                 expected_categories=expected_cats or None,
+                expected_negative_feature_count=expected_neg_feats,
             )
         elif workspace_dir is not None:
             with _serve_local_app(
@@ -718,6 +855,7 @@ class UXVisualReviewerAgent(BaseAgent):
                     local_url,
                     screenshots_dir=screenshots_dir,
                     expected_categories=expected_cats or None,
+                    expected_negative_feature_count=expected_neg_feats,
                 )
         else:
             raise ValueError("UXVisualReviewerAgent requires either `workspace_dir` or `live_url`.")

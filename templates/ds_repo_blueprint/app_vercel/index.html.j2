@@ -200,6 +200,47 @@
       color: #6ee7b7;
       margin-top: 0.25rem;
     }
+    .kpi-sub.warn {
+      color: #fda4af;
+    }
+    .pval-pill {
+      font-size: 0.72rem;
+      font-family: var(--font-mono);
+      padding: 0.1rem 0.45rem;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.14);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .pval-pill.sig {
+      background: var(--info-soft);
+      color: #7dd3fc;
+    }
+    .chart-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1.25rem;
+      margin-top: 0.75rem;
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+    }
+    .chart-stats strong {
+      color: var(--text);
+      font-family: var(--font-mono);
+    }
+    .neg-val {
+      color: #fda4af;
+      font-weight: 600;
+    }
+    .source-note {
+      margin: 0 0 0.85rem;
+      padding: 0.65rem 0.9rem;
+      background: var(--info-soft);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 0.55rem;
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+    }
     .section-head {
       display: flex;
       justify-content: space-between;
@@ -481,7 +522,8 @@
         <a href="#resumen">Resumen</a>
         <a href="#modelo">Modelo</a>
         <a href="#factores">Factores</a>
-        <a href="#ranking">Ranking</a>
+        <a href="#serie-temporal" id="nav-temporal" style="display:none;">Serie</a>
+        <a href="#ranking" id="nav-ranking">Ranking</a>
         <a href="#explorador">Datos</a>
         <a href="#fuentes">Fuentes</a>
         {% if github_url -%}
@@ -514,12 +556,12 @@
       <div class="card kpi-card">
         <div class="kpi-label">Baseline Honesto ({{ primary_metric_name }})</div>
         <div class="kpi-value" id="kpi-baseline" title="{{ baseline_metric_value }}">{{ baseline_metric_display or ("%.4f"|format(baseline_metric_value)).replace(".", ",") }}</div>
-        <div class="kpi-sub">Referencia sin complejidad adicional</div>
+        <div class="kpi-sub">{% if target_label %}Objetivo: {{ target_label }}{% else %}Referencia sin complejidad adicional{% endif %}</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Mejor Enfoque ({{ primary_metric_name }})</div>
         <div class="kpi-value" id="kpi-best" title="{{ best_model_metric_value }}">{{ best_model_metric_display or ("%.4f"|format(best_model_metric_value)).replace(".", ",") }}</div>
-        <div class="kpi-sub" id="kpi-best-name">{{ best_model_name }}</div>
+        <div class="kpi-sub{% if best_model_r2 is not none and best_model_r2 < 0 %} warn{% endif %}" id="kpi-best-name">{{ best_model_display_name or best_model_name }}{% if best_model_r2_display %} · R² = {{ best_model_r2_display }}{% endif %}</div>
       </div>
       <div class="card kpi-card">
         <div class="kpi-label">Fuentes con Hash SHA-256</div>
@@ -536,7 +578,9 @@
         </div>
       </div>
       <p id="headline-finding">{{ headline_finding }}</p>
+      {% if show_citizen_impact is not defined or show_citizen_impact -%}
       <p id="citizen-impact" style="color: var(--text-secondary); margin-bottom: 0;">{{ citizen_impact_translation }}</p>
+      {% endif %}
     </section>
 
     <section class="card" id="modelo">
@@ -554,6 +598,7 @@
               <th>Rol</th>
               <th>Métrica Primaria</th>
               <th class="num">Valor</th>
+              <th>Métricas Secundarias</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -565,9 +610,9 @@
       <div class="section-head">
         <div>
           <h2>Principales Variables y Factores Explicativos</h2>
-          <p class="section-desc">Magnitud relativa y dirección del efecto sobre el indicador objetivo (pasa el cursor para ver el identificador técnico).</p>
+          <p class="section-desc">Magnitud, dirección del efecto y significancia estadística cuando aplica (pasa el cursor para ver el identificador técnico).</p>
         </div>
-        <div class="legend" aria-label="Leyenda de dirección del efecto">
+        <div class="legend" id="features-legend" aria-label="Leyenda de dirección del efecto">
           <span class="legend-item"><span class="swatch pos"></span>Efecto positivo (+)</span>
           <span class="legend-item"><span class="swatch neg"></span>Efecto negativo (−)</span>
         </div>
@@ -581,8 +626,21 @@
           <h2 id="polymorphic-title">Diagnóstico Específico de la Familia Analítica</h2>
           <p class="section-desc" id="polymorphic-desc"></p>
         </div>
+        <div class="legend" id="polymorphic-legend" aria-label="Leyenda del gráfico"></div>
       </div>
       <div id="polymorphic-chart"></div>
+    </section>
+
+    <section class="card" id="serie-temporal" style="display:none;">
+      <div class="section-head">
+        <div>
+          <h2 id="temporal-title">Evolución Temporal de Indicadores</h2>
+          <p class="section-desc" id="temporal-desc">Serie histórica verificada a partir de los datos abiertos consolidados.</p>
+        </div>
+        <select id="temporal-metric-select" aria-label="Indicador de serie temporal" style="background: var(--surface-alt); color: var(--text); border: 1px solid var(--border-strong); border-radius: 0.5rem; padding: 0.45rem 0.75rem; font-size: 0.88rem;"></select>
+      </div>
+      <div id="temporal-chart"></div>
+      <div id="temporal-summary" class="chart-stats"></div>
     </section>
 
     <section class="card" id="ranking">
@@ -600,11 +658,11 @@
       <div class="section-head">
         <div>
           <h2>Explorador Interactivo de Datos Abiertos</h2>
-          <p class="section-desc">Filtra por entidad o texto libre y descarga tu selección en formato CSV.</p>
+          <p class="section-desc">Filtra por texto libre o dimensión disponible y descarga tu selección en formato CSV.</p>
         </div>
       </div>
       <div class="controls">
-        <input type="search" id="search-input" aria-label="Buscar registros" placeholder="Buscar por país, entidad, código o valor..." />
+        <input type="search" id="search-input" aria-label="Buscar registros" placeholder="Buscar por período, indicador o valor..." />
         <select id="category-filter" aria-label="Filtrar por categoría">
           <option value="">Todas las categorías</option>
         </select>
@@ -627,12 +685,15 @@
         </div>
       </div>
       <ul id="limitations-list" class="limits-list"></ul>
+      {% if sources_aggregated_note -%}
+      <p class="source-note" id="sources-aggregation-note">{{ sources_aggregated_note }}</p>
+      {% endif %}
       <div class="table-wrap">
         <table id="sources-table">
           <thead>
             <tr>
               <th>Fuente Oficial</th>
-              <th class="num">Filas</th>
+              <th class="num">Filas Crudas</th>
               <th>Licencia</th>
               <th>SHA-256 (prefijo)</th>
             </tr>

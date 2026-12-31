@@ -6,6 +6,35 @@
 const BUNDLE_URL = "./data/bundle.json";
 const NUMBER_FMT = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 2 });
 const INT_FMT = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 });
+const DATE_LIKE_RE = /^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[T\s]\d{2}:\d{2}.*)?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}[-\s]?Q[1-4])$/i;
+const TIME_COL_RE = /^(year|anio|ano|año|fecha|date|periodo|period|month|mes|timestamp)$/i;
+
+const MODEL_NAME_MAP = {
+  NullMeanBenchmark: "Baseline: Media Histórica",
+  NaivePersistenceBenchmark: "Baseline: Persistencia (Último Valor)",
+  PersistenceBaseline: "Baseline: Persistencia (Último Valor)",
+  DummyRegressor: "Baseline Nulo (Media)",
+  DummyClassifier: "Baseline Nulo (Clase Mayoritaria)",
+  OLS_Statistical_Inference: "Inferencia Estadística (OLS)",
+  Ridge_Econometric_L2: "Regresión Ridge (L2)",
+  LinearRegression: "Regresión Lineal",
+  Ridge: "Regresión Ridge",
+  Lasso: "Regresión Lasso",
+  ElasticNet: "Regresión ElasticNet",
+  LogisticRegression: "Regresión Logística",
+  RandomForestRegressor: "Random Forest",
+  RandomForestClassifier: "Random Forest",
+  GradientBoostingRegressor: "Gradient Boosting",
+  GradientBoostingClassifier: "Gradient Boosting",
+  HistGradientBoostingRegressor: "HistGradientBoosting",
+  HistGradientBoostingClassifier: "HistGradientBoosting",
+  ExtraTreesRegressor: "Extra Trees",
+  ExtraTreesClassifier: "Extra Trees",
+  LGBMRegressor: "LightGBM",
+  LGBMClassifier: "LightGBM",
+  XGBRegressor: "XGBoost",
+  XGBClassifier: "XGBoost",
+};
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -27,9 +56,30 @@ function humanizeColumn(col, labelMap) {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+function humanizeModelName(row) {
+  if (row && row.model_display_name) {
+    return String(row.model_display_name);
+  }
+  const raw = String((row && row.model_name) || row || "").trim();
+  if (!raw) return "Modelo";
+  if (MODEL_NAME_MAP[raw]) return MODEL_NAME_MAP[raw];
+  return raw
+    .replace(/[_-]+/g, " ")
+    .replace(/(?<=[a-z])(?=[A-Z])/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function isYearColumn(col) {
   const low = String(col || "").toLowerCase();
   return low === "year" || low === "anio" || low === "año";
+}
+
+function isDateLikeSeries(values) {
+  const nonEmpty = (values || []).map((v) => String(v ?? "").trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  const hits = nonEmpty.filter((v) => DATE_LIKE_RE.test(v)).length;
+  return hits / nonEmpty.length >= 0.6;
 }
 
 function formatCellValue(col, val) {
@@ -69,6 +119,15 @@ function formatNumber(val, digits = 2) {
   }).format(val);
 }
 
+function formatAxisTick(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "";
+  const absVal = Math.abs(val);
+  if (absVal >= 1e6) return `${(val / 1e6).toFixed(1).replace(".", ",")}M`;
+  if (absVal >= 1000) return INT_FMT.format(Math.round(val));
+  if (absVal >= 10) return NUMBER_FMT.format(Math.round(val * 10) / 10);
+  return NUMBER_FMT.format(val);
+}
+
 function labelCells(tableSelector) {
   const table = document.querySelector(tableSelector);
   if (!table) return;
@@ -80,6 +139,24 @@ function labelCells(tableSelector) {
   });
 }
 
+function formatSecondaryMetrics(row) {
+  const sec = row.secondary_metrics || {};
+  const primary = String(row.primary_metric_name || "").toUpperCase();
+  const entries = Object.entries(sec).filter(
+    ([k, v]) => typeof v === "number" && Number.isFinite(v) && k.toUpperCase() !== primary
+  );
+  if (entries.length === 0) return '<span class="muted-cell">—</span>';
+  return entries
+    .map(([k, v]) => {
+      const label = k.toUpperCase() === "R2" ? "R²" : escapeHtml(k);
+      const formatted = formatNumber(v, k.toUpperCase() === "R2" ? 2 : 2);
+      const isBadR2 = k.toUpperCase() === "R2" && v < 0;
+      const valHtml = isBadR2 ? `<span class="neg-val">${formatted}</span>` : formatted;
+      return `<span class="mono">${label}: ${valHtml}</span>`;
+    })
+    .join(" · ");
+}
+
 function renderComparisons(comparisons) {
   const tbody = document.querySelector("#comparisons-table tbody");
   if (!tbody) return;
@@ -87,12 +164,14 @@ function renderComparisons(comparisons) {
     .map((row) => {
       const roleCls = row.is_baseline ? "baseline" : "candidate";
       const roleLabel = row.is_baseline ? "Baseline Honesto" : "Candidato Evaluado";
+      const displayName = humanizeModelName(row);
       return `
         <tr>
-          <td><strong>${escapeHtml(row.model_name)}</strong></td>
+          <td title="Identificador técnico: ${escapeHtml(row.model_name)}"><strong>${escapeHtml(displayName)}</strong></td>
           <td><span class="role-badge ${roleCls}">${roleLabel}</span></td>
           <td class="mono">${escapeHtml(row.primary_metric_name)}</td>
-          <td class="num">${formatNumber(Number(row.primary_metric_value), 4)}</td>
+          <td class="num">${formatNumber(Number(row.primary_metric_value), 2)}</td>
+          <td>${formatSecondaryMetrics(row)}</td>
         </tr>`;
     })
     .join("");
@@ -101,6 +180,7 @@ function renderComparisons(comparisons) {
 
 function renderFeatures(features, labelMap) {
   const container = document.getElementById("features-chart");
+  const legendEl = document.getElementById("features-legend");
   if (!container) return;
   if (!features || features.length === 0) {
     container.innerHTML = '<p class="section-desc">Sin factores adicionales exportados.</p>';
@@ -110,11 +190,18 @@ function renderFeatures(features, labelMap) {
   const parsed = features
     .map((item) => {
       const rawName = String(item.feature || item.name || "variable");
-      const val = Number(item.importance ?? 0);
+      const hasSignedBeta =
+        typeof item.standardized_beta === "number" && Number.isFinite(item.standardized_beta);
+      const val = hasSignedBeta ? Number(item.standardized_beta) : Number(item.importance ?? 0);
+      const pVal =
+        typeof item.p_value === "number" && Number.isFinite(item.p_value) ? Number(item.p_value) : null;
       return {
         rawName,
         label: humanizeColumn(rawName, labelMap),
         value: Number.isFinite(val) ? val : 0,
+        hasSignedBeta,
+        pValue: pVal,
+        method: String(item.method || ""),
       };
     })
     .slice(0, 10);
@@ -122,21 +209,37 @@ function renderFeatures(features, labelMap) {
   const maxAbs = Math.max(...parsed.map((p) => Math.abs(p.value)), 1e-9);
   // Unsigned importances (SHAP/permutation) must not be labelled as positive/negative effects
   const isSigned =
-    parsed.some((p) => p.value < 0) || features.some((f) => String(f.method || "").includes("coef"));
+    parsed.some((p) => p.hasSignedBeta || p.value < 0) ||
+    parsed.some((p) => p.method.includes("coef"));
+
+  if (legendEl && !isSigned) {
+    legendEl.innerHTML = '<span class="legend-item"><span class="swatch pos"></span>Importancia relativa</span>';
+  }
 
   container.innerHTML = parsed
     .map((item) => {
-      const isNegative = item.value < 0;
+      const isNegative = isSigned && item.value < 0;
       const cls = isNegative ? "neg" : "pos";
-      const dirText = !isSigned ? "Importancia relativa" : isNegative ? "− Efecto negativo" : "+ Efecto positivo";
+      const dirText = !isSigned
+        ? "Importancia relativa"
+        : isNegative
+          ? "− Efecto negativo"
+          : "+ Efecto positivo";
       const signPrefix = isSigned && item.value > 0 ? "+" : "";
       const pct = Math.max(6, Math.round((Math.abs(item.value) / maxAbs) * 100));
+      let pBadge = "";
+      if (item.pValue !== null) {
+        const sig = item.pValue < 0.05;
+        const pStr = item.pValue < 0.001 ? "p < 0,001" : `p = ${formatNumber(item.pValue, 3)}`;
+        pBadge = `<span class="pval-pill${sig ? " sig" : ""}" title="${sig ? "Estadísticamente significativo (p < 0,05)" : "No significativo al 5% (p ≥ 0,05)"}">${pStr}${sig ? "" : " (no sig.)"}</span>`;
+      }
       return `
         <div class="bar-item" title="Identificador técnico: ${escapeHtml(item.rawName)}">
           <div class="bar-header">
             <div class="bar-label-wrap">
               <span class="bar-label">${escapeHtml(item.label)}</span>
               <span class="dir-pill ${cls}">${dirText}</span>
+              ${pBadge}
             </div>
             <span class="bar-value">${signPrefix}${formatNumber(item.value, 4)}</span>
           </div>
@@ -148,107 +251,254 @@ function renderFeatures(features, labelMap) {
     .join("");
 }
 
-function renderPolymorphicInsight(bundle, labelMap, appSpec) {
+function renderPolymorphicInsight(bundle, labelMap) {
   const section = document.getElementById("vista-especifica");
   const titleEl = document.getElementById("polymorphic-title");
   const descEl = document.getElementById("polymorphic-desc");
+  const legendEl = document.getElementById("polymorphic-legend");
   const chartEl = document.getElementById("polymorphic-chart");
   if (!section || !chartEl) return;
 
   const preds = Array.isArray(bundle.predictions) ? bundle.predictions : [];
-  if (preds.length >= 2) {
-    const keys = Object.keys(preds[0] || {});
-    const obsKey = keys.find((k) => /^(actual|y_true|observed|real|target)$/i.test(k));
-    const predKey = keys.find((k) => /^(predicted|y_pred|pred|forecast|prediction)$/i.test(k));
-    if (obsKey && predKey) {
-      const pts = preds
-        .map((r) => ({ x: Number(r[obsKey]), y: Number(r[predKey]) }))
-        .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
-        .slice(0, 250);
-      if (pts.length >= 2) {
-        const minV = Math.min(...pts.map((p) => Math.min(p.x, p.y)));
-        const maxV = Math.max(...pts.map((p) => Math.max(p.x, p.y)));
-        const span = Math.max(maxV - minV, 1e-9);
-        const w = 640;
-        const h = 240;
-        const pad = 28;
-        const sx = (v) => pad + ((v - minV) / span) * (w - pad * 2);
-        const sy = (v) => h - pad - ((v - minV) / span) * (h - pad * 2);
-        const circles = pts
-          .map(
-            (p) =>
-              `<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="3.2" fill="#38bdf8" fill-opacity="0.72" />`
-          )
-          .join("");
-        section.style.display = "";
-        if (titleEl) titleEl.textContent = "Diagnóstico Predicho vs. Observado (Out-of-Sample)";
-        if (descEl) {
-          descEl.textContent = `Evaluación directa de ${INT_FMT.format(pts.length)} predicciones reales exportadas desde predictions.csv. La línea punteada marca ajuste perfecto (y = x).`;
-        }
-        chartEl.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;max-height:260px;background:var(--surface-alt);border:1px solid var(--border);border-radius:0.6rem;">
-          <line x1="${sx(minV)}" y1="${sy(minV)}" x2="${sx(maxV)}" y2="${sy(maxV)}" stroke="#10b981" stroke-dasharray="5 5" stroke-width="1.5" />
-          ${circles}
-          <text x="${w / 2}" y="${h - 6}" text-anchor="middle" fill="#94a3b8" font-size="11">Observado (${escapeHtml(humanizeColumn(obsKey, labelMap))})</text>
-        </svg>`;
-        return;
-      }
-    }
-  }
+  if (preds.length < 2) return;
 
-  // Fallback polymorphic view: temporal trend SVG line chart if time column exists
-  const records = bundle.records || [];
-  const cols = bundle.columns || [];
-  const timeCol = cols.find((c) => /^(year|anio|año|fecha|date)$/i.test(c));
-  const metricCol =
-    (appSpec && appSpec.default_metric && cols.includes(appSpec.default_metric) && appSpec.default_metric) ||
-    cols.find((c) => !isYearColumn(c) && c !== timeCol && records.some((r) => typeof r[c] === "number"));
-  if (!timeCol || !metricCol) return;
+  const keys = Object.keys(preds[0] || {});
+  const obsKey = keys.find((k) => /^(actual|y_true|observed|real|target)$/i.test(k));
+  const predKey = keys.find((k) => /^(predicted|y_pred|pred|forecast|prediction)$/i.test(k));
+  const oofKey = keys.find((k) => /^is_out_of_fold$/i.test(k));
+  if (!obsKey || !predKey) return;
 
-  const byT = new Map();
-  for (const r of records) {
-    const t = r[timeCol];
-    const v = r[metricCol];
-    if (t === null || t === undefined || typeof v !== "number" || !Number.isFinite(v)) continue;
-    const key = String(t);
-    const acc = byT.get(key) || { sum: 0, count: 0 };
-    acc.sum += v;
-    acc.count += 1;
-    byT.set(key, acc);
-  }
-  const series = [...byT.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0], "es", { numeric: true }))
-    .map(([t, acc]) => ({ t, avg: acc.sum / acc.count }));
-  if (series.length < 3) return;
-
-  const minY = Math.min(...series.map((p) => p.avg));
-  const maxY = Math.max(...series.map((p) => p.avg));
-  const spanY = Math.max(maxY - minY, 1e-9);
-  const w = 640;
-  const h = 210;
-  const pad = 28;
-  const pathD = series
-    .map((p, idx) => {
-      const x = pad + (idx / (series.length - 1)) * (w - pad * 2);
-      const y = h - pad - ((p.avg - minY) / spanY) * (h - pad * 2);
-      return `${idx === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+  const rawPts = preds
+    .map((r) => {
+      const oofRaw = oofKey ? r[oofKey] : null;
+      const isOof =
+        oofRaw === true || String(oofRaw ?? "").trim().toLowerCase() === "true";
+      return {
+        x: Number(r[obsKey]),
+        y: Number(r[predKey]),
+        isOof: oofKey ? isOof : true,
+      };
     })
-    .join(" ");
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+    .slice(0, 250);
+
+  if (rawPts.length < 2) return;
+
+  const oofPts = rawPts.filter((p) => p.isOof);
+  const inSamplePts = rawPts.filter((p) => !p.isOof);
+  const hasOofSplit = oofKey && oofPts.length >= 2 && inSamplePts.length >= 1;
+
+  const minV = Math.min(...rawPts.map((p) => Math.min(p.x, p.y)));
+  const maxV = Math.max(...rawPts.map((p) => Math.max(p.x, p.y)));
+  const span = Math.max(maxV - minV, 1e-9);
+  const midV = minV + span / 2;
+  const w = 680;
+  const h = 270;
+  const padL = 68;
+  const padR = 24;
+  const padT = 18;
+  const padB = 42;
+  const sx = (v) => padL + ((v - minV) / span) * (w - padL - padR);
+  const sy = (v) => h - padB - ((v - minV) / span) * (h - padT - padB);
+
+  const ticks = [minV, midV, maxV];
+  const gridY = ticks
+    .map(
+      (tv) => `
+      <line x1="${padL}" y1="${sy(tv).toFixed(1)}" x2="${w - padR}" y2="${sy(tv).toFixed(1)}" stroke="#24324d" stroke-width="1" />
+      <text x="${padL - 8}" y="${(sy(tv) + 4).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="10.5">${escapeHtml(formatAxisTick(tv))}</text>`
+    )
+    .join("");
+  const gridX = ticks
+    .map(
+      (tv) => `
+      <text x="${sx(tv).toFixed(1)}" y="${h - padB + 16}" text-anchor="middle" fill="#94a3b8" font-size="10.5">${escapeHtml(formatAxisTick(tv))}</text>`
+    )
+    .join("");
+
+  const circles = rawPts
+    .map((p) => {
+      const fill = p.isOof ? "#38bdf8" : "#94a3b8";
+      const opacity = p.isOof ? "0.82" : "0.45";
+      const tag = p.isOof ? "Out-of-fold" : "Ajuste interno";
+      return `<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="3.4" fill="${fill}" fill-opacity="${opacity}"><title>${tag} — Observado: ${formatNumber(p.x, 2)} | Predicho: ${formatNumber(p.y, 2)}</title></circle>`;
+    })
+    .join("");
+
+  const targetName =
+    (bundle.metadata && bundle.metadata.target_label) ||
+    (bundle.metadata && bundle.metadata.target_column && humanizeColumn(bundle.metadata.target_column, labelMap)) ||
+    "Valor observado";
+
   section.style.display = "";
-  if (titleEl) titleEl.textContent = `Evolución Temporal: ${humanizeColumn(metricCol, labelMap)}`;
+  if (titleEl) titleEl.textContent = "Diagnóstico Predicho vs. Observado";
   if (descEl) {
-    descEl.textContent = `Promedio observado a lo largo de ${series[0].t}–${series[series.length - 1].t} (${series.length} periodos).`;
+    descEl.textContent = hasOofSplit
+      ? `Comparación de ${INT_FMT.format(oofPts.length)} predicciones fuera de muestra (out-of-fold) y ${INT_FMT.format(inSamplePts.length)} puntos de ajuste inicial. La línea verde punteada marca ajuste perfecto (y = x).`
+      : `Evaluación directa de ${INT_FMT.format(rawPts.length)} predicciones verificadas. La línea verde punteada marca ajuste perfecto (y = x).`;
   }
-  chartEl.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;max-height:230px;background:var(--surface-alt);border:1px solid var(--border);border-radius:0.6rem;">
-    <path d="${pathD}" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round" />
-    <text x="${pad}" y="${h - 6}" fill="#94a3b8" font-size="11">${escapeHtml(series[0].t)}</text>
-    <text x="${w - pad}" y="${h - 6}" text-anchor="end" fill="#94a3b8" font-size="11">${escapeHtml(series[series.length - 1].t)}</text>
+  if (legendEl) {
+    legendEl.innerHTML = hasOofSplit
+      ? `<span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>Out-of-fold (${oofPts.length})</span>
+         <span class="legend-item"><span class="swatch" style="background:#94a3b8;opacity:0.65;"></span>Ajuste interno (${inSamplePts.length})</span>`
+      : `<span class="legend-item"><span class="swatch" style="background:#38bdf8;"></span>Predicción vs. Real</span>`;
+  }
+
+  chartEl.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;max-height:290px;background:var(--surface-alt);border:1px solid var(--border);border-radius:0.6rem;">
+    ${gridY}
+    ${gridX}
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${h - padB}" stroke="#33476b" stroke-width="1" />
+    <line x1="${padL}" y1="${h - padB}" x2="${w - padR}" y2="${h - padB}" stroke="#33476b" stroke-width="1" />
+    <line x1="${sx(minV).toFixed(1)}" y1="${sy(minV).toFixed(1)}" x2="${sx(maxV).toFixed(1)}" y2="${sy(maxV).toFixed(1)}" stroke="#10b981" stroke-dasharray="5 5" stroke-width="1.5" />
+    ${circles}
+    <text x="${(padL + w - padR) / 2}" y="${h - 8}" text-anchor="middle" fill="#cbd5e1" font-size="11">Observado — ${escapeHtml(targetName)}</text>
+    <text x="14" y="${(padT + h - padB) / 2}" text-anchor="middle" fill="#cbd5e1" font-size="11" transform="rotate(-90 14 ${(padT + h - padB) / 2})">Predicho</text>
   </svg>`;
 }
 
+function setupTemporalChart(records, columns, labelMap, defaultMetric) {
+  const section = document.getElementById("serie-temporal");
+  const navLink = document.getElementById("nav-temporal");
+  const select = document.getElementById("temporal-metric-select");
+  const titleEl = document.getElementById("temporal-title");
+  const descEl = document.getElementById("temporal-desc");
+  const chartEl = document.getElementById("temporal-chart");
+  const summaryEl = document.getElementById("temporal-summary");
+  if (!section || !select || !chartEl) return;
+
+  const timeCol = (columns || []).find((c) => TIME_COL_RE.test(c));
+  const numericCols = (columns || []).filter((col) => {
+    if (col === timeCol || isYearColumn(col)) return false;
+    const nums = records.map((r) => r[col]).filter((v) => typeof v === "number" && Number.isFinite(v));
+    return nums.length >= 3;
+  });
+  if (!timeCol || numericCols.length === 0) return;
+
+  const distinctPeriods = new Set(
+    records.map((r) => r[timeCol]).filter((v) => v !== null && v !== undefined && String(v).trim() !== "")
+  );
+  if (distinctPeriods.size < 3) return;
+
+  section.style.display = "";
+  if (navLink) navLink.style.display = "";
+
+  select.innerHTML = numericCols
+    .map((col) => `<option value="${escapeHtml(col)}">${escapeHtml(humanizeColumn(col, labelMap))}</option>`)
+    .join("");
+  if (defaultMetric && numericCols.includes(defaultMetric)) {
+    select.value = defaultMetric;
+  }
+
+  function paintTemporal() {
+    const metric = select.value;
+    const byT = new Map();
+    for (const r of records) {
+      const t = r[timeCol];
+      const v = r[metric];
+      if (t === null || t === undefined || typeof v !== "number" || !Number.isFinite(v)) continue;
+      const key = String(t);
+      const acc = byT.get(key) || { sum: 0, count: 0 };
+      acc.sum += v;
+      acc.count += 1;
+      byT.set(key, acc);
+    }
+    const series = [...byT.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0], "es", { numeric: true }))
+      .map(([t, acc]) => ({ t, avg: acc.sum / acc.count }));
+
+    if (series.length < 3) {
+      chartEl.innerHTML = '<p class="section-desc">Sin periodos suficientes para graficar.</p>';
+      return;
+    }
+
+    const minY = Math.min(...series.map((p) => p.avg));
+    const maxY = Math.max(...series.map((p) => p.avg));
+    const spanY = Math.max(maxY - minY, 1e-9);
+    const midY = minY + spanY / 2;
+    const w = 680;
+    const h = 240;
+    const padL = 68;
+    const padR = 22;
+    const padT = 18;
+    const padB = 34;
+
+    const sx = (idx) => padL + (idx / (series.length - 1)) * (w - padL - padR);
+    const sy = (v) => h - padB - ((v - minY) / spanY) * (h - padT - padB);
+
+    const pathD = series
+      .map((p, idx) => `${idx === 0 ? "M" : "L"}${sx(idx).toFixed(1)},${sy(p.avg).toFixed(1)}`)
+      .join(" ");
+    const areaD = `${pathD} L${sx(series.length - 1).toFixed(1)},${(h - padB).toFixed(1)} L${padL},${(h - padB).toFixed(1)} Z`;
+
+    const gridY = [minY, midY, maxY]
+      .map(
+        (tv) => `
+        <line x1="${padL}" y1="${sy(tv).toFixed(1)}" x2="${w - padR}" y2="${sy(tv).toFixed(1)}" stroke="#24324d" stroke-width="1" />
+        <text x="${padL - 8}" y="${(sy(tv) + 4).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="10.5">${escapeHtml(formatAxisTick(tv))}</text>`
+      )
+      .join("");
+
+    const midIdx = Math.floor((series.length - 1) / 2);
+    const dots = series
+      .map(
+        (p, idx) =>
+          `<circle cx="${sx(idx).toFixed(1)}" cy="${sy(p.avg).toFixed(1)}" r="2.6" fill="#34d399" fill-opacity="0.85"><title>${escapeHtml(p.t)}: ${formatNumber(p.avg, 2)}</title></circle>`
+      )
+      .join("");
+
+    const metricLabel = humanizeColumn(metric, labelMap);
+    if (titleEl) titleEl.textContent = `Evolución Temporal: ${metricLabel}`;
+    if (descEl) {
+      descEl.textContent = `Serie histórica de ${series[0].t} a ${series[series.length - 1].t} (${INT_FMT.format(series.length)} periodos). Pasa el cursor sobre cada punto para ver el valor exacto.`;
+    }
+    chartEl.innerHTML = `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;max-height:260px;background:var(--surface-alt);border:1px solid var(--border);border-radius:0.6rem;">
+      ${gridY}
+      <path d="${areaD}" fill="rgba(16, 185, 129, 0.12)" />
+      <path d="${pathD}" fill="none" stroke="#10b981" stroke-width="2.4" stroke-linejoin="round" />
+      ${dots}
+      <text x="${padL}" y="${h - 10}" fill="#94a3b8" font-size="10.5">${escapeHtml(series[0].t)}</text>
+      <text x="${sx(midIdx).toFixed(1)}" y="${h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10.5">${escapeHtml(series[midIdx].t)}</text>
+      <text x="${w - padR}" y="${h - 10}" text-anchor="end" fill="#94a3b8" font-size="10.5">${escapeHtml(series[series.length - 1].t)}</text>
+    </svg>`;
+
+    if (summaryEl) {
+      const first = series[0];
+      const last = series[series.length - 1];
+      summaryEl.innerHTML = `
+        <span>Inicio (${escapeHtml(first.t)}): <strong>${formatNumber(first.avg, 2)}</strong></span>
+        <span>Último (${escapeHtml(last.t)}): <strong>${formatNumber(last.avg, 2)}</strong></span>
+        <span>Mínimo: <strong>${formatNumber(minY, 2)}</strong></span>
+        <span>Máximo: <strong>${formatNumber(maxY, 2)}</strong></span>
+      `;
+    }
+  }
+
+  select.addEventListener("change", paintTemporal);
+  paintTemporal();
+}
+
 function setupRankingChart(records, columns, categoryColumn, labelMap, precomputedRankings, defaultMetric) {
+  const section = document.getElementById("ranking");
+  const navLink = document.getElementById("nav-ranking");
   const select = document.getElementById("ranking-metric-select");
   const container = document.getElementById("ranking-chart");
   if (!select || !container) return;
+
+  const hideRanking = () => {
+    if (section) section.style.display = "none";
+    if (navLink) navLink.style.display = "none";
+  };
+
+  if (!categoryColumn || TIME_COL_RE.test(categoryColumn)) {
+    hideRanking();
+    return;
+  }
+
+  const sampleCats = records.slice(0, 60).map((r) => r[categoryColumn]);
+  if (isDateLikeSeries(sampleCats)) {
+    hideRanking();
+    return;
+  }
 
   const precomputedKeys = Object.keys(precomputedRankings || {});
   const numericCols =
@@ -262,9 +512,8 @@ function setupRankingChart(records, columns, categoryColumn, labelMap, precomput
           return nums.length >= 3;
         });
 
-  if (!categoryColumn || numericCols.length === 0) {
-    container.innerHTML = '<p class="section-desc">No hay dimensiones categóricas y numéricas suficientes para ranking.</p>';
-    select.style.display = "none";
+  if (numericCols.length === 0) {
+    hideRanking();
     return;
   }
 
@@ -298,21 +547,25 @@ function setupRankingChart(records, columns, categoryColumn, labelMap, precomput
         .slice(0, 10);
     }
 
-    if (ranked.length === 0) {
-      container.innerHTML = '<p class="section-desc">Sin registros válidos para este indicador.</p>';
+    if (ranked.length === 0 || isDateLikeSeries(ranked.map((r) => r.name))) {
+      hideRanking();
       return;
     }
 
+    const showObsPill = ranked.some((r) => Number(r.count || 0) > 1);
     const maxVal = Math.max(...ranked.map((r) => Math.abs(r.avg)), 1e-9);
     container.innerHTML = ranked
       .map((item, idx) => {
         const pct = Math.max(6, Math.round((Math.abs(item.avg) / maxVal) * 100));
+        const obsBadge = showObsPill
+          ? `<span class="dir-pill pos" style="background:var(--info-soft);color:#7dd3fc;">${item.count} obs.</span>`
+          : "";
         return `
           <div class="bar-item">
             <div class="bar-header">
               <div class="bar-label-wrap">
                 <span class="bar-label">${idx + 1}. ${escapeHtml(item.name)}</span>
-                <span class="dir-pill pos" style="background:var(--info-soft);color:#7dd3fc;">${item.count} obs.</span>
+                ${obsBadge}
               </div>
               <span class="bar-value">${NUMBER_FMT.format(item.avg)}</span>
             </div>
@@ -392,27 +645,40 @@ function setupRecordsExplorer(records, columns, categoryColumn, labelMap, allCat
     })
     .join("")}</tr>`;
 
-  if (categorySelect && categoryColumn) {
-    const uniqueCats =
-      Array.isArray(allCategories) && allCategories.length > 0
-        ? [...allCategories].sort((a, b) => String(a).localeCompare(String(b), "es"))
-        : [...new Set(records.map((r) => String(r[categoryColumn] ?? "")).filter(Boolean))].sort(
-            (a, b) => a.localeCompare(b, "es")
-          );
-    categorySelect.innerHTML =
-      `<option value="">Todas (${uniqueCats.length} categorías)</option>` +
-      uniqueCats
-        .map((cat) => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`)
-        .join("");
+  const validCategoryColumn =
+    categoryColumn &&
+    !TIME_COL_RE.test(categoryColumn) &&
+    !isDateLikeSeries(records.slice(0, 60).map((r) => r[categoryColumn]))
+      ? categoryColumn
+      : "";
+
+  if (categorySelect) {
+    if (!validCategoryColumn) {
+      categorySelect.style.display = "none";
+      categorySelect.innerHTML = '<option value="">Todas</option>';
+    } else {
+      const uniqueCats =
+        Array.isArray(allCategories) && allCategories.length > 0
+          ? [...allCategories].sort((a, b) => String(a).localeCompare(String(b), "es"))
+          : [...new Set(records.map((r) => String(r[validCategoryColumn] ?? "")).filter(Boolean))].sort(
+              (a, b) => a.localeCompare(b, "es")
+            );
+      categorySelect.innerHTML =
+        `<option value="">Todas (${uniqueCats.length} categorías)</option>` +
+        uniqueCats
+          .map((cat) => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`)
+          .join("");
+    }
   }
 
+  const MAX_RENDERED_ROWS = 200;
   let currentFiltered = records;
 
   function paint() {
     const q = (searchInput?.value || "").trim().toLowerCase();
-    const cat = categorySelect?.value || "";
+    const cat = validCategoryColumn ? categorySelect?.value || "" : "";
     currentFiltered = records.filter((row) => {
-      if (cat && categoryColumn && String(row[categoryColumn] ?? "") !== cat) {
+      if (cat && validCategoryColumn && String(row[validCategoryColumn] ?? "") !== cat) {
         return false;
       }
       if (!q) return true;
@@ -420,8 +686,11 @@ function setupRecordsExplorer(records, columns, categoryColumn, labelMap, allCat
     });
 
     if (countEl) {
-      const shown = Math.min(currentFiltered.length, 60);
-      countEl.textContent = `Mostrando ${shown} de ${INT_FMT.format(currentFiltered.length)} registros filtrados`;
+      const shown = Math.min(currentFiltered.length, MAX_RENDERED_ROWS);
+      countEl.textContent =
+        shown === currentFiltered.length
+          ? `${INT_FMT.format(currentFiltered.length)} registros`
+          : `Mostrando ${INT_FMT.format(shown)} de ${INT_FMT.format(currentFiltered.length)} registros filtrados`;
     }
     const kpiRowsEl = document.getElementById("kpi-rows");
     const kpiRowsSubEl = document.getElementById("kpi-rows-sub");
@@ -438,7 +707,7 @@ function setupRecordsExplorer(records, columns, categoryColumn, labelMap, allCat
     }
 
     tbody.innerHTML = currentFiltered
-      .slice(0, 60)
+      .slice(0, MAX_RENDERED_ROWS)
       .map(
         (row) =>
           `<tr>${visibleCols
@@ -474,7 +743,13 @@ async function bootstrap() {
   const labelMap = bundle.column_labels || {};
   renderComparisons(bundle.comparisons || []);
   renderFeatures(bundle.top_features || [], labelMap);
-  renderPolymorphicInsight(bundle, labelMap, appSpec);
+  renderPolymorphicInsight(bundle, labelMap);
+  setupTemporalChart(
+    bundle.records || [],
+    bundle.columns || [],
+    labelMap,
+    appSpec.default_metric || (bundle.metadata && bundle.metadata.target_column) || ""
+  );
   setupRankingChart(
     bundle.records || [],
     bundle.columns || [],

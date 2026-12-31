@@ -828,6 +828,50 @@ def audit_modeling_workspace(
         min_relative_improvement=min_relative_improvement,
     )
 
+    # Flag negative out-of-sample R² explicitly so no model worse than the mean is approved silently
+    best_row = next(
+        (r for r in modeling_result.comparisons if r.model_name == modeling_result.best_model_name),
+        None,
+    )
+    if best_row is not None:
+        best_r2_val: float | None = None
+        for k, v in (best_row.secondary_metrics or {}).items():
+            if k.strip().lower() in {"r2", "r^2", "r²"} and math.isfinite(float(v)):
+                best_r2_val = float(v)
+                break
+        if best_r2_val is not None and best_r2_val < 0.0:
+            findings.append(
+                AuditFinding(
+                    code="NEGATIVE_OOS_R2",
+                    severity="warning",
+                    location="04_modeling_result.json",
+                    message=(
+                        f"Best model `{modeling_result.best_model_name}` has negative out-of-sample "
+                        f"R² ({best_r2_val:.4f} < 0): it underperforms the mean out-of-sample and must "
+                        "not be presented as a reliable predictive or Monte Carlo simulation engine."
+                    ),
+                )
+            )
+
+    # Flag statutory/definitional circularity (e.g. predicting Chilean UF from IPC)
+    target_low = str(metrics_raw.get("target_column") or "").strip().lower()
+    feature_names_low = {
+        str(item.get("feature") or item.get("name") or "").strip().lower()
+        for item in modeling_result.top_features_or_shap
+    }
+    if target_low == "uf" and any(fn == "ipc" or fn.startswith("ipc_") for fn in feature_names_low):
+        findings.append(
+            AuditFinding(
+                code="CIRCULAR_MACRO_TARGET",
+                severity="warning",
+                location="models/modeling_metrics.json",
+                message=(
+                    "Target `uf` is legally indexed to lagged `ipc` in Chile; modeling UF level from "
+                    "IPC features is partially circular and should be documented as a core caveat."
+                ),
+            )
+        )
+
     baseline_gate_passed = True
     if not is_descriptive and not deterministic_beats:
         baseline_gate_passed = False
@@ -870,6 +914,8 @@ TU MISIÓN:
 
 REGLA ABSOLUTA:
 - Jamás inventes métricas ni afirmes que un modelo superó al baseline si los números reales no lo respaldan.
+- Verifica estrictamente las UNIDADES reales de la variable objetivo (`target_column`): por ejemplo, si el target es `uf`, su valor y su RMSE/MAE están en **pesos chilenos (CLP)**, nunca en "UF".
+- Si `R² < 0` o los `p_value` de las variables son `>= 0.05`, decláralo explícitamente y jamás afirmes causalidad ni que una variable es "el principal determinante" de un resultado que no está en el dataset.
 - Si `deterministic_audit.leakage_audit_passed` es `false`, NO puedes aprobar el modelo (`APPROVE_MODEL` está prohibido).
 - Sé conciso y preciso (máximo 2 oraciones por ítem en listas y párrafos breves) para que la salida JSON sea completa y nunca se trunque.
 """

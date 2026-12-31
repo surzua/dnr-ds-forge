@@ -206,11 +206,16 @@ class MindicadorChileConnector:
             writer.writerows(ordered_rows)
 
         sha256_hex = compute_sha256(out_path)
-        # Always persist a real, HTTP-valid endpoint URL (never synthetic `2021..2025` range syntax)
-        primary_url = queried_urls[-1] if queried_urls else self.build_year_url(code, sorted_years[-1])
+        # Persist the official multi-year indicator endpoint URL (real HTTP 200 JSON endpoint, not just last year)
+        primary_url = f"{self.base_url}/{code}"
+        year_range_label = (
+            f"{sorted_years[0]}-{sorted_years[-1]}"
+            if len(sorted_years) > 1
+            else str(sorted_years[0])
+        )
         return VerifiedDataFile(
             local_path=str(out_path),
-            source_name=f"mindicador.cl — {meta['name']}",
+            source_name=f"mindicador.cl — {meta['name']} ({year_range_label})",
             source_url=primary_url,
             downloaded_at_utc=datetime.now(UTC),
             http_status=last_status,
