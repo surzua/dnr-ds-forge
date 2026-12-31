@@ -123,6 +123,49 @@ _NON_TABULAR_SOURCE_RED_FLAGS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TABULAR_OPEN_DATA_HINT_RE = re.compile(
+    r"\b(?:datos\.gob\.cl|sinim|ine\b|cne\b|sec\b|sinca|open-meteo|era5|owid|our\s+world\s+in\s+data|"
+    r"world\s+bank|banco\s+mundial|deis|minsal|mineduc|mindicador|csv|xlsx|parquet|dataset|kaggle|huggingface)\b",
+    re.IGNORECASE,
+)
+
+_DEVTOOLS_OR_STATIC_PENALTY_RE = re.compile(
+    r"\b(?:solana|web3|wallet|pdf\.js|redacci[oó]n\s+de\s+pdf|feriado\s+bancario|apuestas\s+online|"
+    r"gu[ií]a\s+est[aá]tica|devtools|rent\s+reclaimer|token\s+account)\b",
+    re.IGNORECASE,
+)
+
+MAX_LLM_TRIAGE_CANDIDATES = 12
+
+
+def _prefilter_candidates_for_triage(
+    candidates: list[DNRHistoryEntry],
+    *,
+    max_candidates: int = MAX_LLM_TRIAGE_CANDIDATES,
+) -> list[DNRHistoryEntry]:
+    """Deterministically cap triage input size so 14-30d windows never exceed free LLM TPM limits."""
+    if len(candidates) <= max_candidates:
+        return list(candidates)
+
+    def _priority(entry: DNRHistoryEntry) -> tuple[int, int, int, float, str]:
+        text = " ".join(
+            [
+                entry.topic or "",
+                entry.category or "",
+                " ".join(
+                    f"{ds.name} {ds.potential_url_or_query or ''} {ds.verification_url or ''}"
+                    for ds in entry.data_sources
+                ),
+            ]
+        )
+        not_devtools = 0 if _DEVTOOLS_OR_STATIC_PENALTY_RE.search(text) else 1
+        has_tabular_hint = 1 if _TABULAR_OPEN_DATA_HINT_RE.search(text) else 0
+        non_calc = 0 if re.search(r"\b(?:calculadora|verificador|gu[ií]a)\b", entry.topic or "", re.I) else 1
+        base_score = float(getattr(entry, "virality_score", 0.0) or 0.0)
+        return (not_devtools, has_tabular_hint, non_calc, base_score, entry.id)
+
+    return sorted(candidates, key=_priority, reverse=True)[:max_candidates]
+
 
 def _has_non_tabular_source_red_flags(cand: TriagedCandidate) -> bool:
     """Detect dev/crypto utility candidates citing libraries, synthetic files, or live RPCs instead of tabular datasets."""
@@ -146,7 +189,7 @@ CRITERIOS DE EVALUACIÓN (escala 0.0 a 10.0 cada uno):
 REGLAS ESTRICTAS:
 - Evalúa TODOS los candidatos proporcionados usando ÚNICAMENTE sus `id` exactos en `dnr_id`. Nunca inventes un `dnr_id`.
 - `selected_primary_dnr_id` debe ser el `dnr_id` de un candidato con `is_pure_rule_calculator = false`, datos tabulares abiertos reales y el mayor `composite_score`.
-- Si un tema ciudadano/económico chileno nace en DNR como "calculadora" o "verificador" (ej. subsidio eléctrico, bono marzo, retención de honorarios SII, APV, exención IVA vivienda, FUAS), evalúa honestamente si puede elevarse a un estudio empírico de Data Science respaldado por datos abiertos tabulares reales disponibles en nuestros conectores (`datos.gob.cl`, `mindicador.cl` — UF/IPC/UTM/IMACEC/TPM/tasa_desempleo, `CNE`, `SINIM/INE`, `Open-Meteo ERA5 Chile`, `SINCA MMA`, `World Bank`, `OWID`). Si SÍ tiene un ángulo empírico sólido (p. ej. sensibilidad macroeconómica, brecha regional, series de tiempo o inferencia estadística sobre datos reales), marca `is_pure_rule_calculator = false` para asegurar un candidato principal viable y al menos 2-3 fallbacks tabulares fuertes.
+- Si un tema ciudadano/económico chileno nace en DNR como "calculadora" o "verificador" de un beneficio o impuesto sectorial (ej. Bono Marzo, exención IVA vivienda, FUAS, contribuciones TGR), **NO lo promuevas como Top 1 si solo existen series macro genéricas de `mindicador.cl` (UF/IPC/TPM/UTM)** — Gate 2.5 lo rechazará automáticamente por falta de datos sectoriales. Prioriza temas que sí tengan datasets tabulares abiertos del mismo dominio (`datos.gob.cl`, `Open-Meteo ERA5 Chile`, `SINCA MMA`, `World Bank`, `OWID`, `CNE`, `SINIM/INE`) o temas genuinamente macroeconómicos (inflación/IPC, TPM, dólar, cobre, IMACEC, desempleo) respaldados por `mindicador.cl`, y propone siempre 2-3 fallbacks viables cuando existan.
 - Propón un `proposed_ds_angle` concreto de Data Science (1-2 frases concisas, no una calculadora trivial) y lista posibles fuentes tabulares abiertas concretas en `candidate_open_data_sources`.
 - Mantén `rationale`, `risks` y `editorial_summary` concisos (1-2 frases cada uno) y en español claro y directo para que la respuesta JSON completa nunca se trunque.
 """
@@ -170,14 +213,15 @@ class ChiefDSEditor(BaseAgent):
         if not candidates:
             raise ValueError("ChiefDSEditor received zero candidates to evaluate.")
 
-        by_id = {entry.id: entry for entry in candidates}
+        shortlisted = _prefilter_candidates_for_triage(candidates)
+        by_id = {entry.id: entry for entry in shortlisted}
         probe_map = (
-            probe_candidate_sources(candidates, http_client=http_client)
+            probe_candidate_sources(shortlisted, http_client=http_client)
             if enable_source_probe
             else {}
         )
         compact_payload = []
-        for entry in candidates:
+        for entry in shortlisted:
             summary = entry.compact_summary()
             if entry.id in probe_map:
                 summary["live_source_probes"] = probe_map[entry.id]
@@ -185,10 +229,11 @@ class ChiefDSEditor(BaseAgent):
 
         user_prompt = (
             f"Ventana analizada (UTC): {window_start_utc.isoformat()} a {window_end_utc.isoformat()}.\n"
-            f"Total de candidatos aceptados y no publicados: {len(candidates)}.\n\n"
+            f"Total de candidatos en ventana: {len(candidates)} "
+            f"(pre-seleccionados por viabilidad tabular para evaluación: {len(shortlisted)}).\n\n"
             "Evalúa cada candidato y selecciona el Top 1 semanal más fuerte para un proyecto de Data Science "
             "público con datos abiertos reales:\n\n"
-            f"{json.dumps(compact_payload, indent=2, ensure_ascii=False)}"
+            f"{json.dumps(compact_payload, separators=(',', ':'), ensure_ascii=False)}"
         )
 
         raw_result, _ = self.call_structured(

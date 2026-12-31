@@ -601,3 +601,39 @@ def test_no_viable_data_status_and_telegram_card() -> None:
     assert "Cero datos sintéticos" in msg
 
 
+def test_triage_prefilter_caps_30d_candidates_and_demotes_devtools() -> None:
+    from dnr_ds_forge.agents.triage_editor import _prefilter_candidates_for_triage
+    from dnr_ds_forge.contracts.dnr_models import DNRDataSource, DNRHistoryEntry
+
+    entries: list[DNRHistoryEntry] = []
+    for i in range(25):
+        entries.append(
+            DNRHistoryEntry(
+                id=f"2026-12-{i + 1:02d}-dev",
+                timestamp=datetime.now(UTC),
+                topic=f"Solana Wallet Rent Reclaimer Utility {i}",
+                category="Tecnología & IA",
+                status="accepted",
+                published=False,
+                trigger_article_url="https://example.com/dev",
+                data_sources=[DNRDataSource(name="Solana JSON-RPC")],
+            )
+        )
+    entries.append(
+        DNRHistoryEntry(
+            id="2026-12-10-open",
+            timestamp=datetime.now(UTC),
+            topic="Anomalías Térmicas y Demanda Eléctrica en Chile",
+            category="Energía & Clima",
+            status="accepted",
+            published=False,
+            trigger_article_url="https://example.com/energy",
+            data_sources=[DNRDataSource(name="Open-Meteo ERA5 Chile + CNE")],
+        )
+    )
+    shortlisted = _prefilter_candidates_for_triage(entries, max_candidates=12)
+    assert len(shortlisted) == 12
+    assert shortlisted[0].id == "2026-12-10-open"
+
+
+
