@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from jinja2 import Environment, FileSystemLoader
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from dnr_ds_forge.agents.base import BaseAgent
 from dnr_ds_forge.agents.ci_guardian import CIGuardianAgent
@@ -236,6 +236,17 @@ REGLAS:
 """
 
 
+def _trim_editorial_text(value: Any, *, max_len: int) -> Any:
+    """Gracefully clamp verbose LLM editorial strings at word boundaries instead of crashing validation."""
+    if not isinstance(value, str):
+        return value
+    cleaned = " ".join(value.split()).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or cleaned[: max_len - 1]).rstrip(".") + "."
+
+
 class EditorialCraftOutput(BaseModel):
     """Structured LLM copywriting for README, GitHub metadata, UI labels, and LAUNCH_KIT.md."""
 
@@ -246,6 +257,16 @@ class EditorialCraftOutput(BaseModel):
     linkedin_draft: str = Field(min_length=60)
     reddit_draft: str = Field(min_length=60)
     x_draft: str = Field(min_length=40)
+
+    @field_validator("executive_tagline", mode="before")
+    @classmethod
+    def _clamp_tagline(cls, v: Any) -> Any:
+        return _trim_editorial_text(v, max_len=220)
+
+    @field_validator("headline_finding", mode="before")
+    @classmethod
+    def _clamp_headline(cls, v: Any) -> Any:
+        return _trim_editorial_text(v, max_len=700)
 
 
 MODEL_DISPLAY_NAMES: dict[str, str] = {

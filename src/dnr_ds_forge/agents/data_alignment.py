@@ -41,20 +41,22 @@ SUBNATIONAL_CHILE_PROMISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Sectoral / policy domains that CANNOT be answered using ONLY generic mindicador.cl macro series (UF/TPM/IPC)
+# Sectoral / policy domains that CANNOT be answered using ONLY generic mindicador.cl macro series (UF/TPM/IPC/UTM)
 SECTORAL_NON_MACRO_TARGET_RE = re.compile(
     r"\b(?:vivienda[s]?|inmobiliari[oa]s?|arriendo[s]?|hipotecari[oa]s?|dividendo[s]?|"
-    r"subsidio[s]?|exenci[oó]n|iva|tributari[oa]s?|isapre[s]?|fonasa|hospital(?:es)?|"
-    r"colegio[s]?|universidad(?:es)?|delincuencia|homicidio[s]?|seguridad|transporte|"
-    r"metro|cortes?\s+de\s+luz|apag[oó]n|apagones|distribuidora[s]?|tarifa[s]?\s+el[eé]ctrica[s]?|"
-    r"sequ[ií]a|incendio[s]?|pension(?:es)?|afp)\b",
+    r"subsidio[s]?|bono[s]?|aporte\s+familiar|beneficiario[s]?|cobertura|exclusi[oó]n|"
+    r"exenci[oó]n|iva|tributari[oa]s?|isapre[s]?|fonasa|hospital(?:es)?|salud|"
+    r"colegio[s]?|universidad(?:es)?|educaci[oó]n|delincuencia|homicidio[s]?|seguridad|"
+    r"transporte|metro|cortes?\s+de\s+luz|apag[oó]n|apagones|distribuidora[s]?|"
+    r"tarifa[s]?\s+el[eé]ctrica[s]?|sequ[ií]a|incendio[s]?|pension(?:es)?|afp)\b",
     re.IGNORECASE,
 )
 
-# Topics whose primary analytical target genuinely IS Chilean macroeconomics
+# Topics whose primary analytical target genuinely IS Chilean macroeconomics (allowlist for mindicador-only runs)
 PURE_MACRO_TOPIC_RE = re.compile(
     r"\b(?:inflaci[oó]n|ipc|tpm|pol[ií]tica\s+monetaria|banco\s+central|tipo\s+de\s+cambio|"
-    r"d[oó]lar\s+observado|imacec|desempleo|cesant[ií]a|libra\s+de\s+cobre|recesi[oó]n)\b",
+    r"d[oó]lar(?:\s+observado)?|euro|imacec|desempleo|cesant[ií]a|libra\s+de\s+cobre|cobre|"
+    r"recesi[oó]n|actividad\s+econ[oó]mica|unidad\s+de\s+fomento|uf\b|utm\b)\b",
     re.IGNORECASE,
 )
 
@@ -463,23 +465,23 @@ def evaluate_data_question_alignment(
 
     reasons: list[str] = []
 
-    # Rule 2.5: Macro-only mismatch — every verified dataset is a generic mindicador.cl series
-    # (UF/TPM/IPC/etc.) while the headline/question asks for a sectoral outcome (e.g. vivienda/IVA,
-    # hipotecario, isapres, cortes de luz) with zero domain-specific datasets.
-    core_question_text = f"{problem_spec.title} {problem_spec.executive_question}"
-    sectoral_matches = sorted(
-        {m.group(0).lower() for m in SECTORAL_NON_MACRO_TARGET_RE.finditer(core_question_text)}
-    )
-    if all_mindicador_only and sectoral_matches:
-        title_is_pure_macro = bool(PURE_MACRO_TOPIC_RE.search(problem_spec.title)) and not bool(
-            SECTORAL_NON_MACRO_TARGET_RE.search(problem_spec.title)
+    # Rule 2.5: Macro-only allowlist guard — when 100% of verified datasets are generic
+    # mindicador.cl series (UF/TPM/IPC/UTM), ONLY allow topics whose primary subject in the title
+    # is genuinely macroeconomic (never sectoral social/policy topics like Bono Marzo, IVA vivienda,
+    # cortes de luz, isapres, etc., where mindicador.cl alone creates an "Analytical Frankenstein").
+    if all_mindicador_only:
+        title_text = problem_spec.title or ""
+        title_has_macro = bool(PURE_MACRO_TOPIC_RE.search(title_text))
+        title_has_sectoral = bool(SECTORAL_NON_MACRO_TARGET_RE.search(title_text))
+        question_has_sectoral = bool(
+            SECTORAL_NON_MACRO_TARGET_RE.search(problem_spec.executive_question or "")
         )
-        if not title_is_pure_macro:
+        if not title_has_macro or title_has_sectoral or question_has_sectoral:
             reasons.append(
                 "Todos los archivos verificados provienen exclusivamente de series macro genéricas "
-                "de `mindicador.cl` (p. ej. UF/TPM/IPC), sin ningún dataset sectorial para responder "
-                f"el objetivo principal ({', '.join(sectoral_matches[:5])}). "
-                "Se rechaza para evitar un 'Frankenstein analítico' y saltar al siguiente candidato."
+                "de `mindicador.cl` (UF/TPM/IPC/UTM), sin ningún dataset sectorial real para el tema "
+                f"'{title_text[:90]}'. Se rechaza para evitar un 'Frankenstein analítico' y saltar "
+                "automáticamente al siguiente candidato."
             )
             return DataAlignmentReport(
                 decision=DataAlignmentDecision.UNVIABLE_DOMAIN_MISMATCH,

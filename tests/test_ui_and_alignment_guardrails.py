@@ -10,6 +10,7 @@ import httpx
 import respx
 
 from dnr_ds_forge.agents.craft_publisher import (
+    EditorialCraftOutput,
     _detect_category_column,
     _humanize_model_name,
     _texts_substantially_duplicate,
@@ -165,6 +166,25 @@ def test_humanize_model_name_and_duplicate_text_detection() -> None:
     assert _texts_substantially_duplicate(p1, p2) is True
     assert _texts_substantially_duplicate(p1, p3) is False
 
+    # Verbose LLM tagline > 220 chars must be clamped cleanly instead of crashing Phase 6
+    long_tagline = (
+        "Serie histórica reproducible de indicadores macroeconómicos de Chile basada en datos oficiales "
+        "de mindicador.cl con validación temporal estricta, auditoría anti-leakage completa y comparación "
+        "honesta frente a un Random Walk con Drift para transparencia ciudadana."
+    )
+    assert len(long_tagline) > 220
+    craft = EditorialCraftOutput(
+        executive_tagline=long_tagline,
+        headline_finding="Hallazgo cuantificado real con métricas verificadas y honestidad estadística.",
+        github_topics=["data-science", "chile", "open-data"],
+        column_labels={"uf": "Valor UF (CLP)"},
+        linkedin_draft="Borrador completo para LinkedIn con métricas reales y enlace {APP_URL} más código {GITHUB_URL}.",
+        reddit_draft="Borrador transparente para Reddit detallando metodología, fuentes abiertas y límites {APP_URL} {GITHUB_URL}.",
+        x_draft="1/3 Hilo breve con cifras verificadas {APP_URL} {GITHUB_URL}",
+    )
+    assert len(craft.executive_tagline) <= 220
+    assert craft.executive_tagline.endswith(".")
+
 
 def test_vercel_template_fixes_signs_hides_date_ranking_and_shows_secondary_metrics() -> None:
     html = (TPL / "index.html.j2").read_text(encoding="utf-8")
@@ -262,6 +282,22 @@ def test_gate_25_rejects_macro_only_data_for_sectoral_housing_iva_question(tmp_p
     )
     assert housing_report.decision == DataAlignmentDecision.UNVIABLE_DOMAIN_MISMATCH
     assert any("mindicador.cl" in r for r in housing_report.reasons)
+
+    # Sectoral social-benefit topic (e.g. Bono Marzo) with ONLY mindicador.cl MUST also be rejected
+    bono_spec = _make_housing_iva_spec().model_copy(
+        update={
+            "project_slug": "bono-marzo-cobertura-exclusion",
+            "title": "Brecha de Cobertura y Exclusión del Bono Marzo 2027 en Chile",
+            "executive_question": "¿Cuál es la brecha de cobertura y exclusión de hogares en el Bono Marzo?",
+        }
+    )
+    bono_report = evaluate_data_question_alignment(
+        workspace_dir=ws,
+        problem_spec=bono_spec,
+        data_manifest=manifest,
+        reference_year=2026,
+    )
+    assert bono_report.decision == DataAlignmentDecision.UNVIABLE_DOMAIN_MISMATCH
 
     # Pure macro topic with the same mindicador.cl series MUST remain ALIGNED
     macro_report = evaluate_data_question_alignment(
