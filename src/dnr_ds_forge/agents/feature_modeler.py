@@ -1110,10 +1110,12 @@ def _infer_default_modeling_plan(
         f"{problem_spec.business_or_citizen_metric}"
     ).lower()
     spec_tokens = {tok for tok in re.findall(r"[a-z0-9]{3,}", spec_text)}
+    req_metric_low = (problem_spec.primary_ds_metric or "").strip().lower()
     wants_classification = (
         not pivot_to_statistical_insight
         and effective_split != "descriptive_inference"
-        and problem_spec.ds_task_family.value == "classification"
+        and problem_spec.ds_task_family.value == "supervised_tabular"
+        and any(tok in req_metric_low for tok in ("f1", "auc", "roc", "accuracy", "precision", "recall", "log_loss"))
     )
 
     target_candidates: list[tuple[int, int, int, str]] = []

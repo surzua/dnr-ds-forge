@@ -455,6 +455,8 @@ def _render_plan_clean_py(
                 "encoding": p["encoding"],
                 "delimiter": p["delimiter"],
                 "header_row_index": int(p.get("header_row_index", 0)),
+                "sheet_name": p.get("sheet_name"),
+                "preamble_lines": p.get("preamble_lines") or [],
                 "row_count": int(p.get("row_count", 0)),
             }
             for p in raw_previews
@@ -482,7 +484,7 @@ PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 PROCESSED_CSV = PROCESSED_DIR / "dataset_clean.csv"
 EDA_SUMMARY_PATH = PROCESSED_DIR / "eda_summary.json"
 MIN_CLEAN_ROWS = {int(min_clean_rows)}
-RAW_SPECS: list[dict[str, Any]] = {specs_literal}
+RAW_SPECS: list[dict[str, Any]] = json.loads({specs_literal!r})
 CLEANING_PLAN: dict[str, Any] = json.loads({plan_json!r})
 
 _NULL_TOKENS = {{"", "nan", "na", "n/a", "null", "none", "inf", "-inf", "+inf"}}
@@ -659,20 +661,46 @@ def _load_one_raw(spec: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]
 
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
         try:
-            ws = wb[wb.sheetnames[0]]
-            raw_rows = [
-                ["" if v is None else str(v).strip() for v in row]
-                for row in ws.iter_rows(values_only=True)
-            ]
+            target_sheet = spec.get("sheet_name")
+            if target_sheet and target_sheet in wb.sheetnames:
+                sheet_candidates = [target_sheet]
+            else:
+                sheet_candidates = list(wb.sheetnames)
+            best_rows: list[list[str]] = []
+            best_score = -1
+            for sname in sheet_candidates:
+                ws = wb[sname]
+                non_empty: list[list[str]] = []
+                for row_vals in ws.iter_rows(values_only=True):
+                    cleaned = ["" if v is None else str(v).strip() for v in row_vals]
+                    while cleaned and cleaned[-1] == "":
+                        cleaned.pop()
+                    if any(cleaned):
+                        non_empty.append(cleaned)
+                if len(non_empty) < 2:
+                    continue
+                h_idx = header_idx if (target_sheet and header_idx < len(non_empty)) else 0
+                if not target_sheet:
+                    for idx, r in enumerate(non_empty[:15]):
+                        if sum(1 for cell in r if cell) >= 2:
+                            h_idx = idx
+                            break
+                cand_rows = non_empty[h_idx:]
+                if len(cand_rows) < 2:
+                    continue
+                col_cnt = len(cand_rows[0])
+                score = (len(cand_rows) - 1) * col_cnt if col_cnt >= 2 else len(cand_rows) // 10
+                if score > best_score:
+                    best_score = score
+                    best_rows = cand_rows
         finally:
             wb.close()
-        raw_rows = [r for r in raw_rows if any(c for c in r)]
-        if len(raw_rows) < 2:
+        if len(best_rows) < 2:
             return [], []
-        cols = _dedupe_columns([_to_snake_case(c, i) for i, c in enumerate(raw_rows[0])])
+        cols = _dedupe_columns([_to_snake_case(c, i) for i, c in enumerate(best_rows[0])])
         rows = [
             {{cols[i]: (r[i] if i < len(r) else "") for i in range(len(cols))}}
-            for r in raw_rows[1:]
+            for r in best_rows[1:]
         ]
         return cols, rows
 
@@ -698,11 +726,22 @@ def _load_one_raw(spec: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]
             elif isinstance(payload, list):
                 records = [r for r in payload if isinstance(r, dict)]
             elif isinstance(payload, dict):
-                records = []
-                for key in ("serie", "records", "data", "results", "items", "rows"):
-                    if isinstance(payload.get(key), list):
-                        records = [r for r in payload[key] if isinstance(r, dict)]
-                        break
+                if payload.get("type") == "FeatureCollection" and isinstance(payload.get("features"), list):
+                    records = [
+                        dict(feat["properties"])
+                        for feat in payload["features"]
+                        if isinstance(feat, dict) and isinstance(feat.get("properties"), dict)
+                    ]
+                elif isinstance(payload.get("result"), dict) and isinstance(
+                    payload["result"].get("records"), list
+                ):
+                    records = [r for r in payload["result"]["records"] if isinstance(r, dict)]
+                else:
+                    records = []
+                    for key in ("serie", "records", "data", "results", "items", "rows", "values"):
+                        if isinstance(payload.get(key), list):
+                            records = [r for r in payload[key] if isinstance(r, dict)]
+                            break
             else:
                 records = []
         raw_cols: list[str] = []
@@ -1547,12 +1586,14 @@ def _build_raw_file_previews(
             "encoding": inspection.encoding,
             "delimiter": inspection.delimiter,
             "header_row_index": inspection.header_row_index,
+            "sheet_name": inspection.sheet_name or vf.sheet_name,
             "row_count": inspection.row_count,
             "column_names": inspection.column_names[:50],
             "sample_rows": compact_samples,
         }
-        if inspection.preamble_lines:
-            preview_entry["preamble_lines"] = inspection.preamble_lines[:5]
+        preambles = inspection.preamble_lines or vf.preamble_lines
+        if preambles:
+            preview_entry["preamble_lines"] = preambles[:5]
         previews.append(preview_entry)
     return previews
 
@@ -1983,13 +2024,25 @@ class DataPrepEDAAgent(BaseAgent):
             encoding="utf-8", errors="replace"
         )
         source_metadata = _load_source_metadata_sidecars(resolved_workspace, data_manifest)
+        preamble_context = {
+            p["relative_path"]: p["preamble_lines"]
+            for p in raw_previews
+            if p.get("preamble_lines")
+        }
         dict_prompt = (
             "Redacta la documentación de columnas y hallazgos del EDA en español basándote "
-            "EXCLUSIVAMENTE en el código real de `clean.py`, los metadatos oficiales de las fuentes "
-            "(si existen) y las métricas calculadas por Python. NO inventes unidades ni afirmes pasos "
-            "de limpieza que `clean.py` no ejecute literalmente:\n\n"
+            "EXCLUSIVAMENTE en el código real de `clean.py`, los metadatos/preámbulos oficiales de las fuentes "
+            "(si existen) y las métricas calculadas por Python. Si el preámbulo del CSV indica unidades "
+            "como 'miles de $' o 'millones de CLP', refléjalo explícitamente en `unit_or_format`. NO inventes "
+            "unidades ni afirmes pasos de limpieza que `clean.py` no ejecute literalmente:\n\n"
             f"Problema: {problem_spec.title} — {problem_spec.executive_question}\n\n"
             f"--- Código real de src/data/clean.py ---\n{clean_py_code[:4500]}\n\n"
+            + (
+                f"--- Preámbulos / notas de encabezado de archivos crudos ---\n"
+                f"{json.dumps(preamble_context, indent=2, ensure_ascii=False)[:1500]}\n\n"
+                if preamble_context
+                else ""
+            )
             + (
                 f"--- Metadatos oficiales de columnas (OWID/fuentes) ---\n"
                 f"{json.dumps(source_metadata, indent=2, ensure_ascii=False)[:3500]}\n\n"

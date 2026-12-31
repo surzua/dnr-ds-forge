@@ -1108,6 +1108,237 @@ def test_clean_py_column_locale_prevents_1000x_float_corruption_and_preserves_cu
     assert float(rows[1]["monto_chile"]) == 8835.0
 
 
+def test_p0_clean_py_handles_geojson_ckan_json_and_multisheet_xlsx(tmp_path: Path) -> None:
+    """P0-4: Verify clean.py matches http_data_inspector on GeoJSON, CKAN JSON, and multi-sheet XLSX."""
+    import csv
+
+    import openpyxl
+
+    from dnr_ds_forge.agents.data_prep_eda import CleaningPlan, _render_plan_clean_py
+    from dnr_ds_forge.tools.http_data_inspector import inspect_tabular_file
+
+    # 1. GeoJSON FeatureCollection
+    ws_geo = tmp_path / "geo_ws"
+    (ws_geo / "data" / "raw").mkdir(parents=True)
+    (ws_geo / "data" / "processed").mkdir(parents=True)
+    (ws_geo / "src" / "data").mkdir(parents=True)
+    geo_path = ws_geo / "data" / "raw" / "stations.geojson"
+    geo_payload = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"estacion": f"Est_{i}", "pm25": 15.0 + i * 1.5}}
+            for i in range(20)
+        ],
+    }
+    geo_path.write_text(json.dumps(geo_payload), encoding="utf-8")
+    insp_geo = inspect_tabular_file(geo_path)
+    assert insp_geo.row_count == 20
+
+    clean_geo = ws_geo / "src" / "data" / "clean.py"
+    clean_geo.write_text(
+        _render_plan_clean_py(
+            [
+                {
+                    "relative_path": "data/raw/stations.geojson",
+                    "file_format": insp_geo.file_format,
+                    "encoding": "utf-8",
+                    "delimiter": None,
+                    "header_row_index": 0,
+                    "row_count": 20,
+                }
+            ],
+            plan=CleaningPlan(primary_file="data/raw/stations.geojson"),
+            min_clean_rows=15,
+        ),
+        encoding="utf-8",
+    )
+    ns_geo: dict[str, object] = {"__file__": str(clean_geo)}
+    exec(compile(clean_geo.read_text(encoding="utf-8"), str(clean_geo), "exec"), ns_geo)
+    ns_geo["run_cleaning_pipeline"]()  # type: ignore[operator]
+    with (ws_geo / "data" / "processed" / "dataset_clean.csv").open("r", encoding="utf-8") as fh:
+        assert len(list(csv.DictReader(fh))) == 20
+
+    # 2. Multi-sheet XLSX with cover sheet + banner rows on densest sheet
+    ws_xl = tmp_path / "xlsx_ws"
+    (ws_xl / "data" / "raw").mkdir(parents=True)
+    (ws_xl / "data" / "processed").mkdir(parents=True)
+    (ws_xl / "src" / "data").mkdir(parents=True)
+    xl_path = ws_xl / "data" / "raw" / "ministry_report.xlsx"
+    wb = openpyxl.Workbook()
+    cover = wb.active
+    assert cover is not None
+    cover.title = "Portada"
+    cover.append(["Ministerio de Energía — Reporte Oficial 2026"])
+    data_sheet = wb.create_sheet("Datos_Comunales")
+    data_sheet.append(["Cifras en miles de CLP"])
+    data_sheet.append(["comuna", "beneficiarios", "monto_miles"])
+    for i in range(20):
+        data_sheet.append([f"Comuna_{i}", 100 + i * 25, 5000 + i * 300])
+    wb.save(xl_path)
+
+    insp_xl = inspect_tabular_file(xl_path)
+    assert insp_xl.sheet_name == "Datos_Comunales"
+    assert insp_xl.header_row_index == 1
+    assert insp_xl.row_count == 20
+    assert any("miles de CLP" in line for line in insp_xl.preamble_lines)
+
+    clean_xl = ws_xl / "src" / "data" / "clean.py"
+    clean_xl.write_text(
+        _render_plan_clean_py(
+            [
+                {
+                    "relative_path": "data/raw/ministry_report.xlsx",
+                    "file_format": "xlsx",
+                    "encoding": "binary",
+                    "delimiter": None,
+                    "header_row_index": insp_xl.header_row_index,
+                    "sheet_name": insp_xl.sheet_name,
+                    "preamble_lines": insp_xl.preamble_lines,
+                    "row_count": insp_xl.row_count,
+                }
+            ],
+            plan=CleaningPlan(primary_file="data/raw/ministry_report.xlsx"),
+            min_clean_rows=15,
+        ),
+        encoding="utf-8",
+    )
+    ns_xl: dict[str, object] = {"__file__": str(clean_xl)}
+    exec(compile(clean_xl.read_text(encoding="utf-8"), str(clean_xl), "exec"), ns_xl)
+    ns_xl["run_cleaning_pipeline"]()  # type: ignore[operator]
+    with (ws_xl / "data" / "processed" / "dataset_clean.csv").open("r", encoding="utf-8") as fh:
+        xl_rows = list(csv.DictReader(fh))
+    assert len(xl_rows) == 20
+    assert xl_rows[0]["comuna"] == "Comuna_0"
+
+
+def test_p0_approve_run_rehydrates_missing_workspace_from_github_before_vercel_promote(
+    tmp_path: Path,
+) -> None:
+    """P0-1: In GitHub Actions, workspaces/ is ephemeral; approve_run must clone private repo before Vercel promote."""
+    from dnr_ds_forge.config import ForgeSettings, ForgeYamlConfig, ProvidersCatalog
+    from dnr_ds_forge.contracts.pipeline_contracts import (
+        DeploymentCardArtifact,
+        ReviewerDecision,
+        ValidationCardArtifact,
+    )
+    from dnr_ds_forge.contracts.run_state import PipelinePhase, RunCheckpoint, RunStatus
+    from dnr_ds_forge.orchestrator.engine import ForgeEngine
+    from dnr_ds_forge.publishers.github_manager import GitHubRepoInfo
+    from dnr_ds_forge.publishers.vercel_deployer import VercelDeploymentInfo
+
+    settings = ForgeSettings(
+        root_dir=tmp_path,
+        forge=ForgeYamlConfig(),
+        providers_catalog=ProvidersCatalog(),
+        github_owner="surzua",
+        github_pat="ghp_test_token",
+        vercel_token="vc_test_token",
+    )
+    run_id = "run_20261231_rehydrate"
+    slug = "ipc-tpm-chile"
+    run_dir = settings.runs_dir / run_id
+    art_dir = run_dir / "artifacts"
+    art_dir.mkdir(parents=True)
+
+    # Deliberately do NOT create `workspaces/<run_id>/<slug>/` (simulating fresh GHA job)
+    missing_ws = settings.workspaces_dir / run_id / slug
+    cp = RunCheckpoint(
+        run_id=run_id,
+        status=RunStatus.WAITING_HUMAN_APPROVAL,
+        current_phase=PipelinePhase.PACKAGING,
+        project_slug=slug,
+        owned_github_slug=slug,
+        workspace_dir=str(missing_ws),
+        active_dnr_id="2026-12-29-004",
+    )
+    cp.save_atomic(run_dir / "checkpoint.json")
+
+    spec = _make_pure_macro_spec()
+    (art_dir / "01_problem_spec.json").write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+    dep = DeploymentCardArtifact(
+        project_slug=slug,
+        dnr_id=spec.dnr_id,
+        target_platform="vercel",
+        private_github_url=f"https://github.com/surzua/{slug}",
+        preview_app_url="https://prv-ipc-tpm-chile-abc123.vercel.app",
+        preview_vercel_project="prv-ipc-tpm-chile-abc123",
+        launch_kit_path="docs/LAUNCH_KIT.md",
+        linkedin_draft="Ver app: https://prv-ipc-tpm-chile-abc123.vercel.app",
+    )
+    (art_dir / "06_deployment_card.json").write_text(dep.model_dump_json(indent=2), encoding="utf-8")
+    val = ValidationCardArtifact(
+        project_slug=slug,
+        decision=ReviewerDecision.APPROVE_MODEL,
+        leakage_audit_passed=True,
+        baseline_comparison_summary="OK",
+        citizen_impact_translation="OK",
+        limitations=["L1"],
+        model_card_path="docs/MODEL_CARD.md",
+    )
+    (art_dir / "05_validation_card.json").write_text(val.model_dump_json(indent=2), encoding="utf-8")
+
+    cloned_slugs: list[str] = []
+    promoted_dirs: list[Path] = []
+    deleted_previews: list[str] = []
+    pushed_docs: list[str] = []
+
+    class _FakeGH:
+        owner = "surzua"
+
+        def clone_repo(self, repo_slug: str, dest_dir: Path) -> Path:
+            cloned_slugs.append(repo_slug)
+            (dest_dir / "app").mkdir(parents=True, exist_ok=True)
+            (dest_dir / "app" / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+            (dest_dir / "docs").mkdir(parents=True, exist_ok=True)
+            (dest_dir / "README.md").write_text(
+                "Preview: https://prv-ipc-tpm-chile-abc123.vercel.app\n", encoding="utf-8"
+            )
+            return dest_dir
+
+        def set_repo_public(self, repo_slug: str, **kwargs: object) -> GitHubRepoInfo:
+            return GitHubRepoInfo(
+                owner="surzua",
+                name=repo_slug,
+                full_name=f"surzua/{repo_slug}",
+                html_url=f"https://github.com/surzua/{repo_slug}",
+                clone_url=f"https://github.com/surzua/{repo_slug}.git",
+                private=False,
+            )
+
+        def push_workspace(self, ws: Path, **kwargs: object) -> str:
+            pushed_docs.append((ws / "README.md").read_text(encoding="utf-8"))
+            return "abc12345"
+
+    class _FakeVC:
+        def promote_to_production(self, app_dir: Path, *, project_name: str) -> VercelDeploymentInfo:
+            promoted_dirs.append(app_dir)
+            return VercelDeploymentInfo(
+                deployment_id="dpl_prod",
+                project_name=project_name,
+                url=f"https://{project_name}.vercel.app",
+                ready_state="READY",
+                target="production",
+            )
+
+        def delete_project(self, project_name: str) -> None:
+            deleted_previews.append(project_name)
+
+    engine = ForgeEngine(
+        settings,
+        github_manager=_FakeGH(),  # type: ignore[arg-type]
+        vercel_deployer=_FakeVC(),  # type: ignore[arg-type]
+    )
+    res, _ = engine.approve_run(run_dir=run_dir, sync_dnr=False)
+    assert cloned_slugs == [slug]
+    assert len(promoted_dirs) == 1 and promoted_dirs[0].is_dir()
+    assert deleted_previews == ["prv-ipc-tpm-chile-abc123"]
+    assert res.deployment_card is not None
+    assert res.deployment_card.public_app_url == f"https://{slug}.vercel.app"
+    assert f"https://{slug}.vercel.app" in res.deployment_card.linkedin_draft
+    assert pushed_docs and f"https://{slug}.vercel.app" in pushed_docs[0]
+
+
+
 
 
 

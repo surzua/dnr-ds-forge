@@ -221,6 +221,7 @@ class TabularInspection(BaseModel):
     encoding: str = "utf-8"
     delimiter: str | None = None
     header_row_index: int = Field(default=0, ge=0)
+    sheet_name: str | None = None
     preamble_lines: list[str] = Field(default_factory=list)
     row_count: int = Field(ge=0)
     column_names: list[str] = Field(default_factory=list)
@@ -500,6 +501,8 @@ def _inspect_xlsx_openpyxl(file_path: Path, max_sample_rows: int = 5) -> Tabular
     best_sheet_rows: list[list[Any]] = []
     best_score = -1
     best_sheet_name = ""
+    best_header_idx = 0
+    best_preamble: list[str] = []
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
@@ -530,6 +533,8 @@ def _inspect_xlsx_openpyxl(file_path: Path, max_sample_rows: int = 5) -> Tabular
                 best_score = density_score
                 best_sheet_rows = candidate_rows
                 best_sheet_name = sheet_name
+                best_header_idx = header_idx
+                best_preamble = [" ".join(r).strip() for r in non_empty_rows[:header_idx] if any(r)][:5]
     finally:
         wb.close()
 
@@ -552,6 +557,9 @@ def _inspect_xlsx_openpyxl(file_path: Path, max_sample_rows: int = 5) -> Tabular
     return TabularInspection(
         file_format="xlsx",
         encoding="binary",
+        header_row_index=best_header_idx,
+        sheet_name=best_sheet_name or None,
+        preamble_lines=best_preamble,
         row_count=len(data_rows),
         column_names=columns,
         sample_rows=samples,
@@ -1034,4 +1042,8 @@ def download_and_verify_dataset(
         column_names=inspection.column_names,
         license=license_name,
         encoding=inspection.encoding,
+        delimiter=inspection.delimiter,
+        header_row_index=inspection.header_row_index,
+        sheet_name=inspection.sheet_name,
+        preamble_lines=inspection.preamble_lines[:5],
     )

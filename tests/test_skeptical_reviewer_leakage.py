@@ -1511,3 +1511,102 @@ def test_audit_blocks_high_cardinality_geo_id_code_feature_and_modeler_drops_it(
     assert "codigo_comuna" not in sanitized.feature_columns
     assert "codigo_comuna" in sanitized.exclude_columns
     assert "region" in sanitized.feature_columns
+
+
+def test_p0_signal_gate_blocks_zero_signal_descriptive_and_synthetic_index_features(
+    tmp_path: Path,
+) -> None:
+    """P0-2 & P0-3: Block zero-signal descriptive_inference, row_order_index-only models, and fix classification inference."""
+    from dnr_ds_forge.agents.feature_modeler import _infer_default_modeling_plan
+
+    ws = tmp_path / "zero_signal_ws"
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "models").mkdir(parents=True)
+    (ws / "src" / "features").mkdir(parents=True)
+    (ws / "src" / "models").mkdir(parents=True)
+    (ws / "src" / "features" / "build_features.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "src" / "models" / "train.py").write_text("y = 1\n", encoding="utf-8")
+    (ws / "data" / "processed" / "dataset_clean.csv").write_text(
+        "region,monto_por_beneficiario\n"
+        + "\n".join(f"{(i % 16) + 1},{120.0 + (i % 5)}" for i in range(30))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Case 1: Vacuous descriptive_inference (beats_baseline=False, OOS R²=0.0001, in_sample_r2=0.009, p=0.32)
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "target_column": "monto_por_beneficiario",
+                "higher_is_better": False,
+                "feature_names": ["region"],
+                "statistical_inference": {
+                    "method": "standardized_ols_inference",
+                    "in_sample_r2": 0.0094,
+                    "n_obs": 344,
+                    "coefficients": [{"feature": "region", "standardized_beta": 0.1, "p_value": 0.32}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = _sample_spec(split="descriptive_inference", task_family=DSTaskFamily.STATISTICAL_OR_ECONOMETRIC_INFERENCE)
+    vacuous_res = _sample_modeling_result(
+        split_strategy="descriptive_inference",
+        baseline_mae=6.49,
+        best_mae=6.55,
+        best_r2=0.0001,
+        top_features=[{"feature": "region", "importance": 0.1, "method": "standardized_ols_coef"}],
+    )
+    audit_sig = audit_modeling_workspace(workspace_dir=ws, problem_spec=spec, modeling_result=vacuous_res)
+    assert audit_sig.leakage_audit_passed is False
+    assert any(f.code == "NO_STATISTICAL_SIGNAL" for f in audit_sig.critical_findings)
+
+    # Case 2: Synthetic index-only features (`row_order_index`)
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "target_column": "monto_por_beneficiario",
+                "higher_is_better": False,
+                "feature_names": ["row_order_index"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    idx_res = _sample_modeling_result(
+        split_strategy="descriptive_inference",
+        baseline_mae=6.49,
+        best_mae=6.20,
+        best_r2=0.10,
+        top_features=[{"feature": "row_order_index", "importance": 0.2, "method": "standardized_ols_coef"}],
+    )
+    audit_idx = audit_modeling_workspace(workspace_dir=ws, problem_spec=spec, modeling_result=idx_res)
+    assert audit_idx.leakage_audit_passed is False
+    assert any(f.code == "NO_SUBSTANTIVE_FEATURES" for f in audit_idx.critical_findings)
+
+    # Case 3 (P0-3): SUPERVISED_TABULAR with F1_macro infers classification cleanly (fixed dead enum check)
+    cls_spec = _sample_spec(split="stratified", task_family=DSTaskFamily.SUPERVISED_TABULAR).model_copy(
+        update={
+            "primary_ds_metric": "F1_macro",
+            "title": "Clasificación de Riesgo Operativo por Comuna",
+            "executive_question": "¿Qué comunas caen en categoría de riesgo alto o bajo?",
+        }
+    )
+    cls_preview = {
+        "row_count": 50,
+        "column_names": ["clientes_afectados", "riesgo_categoria"],
+        "columns_stats": [
+            {"name": "clientes_afectados", "dtype": "float64", "n_unique": 45},
+            {"name": "riesgo_categoria", "dtype": "object", "n_unique": 2},
+        ],
+        "sample_rows": [{"clientes_afectados": "300", "riesgo_categoria": "alto"}],
+    }
+    cls_plan = _infer_default_modeling_plan(
+        problem_spec=cls_spec,
+        dataset_preview=cls_preview,
+        effective_split="stratified",
+        pivot_to_statistical_insight=False,
+    )
+    assert cls_plan.target_column == "riesgo_categoria"
+    assert cls_plan.task_type == "classification"
+    assert cls_plan.primary_metric == "F1_macro"

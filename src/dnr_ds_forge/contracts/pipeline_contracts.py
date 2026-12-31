@@ -204,6 +204,10 @@ class VerifiedDataFile(BaseModel):
     column_names: list[str] = Field(default_factory=list)
     license: str = "Unknown / Public Portal"
     encoding: str = "utf-8"
+    delimiter: str | None = None
+    header_row_index: int = Field(default=0, ge=0)
+    sheet_name: str | None = None
+    preamble_lines: list[str] = Field(default_factory=list)
 
 
 class HumanInputRequest(BaseModel):

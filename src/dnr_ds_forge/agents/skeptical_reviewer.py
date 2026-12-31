@@ -14,7 +14,10 @@ from pydantic import BaseModel, Field
 from dnr_ds_forge.agents.base import BaseAgent
 from dnr_ds_forge.agents.feature_modeler import compute_beats_baseline, is_higher_better_metric
 from dnr_ds_forge.config import CapabilityTier
-from dnr_ds_forge.contracts.column_semantics import is_geo_or_id_code_column
+from dnr_ds_forge.contracts.column_semantics import (
+    is_categorical_or_identifier_code,
+    is_geo_or_id_code_column,
+)
 from dnr_ds_forge.contracts.pipeline_contracts import (
     DSTaskFamily,
     EDAReportArtifact,
@@ -1254,6 +1257,23 @@ def audit_modeling_workspace(
             except OSError:
                 pass
 
+        # Numerical Check 4e: Synthetic-index-only / zero-substantive-feature model guard
+        _synthetic_index_names = {"row_order_index", "time_index", "index", "idx"}
+        if active_feature_names and all(
+            fn in _synthetic_index_names or is_categorical_or_identifier_code(fn)
+            for fn in active_feature_names
+        ) and any(fn in _synthetic_index_names for fn in active_feature_names):
+            findings.append(
+                AuditFinding(
+                    code="NO_SUBSTANTIVE_FEATURES",
+                    severity="critical",
+                    location="models/modeling_metrics.json",
+                    message=(
+                        "Model relies exclusively on synthetic row/time indices or raw ID/geo codes "
+                        f"({', '.join(sorted(active_feature_names))}) with zero substantive domain features."
+                    ),
+                )
+            )
     # Numerical Check 5: Baseline honesty comparison
     primary_metric_name = (
         baseline_rows[0].primary_metric_name
@@ -1311,6 +1331,40 @@ def audit_modeling_workspace(
                     ),
                 )
             )
+
+        # Substantive-Signal Gate for descriptive_inference: block completely vacuous zero-signal runs
+        # (beats_baseline=False, OOS R² <= 0.01, in_sample_r2 < 0.05, and zero significant coefficients p < 0.05)
+        if is_descriptive and not deterministic_beats and best_r2_val is not None and best_r2_val <= 0.01:
+            stat_inf = metrics_raw.get("statistical_inference")
+            if isinstance(stat_inf, dict):
+                in_r2 = stat_inf.get("in_sample_r2")
+                coefs = stat_inf.get("coefficients")
+                pvals = [
+                    float(c["p_value"])
+                    for c in (coefs if isinstance(coefs, list) else [])
+                    if isinstance(c, dict)
+                    and isinstance(c.get("p_value"), (int, float))
+                    and math.isfinite(float(c["p_value"]))
+                ]
+                if (
+                    isinstance(in_r2, (int, float))
+                    and float(in_r2) < 0.05
+                    and pvals
+                    and all(p >= 0.05 for p in pvals)
+                ):
+                    findings.append(
+                        AuditFinding(
+                            code="NO_STATISTICAL_SIGNAL",
+                            severity="critical",
+                            location="models/modeling_metrics.json",
+                            message=(
+                                f"Zero statistical signal in `descriptive_inference`: best model "
+                                f"`{modeling_result.best_model_name}` does not beat baseline "
+                                f"(OOS R²={best_r2_val:.4f}, in-sample R²={float(in_r2):.4f} < 0.05) "
+                                f"and all {len(pvals)} coefficient(s) have p >= 0.05."
+                            ),
+                        )
+                    )
 
     # Flag statutory/definitional circularity (e.g. predicting Chilean UF from IPC)
     target_low = str(metrics_raw.get("target_column") or "").strip().lower()

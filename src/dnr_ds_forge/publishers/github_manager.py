@@ -341,6 +341,50 @@ class GitHubRepoManager:
                 f"(HTTP {resp.status_code}): {self._redact(resp.text[:400])}"
             )
 
+    def clone_repo(
+        self,
+        slug: str,
+        dest_dir: Path,
+        *,
+        branch: str = "main",
+        timeout_seconds: int = 120,
+    ) -> Path:
+        """Shallow-clone a private or public repository into `dest_dir` using transient HTTP header auth.
+
+        Removes `.git` after cloning so no auth metadata remains and `dest_dir` acts as a clean workspace.
+        """
+        target = dest_dir.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        basic_token = base64.b64encode(f"x-access-token:{self._token}".encode()).decode("ascii")
+        auth_header = f"AUTHORIZATION: basic {basic_token}"
+        clone_url = f"https://github.com/{self.owner}/{slug}.git"
+
+        with tempfile.TemporaryDirectory(prefix="dnr_forge_clone_") as tmp:
+            tmp_checkout = Path(tmp) / "repo"
+            self._run_git(
+                [
+                    "-c",
+                    f"http.https://github.com/.extraheader={auth_header}",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    branch,
+                    clone_url,
+                    str(tmp_checkout),
+                ],
+                cwd=Path(tmp),
+                timeout_seconds=timeout_seconds,
+            )
+            git_dir = tmp_checkout / ".git"
+            if git_dir.exists():
+                shutil.rmtree(git_dir, ignore_errors=True)
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(tmp_checkout, target)
+        logger.info("Rehydrated workspace from GitHub repository %s/%s into %s", self.owner, slug, target)
+        return target
+
     def push_workspace(
         self,
         workspace_dir: Path,

@@ -1172,6 +1172,15 @@ class ForgeEngine:
 
         workspace_dir = self._resolve_workspace_dir(checkpoint, problem_spec.project_slug)
         checkpoint.workspace_dir = str(workspace_dir)
+        # Rehydrate ephemeral GitHub Actions workspace from private GitHub repo if already packaged/pushed
+        _, _, _, _, _, _, prev_deployment_card = self._load_run_artifacts(artifacts_dir)
+        if PipelinePhase.DATA_SCOUT in checkpoint.completed_phases and not (workspace_dir / "data").is_dir():
+            self._maybe_rehydrate_workspace_from_github(
+                workspace_dir=workspace_dir,
+                slug=checkpoint.owned_github_slug or problem_spec.project_slug,
+                deployment_card=prev_deployment_card,
+                checkpoint=checkpoint,
+            )
         # Restore persisted token & per-phase call budget so resume doesn't reset caps to 0
         self.router.budget_guard.restore_usage(
             total_tokens=checkpoint.tokens_used,
@@ -1644,6 +1653,18 @@ class ForgeEngine:
 
         gh = self.github_manager or self._build_github_manager()
 
+        # Rehydrate ephemeral workspace (e.g. across GitHub Actions jobs) by cloning the private repo
+        # so Vercel production promotion and doc link updates run on real `app/` files.
+        app_dir = workspace_dir / "app"
+        if deployment_card.target_platform == "vercel" and not app_dir.is_dir():
+            self._maybe_rehydrate_workspace_from_github(
+                workspace_dir=workspace_dir,
+                slug=checkpoint.owned_github_slug or slug,
+                deployment_card=deployment_card,
+                checkpoint=checkpoint,
+                github_manager=gh,
+            )
+
         # 1. Promote live app to public production
         public_app_url: str | None = deployment_card.public_app_url
         if deployment_card.target_platform == "hf_spaces":
@@ -1654,8 +1675,9 @@ class ForgeEngine:
             vc = self.vercel_deployer or self._build_vercel_deployer()
             app_dir = workspace_dir / "app"
             if app_dir.is_dir():
-                prod_info = vc.promote_to_production(app_dir, project_name=slug)
-                public_app_url = prod_info.url
+                if not public_app_url or public_app_url == deployment_card.preview_app_url:
+                    prod_info = vc.promote_to_production(app_dir, project_name=slug)
+                    public_app_url = prod_info.url
                 # Remove ephemeral preview project once canonical production is live
                 if (
                     deployment_card.preview_vercel_project
@@ -1669,8 +1691,11 @@ class ForgeEngine:
                             deployment_card.preview_vercel_project,
                             exc,
                         )
-            else:
-                public_app_url = deployment_card.preview_app_url
+            elif not public_app_url:
+                raise RuntimeError(
+                    f"Cannot promote Vercel app for '{slug}' to production: workspace '{app_dir}' "
+                    "is missing locally and could not be rehydrated from GitHub."
+                )
 
         # 2. Refresh preview URL -> public URL inside LAUNCH_KIT.md, README.md, and drafts
         old_preview_url = deployment_card.preview_app_url
@@ -1772,6 +1797,36 @@ class ForgeEngine:
             dnr_sync,
         )
 
+    def _maybe_rehydrate_workspace_from_github(
+        self,
+        *,
+        workspace_dir: Path,
+        slug: str,
+        deployment_card: DeploymentCardArtifact | None,
+        checkpoint: RunCheckpoint,
+        github_manager: GitHubRepoManager | None = None,
+    ) -> bool:
+        """Clone the run's private GitHub repo into `workspace_dir` when running on a fresh GHA runner."""
+        has_remote_repo = bool(
+            (deployment_card and deployment_card.private_github_url) or checkpoint.owned_github_slug
+        )
+        if not has_remote_repo:
+            return False
+        if github_manager is None and self.github_manager is None and not self.settings.github_pat:
+            return False
+        try:
+            gh = github_manager or self.github_manager or self._build_github_manager()
+            gh.clone_repo(slug, workspace_dir)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Could not rehydrate workspace '%s' from GitHub repo '%s': %s",
+                workspace_dir,
+                slug,
+                exc,
+            )
+            return False
+
     def discard_run(
         self,
         *,
@@ -1787,9 +1842,21 @@ class ForgeEngine:
                 f"Run '{checkpoint.run_id}' is already COMPLETED and cannot be discarded."
             )
 
-        if delete_private_repo and checkpoint.project_slug:
-            gh = self.github_manager or self._build_github_manager()
-            gh.delete_repo(checkpoint.project_slug)
+        repo_slug_to_delete = checkpoint.owned_github_slug or checkpoint.project_slug
+        if (
+            delete_private_repo
+            and repo_slug_to_delete
+            and (self.github_manager is not None or self.settings.github_pat)
+        ):
+            try:
+                gh = self.github_manager or self._build_github_manager()
+                gh.delete_repo(repo_slug_to_delete)
+            except Exception as exc:
+                logger.warning(
+                    "Non-fatal: failed to delete private preview repo '%s' on discard: %s",
+                    repo_slug_to_delete,
+                    exc,
+                )
 
         # Clean up any preview deployments (Vercel ephemeral project / HF Space) so discarded runs stay private
         _, _, _, _, _, _, deployment_card = self._load_run_artifacts(run_dir / "artifacts")
@@ -1856,10 +1923,18 @@ class ForgeEngine:
 
         slug = deployment_card.project_slug
         workspace_dir = self._resolve_workspace_dir(checkpoint, slug)
+        gh = self.github_manager or self._build_github_manager()
+        if not workspace_dir.is_dir():
+            self._maybe_rehydrate_workspace_from_github(
+                workspace_dir=workspace_dir,
+                slug=checkpoint.owned_github_slug or slug,
+                deployment_card=deployment_card,
+                checkpoint=checkpoint,
+                github_manager=gh,
+            )
         if not workspace_dir.is_dir():
             raise FileNotFoundError(f"Workspace directory not found: {workspace_dir}")
 
-        gh = self.github_manager or self._build_github_manager()
         runs = gh.list_workflow_runs(slug, per_page=5)
         if not runs:
             raise ValueError(f"No GitHub Actions workflow runs found for {gh.owner}/{slug}.")
@@ -2044,7 +2119,11 @@ class ForgeEngine:
                     RunStatus.STOPPED_EARLY,
                 },
             )
-            cp = self.discard_run(run_dir=run_dir, delete_private_repo=False)
+            cp_pre = RunCheckpoint.load(run_dir / "checkpoint.json")
+            cp = self.discard_run(
+                run_dir=run_dir,
+                delete_private_repo=bool(cp_pre.owned_github_slug),
+            )
             return (
                 "🗑️ <b>Corrida descartada</b>\n\n"
                 f"• <b>Run ID:</b> <code>{html.escape(cp.run_id)}</code>\n"

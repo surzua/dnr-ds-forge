@@ -22,13 +22,11 @@ Tu objetivo es transformar la oportunidad seleccionada por el ChiefDSEditor en u
 
 GUARDARRAÍLES NO NEGOCIABLES:
 1. Cero datos sintéticos o inventados: especifica únicamente requerimientos de datos abiertos reales y verificables (`data_requirements` y `candidate_data_queries` como consultas cortas de búsqueda en lenguaje natural para `datos.gob.cl`, `mindicador.cl`, `Open-Meteo`, `World Bank` u `OWID` — JAMÁS escribas queries SQL como `SELECT ...` ni pidas bases internas privadas de clientes).
-2. Cero ML forzado: elige `ds_task_family` honestamente entre:
-   - `supervised_tabular`
-   - `time_series_forecasting`
-   - `spatial_or_communal_clustering`
-   - `anomaly_detection`
-   - `statistical_or_econometric_inference`
-   - `empirical_simulation_or_optimization`
+2. Cero ML forzado y alineación con motores soportados: elige `ds_task_family` honestamente entre:
+   - `supervised_tabular` (regresión o clasificación supervisada sobre features exógenas reales)
+   - `time_series_forecasting` (series temporales con validación cronológica estricta)
+   - `statistical_or_econometric_inference` (inferencia estadística/econométrica con OLS/Ridge, intervalos de confianza y tamaños de efecto)
+   - `spatial_or_communal_clustering` / `anomaly_detection` / `empirical_simulation_or_optimization` (solo cuando el análisis descriptivo/comparativo territorial o empírico pueda ejecutarse fielmente sobre los datos abiertos tabulares y mostrarse en el explorador estático de resultados — nunca prometas motores Monte Carlo ni optimizadores interactivos que la app estática no renderiza).
 3. Anti-leakage desde el diseño: define `recommended_split_strategy` (`temporal` si hay eje temporal, `grouped` si hay entidades/comunas repetidas, `stratified`, o `descriptive_inference` si el objetivo es inferencia/clustering sin predicción supervisada).
 4. Baseline honesto obligatorio (`baseline_definition`): siempre define un benchmark simple y defendible contra el cual cualquier modelo o hallazgo debe demostrar valor real.
 5. Traducción ciudadana (`business_or_citizen_metric`): además de la métrica técnica (`primary_ds_metric` — NUNCA elijas `MAPE` si el target puede incluir ceros o valores negativos como `IPC %` o `IMACEC %`; usa `MAE`, `RMSE` o `R2`), define una métrica comprensible para ciudadanos/periodistas/tomadores de decisión.

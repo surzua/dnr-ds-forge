@@ -88,7 +88,7 @@ jobs:
             uv-cache-${{ runner.os }}-
 
       - name: Restore lightweight forge state (runs + state, excluding .venv)
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             runs
@@ -195,7 +195,7 @@ jobs:
               "${CMD[@]}"
               ;;
             discard)
-              CMD=(ds-forge discard)
+              CMD=(ds-forge discard --delete-private-repo)
               if [ "$INPUT_DRY_RUN" != "true" ]; then
                 CMD+=(--notify)
               fi
@@ -232,6 +232,15 @@ jobs:
       - name: Ensure cacheable forge state directories exist
         if: always()
         run: mkdir -p runs state ~/.cache/uv
+
+      - name: Save lightweight forge state even on failure (runs + state)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            runs
+            state
+          key: forge-state-${{ github.run_id }}
 
       - name: Upload run artifacts and checkpoints
         if: always()
