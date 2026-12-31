@@ -515,3 +515,154 @@ class OpenDataScoutAgent(BaseAgent):
 
         artifact_path = self.save_artifact("02_data_manifest.json", manifest)
         return manifest, artifact_path
+
+    def augment_manifest(
+        self,
+        *,
+        problem_spec: ProblemSpecArtifact,
+        existing_manifest: DataManifestArtifact,
+        extra_search_plan: DataSearchPlan,
+        workspace_dir: Path,
+        toolkit: OpenDataToolkit | None = None,
+        http_client: httpx.Client | None = None,
+        max_new_files: int = 3,
+    ) -> tuple[DataManifestArtifact, Path, list[VerifiedDataFile]]:
+        """Incrementally discover, download, and SHA-256-verify additional open datasets.
+
+        Preserves all existing verified files and deduplicates by SHA-256 and local filename.
+        Returns `(updated_manifest, artifact_path, newly_added_files)`.
+        """
+        resolved_workspace = workspace_dir.resolve()
+        raw_dir = resolved_workspace / "data" / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        data_toolkit = toolkit or OpenDataToolkit()
+        min_rows = self.ctx.settings.forge.sandbox.min_verified_rows
+        max_size_mb = self.ctx.settings.forge.sandbox.max_single_file_mb
+
+        valid_mindicador = [
+            code.lower()
+            for code in extra_search_plan.mindicador_indicators
+            if code.lower() in MINDICADOR_CATALOG
+        ]
+        if not any(
+            [
+                extra_search_plan.ckan_queries,
+                valid_mindicador,
+                extra_search_plan.owid_queries,
+                extra_search_plan.world_bank_codes,
+                extra_search_plan.hf_queries,
+            ]
+        ):
+            return existing_manifest, self.ctx.artifacts_dir / "02_data_manifest.json", []
+
+        discovered = data_toolkit.discover_candidates(
+            ckan_queries=extra_search_plan.ckan_queries,
+            mindicador_indicators=valid_mindicador,
+            mindicador_years=extra_search_plan.mindicador_years,
+            owid_queries=extra_search_plan.owid_queries,
+            world_bank_query=problem_spec.title if extra_search_plan.world_bank_codes else "",
+            world_bank_codes=extra_search_plan.world_bank_codes,
+            hf_queries=extra_search_plan.hf_queries,
+            direct_urls=[],
+        )
+        if not discovered:
+            return existing_manifest, self.ctx.artifacts_dir / "02_data_manifest.json", []
+
+        existing_hashes = {vf.sha256 for vf in existing_manifest.verified_files}
+        existing_names = {Path(vf.local_path).name for vf in existing_manifest.verified_files}
+        existing_urls = {vf.source_url for vf in existing_manifest.verified_files}
+
+        newly_added: list[VerifiedDataFile] = []
+        failed_sources = list(existing_manifest.failed_sources)
+
+        for idx, cand in enumerate(discovered):
+            if len(newly_added) >= max_new_files:
+                break
+            if cand.download_url in existing_urls:
+                continue
+            try:
+                if cand.source_portal == "mindicador_cl":
+                    indicator = str(cand.extra.get("indicator") or "")
+                    years = list(
+                        cand.extra.get("years")
+                        or extra_search_plan.mindicador_years
+                        or default_mindicador_years(span=5)
+                    )
+                    vf = data_toolkit.mindicador.fetch_multi_year_csv(
+                        indicator,
+                        years=years,
+                        dest_dir=raw_dir,
+                        min_rows=min_rows,
+                    )
+                elif cand.source_portal == "open_meteo_chile":
+                    vf = data_toolkit.open_meteo_chile.fetch_chile_daily_weather_csv(
+                        dest_dir=raw_dir,
+                        days_back=int(cand.extra.get("days_back") or 365),
+                        min_rows=min_rows,
+                    )
+                elif cand.source_portal == "sinca_chile":
+                    vf = data_toolkit.sinca_chile.fetch_sinca_stations_csv(
+                        dest_dir=raw_dir,
+                        min_rows=min(15, min_rows),
+                    )
+                else:
+                    slug_base = re.sub(r"[^a-zA-Z0-9]+", "_", cand.candidate_id).strip("_")[:44]
+                    ext = f".{cand.format_hint.lower()}" if cand.format_hint else ".csv"
+                    if ext not in {".csv", ".tsv", ".json", ".geojson", ".xlsx", ".zip", ".parquet"}:
+                        ext = ".csv"
+                    candidate_filename = f"aug_{slug_base}{ext}" if slug_base else f"aug_{idx}{ext}"
+                    if (raw_dir / candidate_filename).exists() or candidate_filename in existing_names:
+                        url_hash = hashlib.sha256(cand.download_url.encode("utf-8")).hexdigest()[:6]
+                        candidate_filename = f"aug_{slug_base[:36]}_{url_hash}{ext}"
+                    vf = download_and_verify_dataset(
+                        url=cand.download_url,
+                        dest_dir=raw_dir,
+                        source_name=f"{cand.source_portal}: {cand.title[:90]}",
+                        license_name=cand.license,
+                        min_rows=min_rows,
+                        max_size_mb=max_size_mb,
+                        filename_hint=candidate_filename,
+                        client=http_client,
+                    )
+
+                if vf.sha256 in existing_hashes:
+                    continue
+                with contextlib.suppress(ValueError):
+                    vf.local_path = (
+                        Path(vf.local_path).resolve().relative_to(resolved_workspace).as_posix()
+                    )
+                existing_hashes.add(vf.sha256)
+                existing_names.add(Path(vf.local_path).name)
+                existing_urls.add(vf.source_url)
+                newly_added.append(vf)
+                self.logger.info(
+                    "[%s] Augmented manifest with %s (%d rows, sha256=%s...)",
+                    self.name,
+                    Path(vf.local_path).name,
+                    vf.row_count,
+                    vf.sha256[:12],
+                )
+            except Exception as exc:
+                failed_sources.append(f"[augment] {cand.title}: {exc}")
+
+        if not newly_added:
+            return existing_manifest, self.ctx.artifacts_dir / "02_data_manifest.json", []
+
+        updated_manifest = existing_manifest.model_copy(
+            update={
+                "verified_files": [*existing_manifest.verified_files, *newly_added],
+                "failed_sources": failed_sources,
+                "notes": (
+                    f"{existing_manifest.notes} | Enriched with {len(newly_added)} verified source(s): "
+                    f"{', '.join(Path(f.local_path).name for f in newly_added)}."
+                ).strip(" |"),
+            }
+        )
+        _write_data_readme(resolved_workspace, problem_spec, updated_manifest)
+        (resolved_workspace / "data" / "02_data_manifest.json").write_text(
+            updated_manifest.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        artifact_path = self.save_artifact("02_data_manifest.json", updated_manifest)
+        return updated_manifest, artifact_path, newly_added

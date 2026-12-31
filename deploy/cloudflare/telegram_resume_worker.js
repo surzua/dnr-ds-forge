@@ -14,6 +14,7 @@ const ALLOWED_COMMANDS = new Set([
   "status",
   "approve",
   "revise",
+  "iterate",
   "skip",
   "key",
   "discard",
@@ -111,7 +112,7 @@ export default {
     if (cmd === "help") {
       await sendTelegramMessage(
         env,
-        "🤖 <b>dnr-ds-forge</b>\nComandos: <code>/status</code>, <code>/approve</code>, <code>/revise &lt;instrucción&gt;</code>, <code>/skip</code>, <code>/key NOMBRE=VALOR</code>, <code>/discard</code>."
+        "🤖 <b>dnr-ds-forge</b>\nComandos: <code>/status</code>, <code>/approve</code>, <code>/iterate &lt;instrucción&gt;</code>, <code>/revise &lt;instrucción&gt;</code>, <code>/skip</code>, <code>/key NOMBRE=VALOR</code>, <code>/discard</code>."
       );
       return new Response("OK", { status: 200 });
     }
@@ -130,10 +131,10 @@ export default {
     const firstToken = rest.split(/\s+/)[0] || "";
     if (firstToken.startsWith("run_")) {
       inputs.run_id = firstToken;
-      if (cmd === "revise") {
+      if (cmd === "revise" || cmd === "iterate") {
         inputs.revise_instruction = rest.slice(firstToken.length).trim();
       }
-    } else if (cmd === "revise") {
+    } else if (cmd === "revise" || cmd === "iterate") {
       inputs.revise_instruction = rest;
     }
 

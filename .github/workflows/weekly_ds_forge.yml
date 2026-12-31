@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Operación a ejecutar: run | poll_telegram | resume | approve | status | skip | discard | revise"
+        description: "Operación a ejecutar: run | poll_telegram | resume | approve | status | skip | discard | revise | iterate"
         type: choice
         required: true
         default: "run"
@@ -19,6 +19,7 @@ on:
           - skip
           - discard
           - revise
+          - iterate
       window_days:
         description: "Ventana de días de DNR a evaluar (lunes-domingo = 7)"
         type: string
@@ -44,7 +45,7 @@ on:
           - auto
           - hf_spaces
       revise_instruction:
-        description: "Instrucción de revisión opcional para Agente 6 (usada con action=resume)"
+        description: "Instrucción de revisión o iteración opcional (usada con action=resume, revise o iterate)"
         type: string
         required: false
         default: ""
@@ -76,7 +77,7 @@ jobs:
           pip install -e .
 
       - name: Install Chromium for Agent 7 UX Visual Audit
-        if: inputs.action == 'run' || inputs.action == 'resume' || inputs.action == 'revise' || inputs.action == 'skip' || inputs.action == 'poll_telegram'
+        if: inputs.action == 'run' || inputs.action == 'resume' || inputs.action == 'revise' || inputs.action == 'iterate' || inputs.action == 'skip' || inputs.action == 'poll_telegram'
         run: playwright install chromium --with-deps
 
       - name: Cache uv package downloads (never cache workspace .venv)
@@ -210,6 +211,25 @@ jobs:
                 exit 2
               fi
               CMD=(ds-forge revise --instruction "$INPUT_REVISE")
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                CMD+=(--dry-run --no-notify)
+              else
+                CMD+=(--publish --notify)
+              fi
+              if [ -n "$INPUT_PLATFORM" ] && [ "$INPUT_PLATFORM" != "auto" ]; then
+                CMD+=(--platform "$INPUT_PLATFORM")
+              fi
+              if [ -n "$INPUT_RUN_ID" ]; then
+                CMD+=("$INPUT_RUN_ID")
+              fi
+              "${CMD[@]}"
+              ;;
+            iterate)
+              if [ -z "$INPUT_REVISE" ]; then
+                echo "Error: revise_instruction es obligatoria cuando action=iterate" >&2
+                exit 2
+              fi
+              CMD=(ds-forge iterate --instruction "$INPUT_REVISE")
               if [ "$INPUT_DRY_RUN" = "true" ]; then
                 CMD+=(--dry-run --no-notify)
               else

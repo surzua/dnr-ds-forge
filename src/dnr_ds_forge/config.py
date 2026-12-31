@@ -69,6 +69,20 @@ class ModelingConfig(BaseModel):
     install_optional_packages: bool = True
 
 
+class PeerReviewConfig(BaseModel):
+    """Configuration for Agent 5.5 (Post-v1 Peer Review & Iterative Refinement)."""
+
+    enabled: bool = True
+    min_rounds: int = Field(default=1, ge=0, le=3)
+    max_rounds: int = Field(default=3, ge=1, le=5)
+    stop_when_baseline_beaten: bool = True
+    allow_new_data_fetch: bool = True
+    require_ux_audit_each_round: bool = True
+    forbid_internal_jargon_in_ui: bool = True
+    min_improvement_to_promote: float = 0.005
+    max_extra_tokens_per_round: int = 45_000
+
+
 class PathsConfig(BaseModel):
     runs_dir: str = "runs"
     workspaces_dir: str = "workspaces"
@@ -88,6 +102,7 @@ class ForgeYamlConfig(BaseModel):
     llm: LLMRuntimeConfig = Field(default_factory=LLMRuntimeConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     modeling: ModelingConfig = Field(default_factory=ModelingConfig)
+    peer_review: PeerReviewConfig = Field(default_factory=PeerReviewConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
 

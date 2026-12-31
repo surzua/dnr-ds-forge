@@ -75,6 +75,7 @@ class RunCheckpoint(BaseModel):
     tokens_used: int = 0
     llm_calls_by_phase: dict[str, int] = Field(default_factory=dict)
     modeling_iterations: int = 0
+    peer_review_rounds: int = 0
     pivoted_to_statistical_insight: bool = False
 
     pending_human_prompt: str | None = None

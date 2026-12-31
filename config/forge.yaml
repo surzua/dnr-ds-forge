@@ -43,6 +43,17 @@ modeling:
   min_relative_improvement: 0.005
   install_optional_packages: true
 
+peer_review:
+  enabled: true
+  min_rounds: 1
+  max_rounds: 3
+  stop_when_baseline_beaten: true
+  allow_new_data_fetch: true
+  require_ux_audit_each_round: true
+  forbid_internal_jargon_in_ui: true
+  min_improvement_to_promote: 0.005
+  max_extra_tokens_per_round: 45000
+
 paths:
   runs_dir: runs
   workspaces_dir: workspaces

@@ -752,6 +752,65 @@ def revise_cmd(
     )
 
 
+@app.command("iterate")
+def iterate_cmd(
+    run_id: str | None = typer.Argument(
+        None, help="Optional run_id in WAITING_HUMAN_APPROVAL or STOPPED_EARLY."
+    ),
+    instruction: str = typer.Option(
+        ...,
+        "--instruction",
+        "-i",
+        help="Senior DS Peer Review instruction (extra data, features, or models) for Agent 5.5.",
+    ),
+    platform: str | None = typer.Option(
+        None,
+        "--platform",
+        help="Optional deployment platform override: `hf_spaces` or `vercel`.",
+    ),
+    dry_run: bool | None = typer.Option(
+        None,
+        "--dry-run/--publish",
+        help="Override checkpoint dry-run mode.",
+    ),
+    notify: bool | None = typer.Option(
+        None,
+        "--notify/--no-notify",
+        help="Send updated Telegram approval card when ready (default: on for non-dry-run).",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Execute a human-directed Senior DS Peer Review round (Agent 5.5 + Agent 5 + Agent 6 + Agent 7 UX)."""
+    _configure_logging(verbose)
+    if platform is not None and platform not in {"hf_spaces", "vercel"}:
+        console.print("[red]--platform must be either 'hf_spaces' or 'vercel'.[/red]")
+        raise typer.Exit(code=2)
+    settings = load_settings()
+    resolver = ForgeEngine(settings)
+    run_dir = resolver.resolve_run_dir(
+        run_id,
+        preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL, RunStatus.STOPPED_EARLY},
+    )
+    cp = RunCheckpoint.load(run_dir / "checkpoint.json")
+    eff_dry = cp.dry_run if dry_run is None else dry_run
+    should_notify = (not eff_dry) if notify is None else notify
+    engine = ForgeEngine(settings, notify_telegram=should_notify)
+    with engine.acquire_forge_lock():
+        result = engine.iterate_run(
+            run_dir=run_dir,
+            instruction=instruction,
+            dry_run=dry_run,
+            platform_override=platform,  # type: ignore[arg-type]
+        )
+
+    if result.deployment_card:
+        _render_deployment_card(result.deployment_card, result.workspace_dir)
+    console.print(
+        f"[green]Iterated run {result.checkpoint.run_id} (peer_review_rounds={result.checkpoint.peer_review_rounds}) "
+        f"finished with status={result.checkpoint.status.value}.[/green]"
+    )
+
+
 @app.command("discard")
 def discard_cmd(
     run_id: str | None = typer.Argument(

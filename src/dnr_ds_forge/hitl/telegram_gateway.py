@@ -47,6 +47,7 @@ class TelegramCommandType(StrEnum):
     KEY = "key"
     SKIP = "skip"
     REVISE = "revise"
+    ITERATE = "iterate"
     APPROVE = "approve"
     DISCARD = "discard"
     HELP = "help"
@@ -70,6 +71,9 @@ class TelegramCommand(BaseModel):
         if self.command == TelegramCommandType.REVISE:
             snippet = (self.instruction or "")[:80]
             return f"/revise {snippet!r} (update_id={self.update_id})"
+        if self.command == TelegramCommandType.ITERATE:
+            snippet = (self.instruction or "")[:80]
+            return f"/iterate {snippet!r} (update_id={self.update_id})"
         suffix = f" {self.run_id}" if self.run_id else ""
         return f"/{self.command.value}{suffix} (update_id={self.update_id})"
 
@@ -150,11 +154,16 @@ def parse_telegram_command(
             key_value=key_value,
         )
 
-    if cmd_token == "revise":
+    if cmd_token in {"revise", "iterate"}:
         if not remainder:
+            example = (
+                "/revise destaca las 5 comunas con más cortes en el gráfico principal"
+                if cmd_token == "revise"
+                else "/iterate agrega TPM e IMACEC y prueba rezagos estacionales"
+            )
             raise ValueError(
-                "Uso: <code>/revise &lt;instrucción concreta&gt;</code> "
-                "(ej. <code>/revise destaca las 5 comunas con más cortes en el gráfico principal</code>)."
+                f"Uso: <code>/{cmd_token} &lt;instrucción concreta&gt;</code> "
+                f"(ej. <code>{example}</code>)."
             )
         run_id_opt: str | None = None
         instruction = remainder
@@ -163,9 +172,11 @@ def parse_telegram_command(
             run_id_opt = rev_parts[0]
             instruction = rev_parts[1].strip()
         if not instruction:
-            raise ValueError("Debes incluir una instrucción después del run_id en <code>/revise</code>.")
+            raise ValueError(
+                f"Debes incluir una instrucción después del run_id en <code>/{cmd_token}</code>."
+            )
         return TelegramCommand(
-            command=TelegramCommandType.REVISE,
+            command=TelegramCommandType(cmd_token),
             update_id=update_id,
             chat_id=chat_id,
             run_id=run_id_opt,
@@ -251,7 +262,8 @@ def format_help_message() -> str:
         "• <code>/status</code> — Estado de la corrida activa (fase, tema, tokens)\n"
         "• <code>/key NOMBRE=VALOR</code> — Inyecta una credencial pedida y reanuda Data Scout\n"
         "• <code>/skip</code> — Descarta el candidato bloqueado y pasa al Fallback #2/#3\n"
-        "• <code>/revise &lt;instrucción&gt;</code> — Aplica feedback con Agente 6 + 4 Gates y actualiza el preview\n"
+        "• <code>/revise &lt;instrucción&gt;</code> — Aplica feedback editorial/UX con Agente 6 + Agente 7 y actualiza el preview\n"
+        "• <code>/iterate &lt;instrucción&gt;</code> — Ejecuta una ronda extra de Peer Review DS (datos/features/modelos + UX) y commitea al preview\n"
         "• <code>/approve</code> — Publica Repo GitHub + App en producción y marca <code>published</code> en DNR\n"
         "• <code>/discard</code> — Descarta la corrida sin exponer nada público"
     )
@@ -384,6 +396,18 @@ def format_approval_card(
         score_txt = f"{deployment_card.ux_score:.1f}/10" if deployment_card.ux_score is not None else "N/A"
         lines.append(f"• <b>Auditoría UX (Agente 7):</b> {ux_icon} {score_txt}")
 
+    if deployment_card.peer_review_rounds > 0:
+        pr_icon = "✅" if deployment_card.peer_review_improved else "📝"
+        pr_status = (
+            "mejora promovida"
+            if deployment_card.peer_review_improved
+            else "ablación documentada en docs/EXPERIMENTS.md"
+        )
+        lines.append(
+            f"• <b>Peer Review DS (Agente 5.5):</b> {pr_icon} "
+            f"{deployment_card.peer_review_rounds} ronda(s) · {pr_status}"
+        )
+
     if deployment_card.ci_passed is not None:
         ci_icon = "✅" if deployment_card.ci_passed else "❌"
         fix_note = (
@@ -445,6 +469,7 @@ def format_approval_card(
             "",
             "<b>⚡ Acciones disponibles:</b>",
             "• <code>/approve</code> — Pasa Repo y App a <b>Público</b> + marca <code>published</code> en DNR",
+            "• <code>/iterate &lt;instrucción&gt;</code> — Ronda extra de Peer Review DS (nuevos datos/features/modelos + UX)",
             "• <code>/revise &lt;instrucción&gt;</code> — Ajusta la app/README con Agente 6 y actualiza el preview",
             "• <code>/discard</code> — Archiva sin publicar nada",
         ]

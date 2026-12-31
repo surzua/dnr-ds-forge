@@ -344,6 +344,8 @@ class DeploymentCardArtifact(BaseModel):
     ci_conclusion: str | None = None
     ci_run_url: str | None = None
     ci_fix_attempts: int = 0
+    peer_review_rounds: int = 0
+    peer_review_improved: bool | None = None
     launch_kit_path: str
     linkedin_draft: str = ""
     reddit_draft: str = ""
@@ -426,3 +428,67 @@ class CIGuardianArtifact(BaseModel):
     fixes_applied: list[str] = Field(default_factory=list)
     failed_steps: list[CIFailedStepInfo] = Field(default_factory=list)
     failure_summary: str | None = None
+
+
+# =============================================================================
+# Phase 5.5 / Agent 5.5: 05b_peer_review.json
+# =============================================================================
+
+
+class ResidualDiagnostics(BaseModel):
+    """Deterministic diagnostic metrics computed on `data/processed/predictions.csv` and `dataset_clean.csv`."""
+
+    n_oof: int = Field(default=0, ge=0)
+    residual_mean: float | None = None
+    residual_std: float | None = None
+    residual_lag1_autocorr: float | None = None
+    outlier_share_3iqr: float = Field(default=0.0, ge=0.0, le=1.0)
+    worst_slice_summary: str | None = None
+    non_stationary_features: list[str] = Field(default_factory=list)
+
+
+class PeerReviewHypothesis(BaseModel):
+    """One falsifiable domain-agnostic improvement hypothesis proposed by Agent 5.5."""
+
+    id: str = Field(min_length=2, max_length=24)
+    axis: Literal["add_open_data", "feature_engineering", "model_benchmark", "framing_ux"]
+    diagnosis: str = Field(min_length=10)
+    hypothesis: str = Field(min_length=10)
+    extra_data_queries: dict[str, list[str]] = Field(default_factory=dict)
+    modeling_hints: dict[str, object] = Field(default_factory=dict)
+    framing_adjustments: str | None = None
+    expected_metric_direction: str = Field(min_length=3)
+
+
+class PeerReviewRoundRecord(BaseModel):
+    """Execution record for a single Peer Review iteration round."""
+
+    round_number: int = Field(ge=1)
+    triggered_by: list[str] = Field(default_factory=list)
+    human_instruction: str | None = None
+    hypotheses: list[PeerReviewHypothesis] = Field(default_factory=list, max_length=3)
+    added_data_files: list[str] = Field(default_factory=list)
+    before_metric_name: str
+    before_baseline_value: float
+    before_best_model_name: str
+    before_best_metric_value: float
+    before_beats_baseline: bool
+    after_best_model_name: str | None = None
+    after_best_metric_value: float | None = None
+    after_beats_baseline: bool | None = None
+    leakage_audit_passed: bool = False
+    ux_audit_passed: bool = False
+    outcome: Literal["IMPROVED_AND_KEPT", "HONEST_NULL_DOCUMENTED", "REVERTED"]
+    decision_rationale: str = Field(min_length=5)
+    commit_sha: str | None = None
+
+
+class PeerReviewReportArtifact(BaseModel):
+    """Output contract of Agent 5.5 (PeerReviewRefinementAgent): `05b_peer_review.json`."""
+
+    project_slug: str
+    rounds: list[PeerReviewRoundRecord] = Field(default_factory=list)
+    final_beats_baseline: bool = False
+    total_rounds_executed: int = Field(default=0, ge=0)
+    promoted_rounds: int = Field(default=0, ge=0)
+    experiments_doc_path: str = "docs/EXPERIMENTS.md"

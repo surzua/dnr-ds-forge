@@ -3108,6 +3108,7 @@ class FeatureAndModelingAgent(BaseAgent):
         code_runner: SandboxCodeRunner | None = None,
         install_deps: bool = True,
         reviewer_feedback: ValidationCardArtifact | None = None,
+        peer_review_guidance: dict[str, Any] | None = None,
         pivot_to_statistical_insight: bool = False,
         iteration: int = 1,
     ) -> tuple[ModelingResultArtifact, Path]:
@@ -3167,6 +3168,9 @@ class FeatureAndModelingAgent(BaseAgent):
                 "retry_instructions": (reviewer_feedback.retry_instructions or "")[:450],
             }
 
+        if peer_review_guidance:
+            plan_payload["peer_review_refinement_guidance"] = peer_review_guidance
+
         mode_instruction = (
             "MODO PIVOTE ESTADÍSTICO HONESTO ACTIVO: diseña un `ModelingPlan` con "
             "`task_type='descriptive_inference'`, `split_strategy='descriptive_inference'`, "
@@ -3174,10 +3178,17 @@ class FeatureAndModelingAgent(BaseAgent):
             "efectos estadísticos reales con variables exógenas frente a un benchmark nulo honesto."
             if pivot_to_statistical_insight
             else (
-                "ATENCIÓN — ITERACIÓN DE CORRECCIÓN TRAS REVISOR ESCÉPTICO: ajusta target, features, "
-                "split o candidatos en `ModelingPlan` para resolver `skeptical_reviewer_feedback`."
-                if reviewer_feedback is not None
-                else "Diseña un `ModelingPlan` declarativo y libre de leakage para este dataset real."
+                "ATENCIÓN — ITERACIÓN DE PEER REVIEW SENIOR: aplica las hipótesis y sugerencias de "
+                "`peer_review_refinement_guidance` (nuevas columnas reales, transformaciones estacionarias "
+                "causales `diff`/`pct_change`/`lag`/`rolling_mean`, lags legítimos y nuevas familias de modelos "
+                "en `candidate_models`) manteniendo CERO data leakage y protocolo de split estricto."
+                if peer_review_guidance and reviewer_feedback is None
+                else (
+                    "ATENCIÓN — ITERACIÓN DE CORRECCIÓN TRAS REVISOR ESCÉPTICO: ajusta target, features, "
+                    "split o candidatos en `ModelingPlan` para resolver `skeptical_reviewer_feedback`."
+                    if reviewer_feedback is not None
+                    else "Diseña un `ModelingPlan` declarativo y libre de leakage para este dataset real."
+                )
             )
         )
 

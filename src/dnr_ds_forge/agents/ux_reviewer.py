@@ -49,6 +49,19 @@ RAW_MODEL_ID_RE = re.compile(
     r"|NullMeanBenchmark|NaivePersistenceBenchmark|DummyMeanBaseline|DummyRegressor|DummyClassifier"
     r")\b"
 )
+# Catches internal workflow/versioning jargon that must NEVER appear in public-facing dashboards
+INTERNAL_PROCESS_JARGON_RE = re.compile(
+    r"(?:"
+    r"\bv[1-9]\b"
+    r"|\bpeer\s*review\b"
+    r"|\biteraci[oó]n\s*(?:v?\d|peer|autom[aá]tica)\b"
+    r"|\bronda\s*[1-9]\b"
+    r"|\bagente\s*[0-9](?:\.[0-9])?\b"
+    r"|\bdnr[- ]ds[- ]forge\b"
+    r"|\bds[- ]forge\b"
+    r")",
+    re.IGNORECASE,
+)
 _DATE_LABEL_RE = re.compile(
     r"^(?:\d+\.\s*)?(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}[-\s]?Q[1-4])$",
     re.IGNORECASE,
@@ -219,6 +232,18 @@ DOM_AUDIT_JS = """
   // 8. Count rendered negative feature bars to verify signed coefficients are never flipped positive
   const renderedNegFeatureCount = document.querySelectorAll('#features-chart .bar-fill.neg').length;
 
+  // 9. Collect visible public-facing dashboard copy (excluding footer/URLs) to guard against internal jargon
+  const publicCopyTexts = [];
+  if (document.title) publicCopyTexts.push(document.title.trim().slice(0, 200));
+  for (const el of document.querySelectorAll(
+    'h1, h2, h3, .badge, .subtitle, .kpi-label, .kpi-sub, #headline-finding, #citizen-impact, #baseline-summary, #comparisons-table td:first-child'
+  )) {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const txt = (el.innerText || el.textContent || '').trim();
+    if (txt) publicCopyTexts.push(txt.slice(0, 400));
+  }
+
   return {
     viewportWidth: vw,
     scrollWidth,
@@ -227,6 +252,7 @@ DOM_AUDIT_JS = """
     overlaps: overlaps.slice(0, 10),
     textOverflows: textOverflows.slice(0, 10),
     uiLabels,
+    publicCopyTexts,
     brokenLiterals: [...new Set(brokenLiterals)],
     emptySections,
     hasCategoryFilter: catSelectVisible,
@@ -375,6 +401,19 @@ def extract_raw_identifier_leaks(labels: list[str]) -> list[str]:
     return leaks
 
 
+def extract_internal_jargon_leaks(texts: list[str]) -> list[str]:
+    """Identify internal iteration/pipeline jargon (e.g. `v2`, `Peer Review`, `Agente 5`) in public UI copy."""
+    leaks: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        for match in INTERNAL_PROCESS_JARGON_RE.findall(text):
+            norm = " ".join(match.split()).lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                leaks.append(match.strip())
+    return leaks
+
+
 def load_expected_negative_feature_count(workspace_dir: Path) -> int:
     """Count top features with negative `standardized_beta` in `app/data/bundle.json`."""
     bundle_json = workspace_dir.resolve() / "app" / "data" / "bundle.json"
@@ -477,6 +516,7 @@ def audit_url_with_browser(
         ("mobile", 390, 844),
     )
     all_raw_leaks: set[str] = set()
+    all_jargon_leaks: set[str] = set()
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(**launch_kwargs)
@@ -670,6 +710,10 @@ def audit_url_with_browser(
                 for leak in raw_leaks:
                     all_raw_leaks.add(leak)
 
+                jargon_leaks = extract_internal_jargon_leaks(metrics.get("publicCopyTexts", []))
+                for jleak in jargon_leaks:
+                    all_jargon_leaks.add(jleak)
+
                 if vp_name == "desktop" and metrics.get("rankingVisible"):
                     r_labels = [str(x).strip() for x in (metrics.get("rankingLabels") or []) if str(x).strip()]
                     r_pills = [str(x).strip().lower() for x in (metrics.get("rankingPills") or []) if str(x).strip()]
@@ -777,6 +821,22 @@ def audit_url_with_browser(
             )
         )
 
+    if all_jargon_leaks:
+        sorted_jargon = sorted(all_jargon_leaks)
+        result.findings.append(
+            UXFinding(
+                code="INTERNAL_PROCESS_JARGON",
+                severity="critical",
+                viewport="both",
+                location="public_dashboard_copy",
+                message=(
+                    "Internal iteration or pipeline jargon leaked into public dashboard copy "
+                    f"({', '.join(sorted_jargon[:6])}); remove version/workflow terms like 'v1/v2', "
+                    "'Peer Review', 'Iteración', or 'Agente N' from user-facing UI."
+                ),
+            )
+        )
+
     return result
 
 
@@ -788,6 +848,7 @@ TU MISIÓN:
 2. Evaluar la experiencia real del usuario:
    - Claridad en los primeros 10 segundos (¿se entiende la pregunta, el hallazgo, el baseline vs modelo y las limitaciones?).
    - Limpieza visual: cero textos montados/recortados, cero nombres técnicos crudos (`snake_case`), contraste legible, barras con dirección/leyenda clara, tablas limpias sin `null` ni `NaN`.
+   - Cero jerga interna de proceso o versiones en el dashboard público: rechaza (`REVISE_UX`) si aparecen términos como `v1`, `v2`, `Peer Review`, `Iteración`, `Ronda 2`, `Agente N` o `DS Forge` en títulos, badges, KPIs, nombres de modelos o textos visibles al lector final.
    - Comodidad en móvil y desktop.
 3. Emitir un veredicto honesto:
    - `APPROVE_UX`: experiencia cuidada, limpia, sin fallas críticas ni visuales notorias (`ux_score >= 7.5`).

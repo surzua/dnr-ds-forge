@@ -227,6 +227,7 @@ REGLAS ABSOLUTAS:
 - Nunca prometas un "verificador personal" ni una "calculadora individual de trámites/elegibilidad" que esta app estática exploratoria no implementa; describe fielmente lo que muestran los datos reales y el análisis estadístico.
 - No repitas ni parafrasees casi textualmente `citizen_impact_translation` dentro de `headline_finding`: `headline_finding` debe ser una síntesis ejecutiva breve (1-2 frases con cifras exactas y unidades correctas) que complemente, no duplique, el párrafo de impacto ciudadano.
 - Si el proyecto pivotó a inferencia estadística/descriptiva (`descriptive_inference`) o tiene `R² < 0`, sé riguroso y honesto con el límite predictivo en lugar de vender ML mágico.
+- PROHIBIDA JERGA INTERNA DE PROCESO O VERSIONES EN EL DASHBOARD PÚBLICO: JAMÁS escribas `v1`, `v2`, `v3`, `Peer Review`, `Iteración`, `Ronda 1/2`, `Agente 5/6/7`, `DS Forge` ni `pipeline` en `executive_tagline`, `headline_finding`, `column_labels` ni en nombres visibles de modelos. Para un lector final esas etiquetas internas no tienen sentido; redacta siempre como una publicación final limpia y directa (el historial de iteraciones pertenece únicamente a `docs/EXPERIMENTS.md` y a los commits de Git).
 - Sé conciso y directo para que la salida JSON sea siempre válida y completa.
 """
 
@@ -277,11 +278,14 @@ class EditorialCraftOutput(BaseModel):
 MODEL_DISPLAY_NAMES: dict[str, str] = {
     "NullMeanBenchmark": "Baseline: Media Histórica",
     "NaivePersistenceBenchmark": "Baseline: Persistencia (Último Valor)",
+    "NaivePersistenceBaseline": "Baseline: Persistencia (Último Valor)",
+    "SeasonalNaiveBaseline": "Baseline: Estacional (t-12)",
     "PersistenceBaseline": "Baseline: Persistencia (Último Valor)",
     "DummyRegressor": "Baseline Nulo (Media)",
     "DummyClassifier": "Baseline Nulo (Clase Mayoritaria)",
     "OLS_Statistical_Inference": "Inferencia Estadística (OLS)",
     "Ridge_Econometric_L2": "Regresión Ridge (L2)",
+    "HuberRegressor": "Regresión Huber (Robusta)",
     "LinearRegression": "Regresión Lineal",
     "Ridge": "Regresión Ridge",
     "Lasso": "Regresión Lasso",
@@ -1304,6 +1308,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         hf_deployer: HFSpacesDeployer | None = None,
         vercel_deployer: VercelDeployer | None = None,
         revision_instruction: str | None = None,
+        commit_message: str | None = None,
         run_ux_review: bool = True,
         ux_browser_audit_override: BrowserUXAuditResult | None = None,
         max_ux_revisions: int = 2,
@@ -1524,14 +1529,19 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             )
 
             # Final push to private GitHub repo + attach preview homepage
-            commit_sha = gh_mgr.push_workspace(
-                ws,
-                repo_info=repo_info,
-                commit_message=(
+            resolved_commit_msg = (
+                commit_message.strip()
+                if commit_message and commit_message.strip()
+                else (
                     f"chore: apply review revision ({revision_instruction[:60]})"
                     if revision_instruction
                     else f"feat: reproducible DS portfolio release for {problem_spec.project_slug}"
-                ),
+                )
+            )
+            commit_sha = gh_mgr.push_workspace(
+                ws,
+                repo_info=repo_info,
+                commit_message=resolved_commit_msg,
             )
             if preview_app_url:
                 gh_mgr.update_repo_metadata(

@@ -28,6 +28,14 @@ from dnr_ds_forge.agents.data_alignment import evaluate_data_question_alignment
 from dnr_ds_forge.agents.data_prep_eda import DataPrepEDAAgent
 from dnr_ds_forge.agents.data_scout import OpenDataScoutAgent
 from dnr_ds_forge.agents.feature_modeler import FeatureAndModelingAgent
+from dnr_ds_forge.agents.peer_reviewer import (
+    PeerReviewRefinementAgent,
+    cleanup_workspace_snapshot,
+    compute_residual_diagnostics,
+    evaluate_peer_review_outcome,
+    restore_workspace_snapshot,
+    snapshot_workspace,
+)
 from dnr_ds_forge.agents.skeptical_reviewer import SkepticalSeniorReviewerAgent
 from dnr_ds_forge.agents.triage_editor import ChiefDSEditor
 from dnr_ds_forge.config import ForgeSettings
@@ -40,6 +48,8 @@ from dnr_ds_forge.contracts.pipeline_contracts import (
     DeploymentCardArtifact,
     EDAReportArtifact,
     ModelingResultArtifact,
+    PeerReviewReportArtifact,
+    PeerReviewRoundRecord,
     ProblemSpecArtifact,
     ReviewerDecision,
     TriagedCandidate,
@@ -88,6 +98,7 @@ class ForgeRunResult:
     eda_report: EDAReportArtifact | None = None
     modeling_result: ModelingResultArtifact | None = None
     validation_card: ValidationCardArtifact | None = None
+    peer_review_report: PeerReviewReportArtifact | None = None
     deployment_card: DeploymentCardArtifact | None = None
 
 
@@ -156,6 +167,7 @@ class ForgeEngine:
         vercel_deployer: VercelDeployer | None = None,
         enable_ux_review: bool = True,
         enable_ci_guardian: bool = True,
+        enable_peer_review: bool | None = None,
         telegram_gateway: TelegramGateway | None = None,
         notify_telegram: bool = False,
     ) -> None:
@@ -170,6 +182,11 @@ class ForgeEngine:
         self.vercel_deployer = vercel_deployer
         self.enable_ux_review = enable_ux_review
         self.enable_ci_guardian = enable_ci_guardian
+        self.enable_peer_review = (
+            self.settings.forge.peer_review.enabled
+            if enable_peer_review is None
+            else enable_peer_review
+        )
         self.telegram_gateway = telegram_gateway
         self.notify_telegram = notify_telegram or (telegram_gateway is not None)
 
@@ -637,8 +654,9 @@ class ForgeEngine:
 
             assert validation_card is not None
             # ------------------------------------------------------------------
-            # Phase 6: PACKAGING, 4 QUALITY GATES & PRIVATE PREVIEW DEPLOY
+            # Phase 6: PACKAGING, 4 QUALITY GATES, PRIVATE PREVIEW + PEER REVIEW
             # ------------------------------------------------------------------
+            run_auto_pr = bool(self.enable_peer_review and self.settings.forge.peer_review.min_rounds >= 1)
             deployment_card = self._run_packaging(
                 ctx=ctx,
                 checkpoint=checkpoint,
@@ -652,7 +670,32 @@ class ForgeEngine:
                 dry_run=dry_run,
                 platform_override=platform_override,
                 code_runner=custom_runner,
+                defer_hitl_notification=run_auto_pr,
             )
+            peer_review_report: PeerReviewReportArtifact | None = None
+            if run_auto_pr:
+                (
+                    data_manifest,
+                    eda_report,
+                    modeling_result,
+                    validation_card,
+                    deployment_card,
+                    peer_review_report,
+                ) = self._run_peer_review_rounds(
+                    ctx=ctx,
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    eda_report=eda_report,
+                    modeling_result=modeling_result,
+                    validation_card=validation_card,
+                    deployment_card=deployment_card,
+                    workspace_dir=workspace_dir,
+                    dry_run=dry_run,
+                    platform_override=platform_override,
+                    code_runner=custom_runner,
+                )
             return ForgeRunResult(
                 checkpoint=checkpoint,
                 checkpoint_path=checkpoint_path,
@@ -664,6 +707,7 @@ class ForgeEngine:
                 eda_report=eda_report,
                 modeling_result=modeling_result,
                 validation_card=validation_card,
+                peer_review_report=peer_review_report,
                 deployment_card=deployment_card,
             )
 
@@ -880,6 +924,7 @@ class ForgeEngine:
             )
 
         assert validation_card is not None
+        run_auto_pr = bool(self.enable_peer_review and self.settings.forge.peer_review.min_rounds >= 1)
         deployment_card = self._run_packaging(
             ctx=ctx,
             checkpoint=checkpoint,
@@ -892,7 +937,31 @@ class ForgeEngine:
             workspace_dir=workspace_dir,
             dry_run=checkpoint.dry_run,
             code_runner=custom_runner,
+            defer_hitl_notification=run_auto_pr,
         )
+        peer_review_report: PeerReviewReportArtifact | None = None
+        if run_auto_pr:
+            (
+                data_manifest,
+                eda_report,
+                modeling_result,
+                validation_card,
+                deployment_card,
+                peer_review_report,
+            ) = self._run_peer_review_rounds(
+                ctx=ctx,
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                deployment_card=deployment_card,
+                workspace_dir=workspace_dir,
+                dry_run=checkpoint.dry_run,
+                code_runner=custom_runner,
+            )
         return ForgeRunResult(
             checkpoint=checkpoint,
             checkpoint_path=checkpoint_path,
@@ -904,6 +973,7 @@ class ForgeEngine:
             eda_report=eda_report,
             modeling_result=modeling_result,
             validation_card=validation_card,
+            peer_review_report=peer_review_report,
             deployment_card=deployment_card,
         )
 
@@ -1091,6 +1161,8 @@ class ForgeEngine:
         platform_override: Literal["hf_spaces", "vercel"] | None = None,
         code_runner: SandboxCodeRunner | None = None,
         revision_instruction: str | None = None,
+        commit_message: str | None = None,
+        defer_hitl_notification: bool = False,
     ) -> DeploymentCardArtifact:
         """Execute Phase 6 (Agent 6): blueprint, 4 Quality Gates, private GitHub + preview deploy."""
         checkpoint.current_phase = PipelinePhase.PACKAGING
@@ -1112,6 +1184,7 @@ class ForgeEngine:
             hf_deployer=self.hf_deployer,
             vercel_deployer=self.vercel_deployer,
             revision_instruction=revision_instruction,
+            commit_message=commit_message,
             run_ux_review=self.enable_ux_review,
             run_ci_guardian=self.enable_ci_guardian,
         )
@@ -1128,10 +1201,10 @@ class ForgeEngine:
                 f"Private preview ready for `{deployment_card.project_slug}`.\n"
                 f"GitHub (private): {deployment_card.private_github_url}\n"
                 f"Preview ({deployment_card.target_platform}): {deployment_card.preview_app_url}\n"
-                "Reply /approve to make public, /revise <instruction>, or /discard."
+                "Reply /approve to make public, /iterate <instruction>, /revise <instruction>, or /discard."
             )
         checkpoint.save_atomic(checkpoint_path)
-        if not dry_run:
+        if not dry_run and not defer_hitl_notification:
             self._maybe_notify_telegram(
                 format_approval_card(
                     checkpoint=checkpoint,
@@ -1142,6 +1215,338 @@ class ForgeEngine:
                 )
             )
         return deployment_card
+
+    def _run_peer_review_rounds(
+        self,
+        *,
+        ctx: AgentContext,
+        checkpoint: RunCheckpoint,
+        checkpoint_path: Path,
+        problem_spec: ProblemSpecArtifact,
+        data_manifest: DataManifestArtifact,
+        eda_report: EDAReportArtifact,
+        modeling_result: ModelingResultArtifact,
+        validation_card: ValidationCardArtifact,
+        deployment_card: DeploymentCardArtifact,
+        workspace_dir: Path,
+        dry_run: bool,
+        platform_override: Literal["hf_spaces", "vercel"] | None = None,
+        code_runner: SandboxCodeRunner | None = None,
+        human_instruction: str | None = None,
+    ) -> tuple[
+        DataManifestArtifact,
+        EDAReportArtifact,
+        ModelingResultArtifact,
+        ValidationCardArtifact,
+        DeploymentCardArtifact,
+        PeerReviewReportArtifact,
+    ]:
+        """Execute automatic (min 1, up to max 3 if baseline not beaten) or human `/iterate` Peer Review rounds."""
+        cfg = self.settings.forge.peer_review
+        pr_agent = PeerReviewRefinementAgent(ctx)
+        existing_pr_path = ctx.artifacts_dir / "05b_peer_review.json"
+        prior_rounds: list[PeerReviewRoundRecord] = []
+        if existing_pr_path.is_file():
+            with contextlib.suppress(Exception):
+                prior_report = PeerReviewReportArtifact.model_validate_json(
+                    existing_pr_path.read_text(encoding="utf-8")
+                )
+                prior_rounds = list(prior_report.rounds)
+
+        curr_manifest = data_manifest
+        curr_eda = eda_report
+        curr_modeling = modeling_result
+        curr_validation = validation_card
+        curr_deployment = deployment_card
+        rounds: list[PeerReviewRoundRecord] = list(prior_rounds)
+
+        # Schedule: human /iterate executes 1 targeted round; automatic executes >= min_rounds up to max_rounds
+        if human_instruction:
+            planned_total_rounds = len(rounds) + 1
+        else:
+            planned_total_rounds = max(cfg.min_rounds, cfg.max_rounds)
+
+        while len(rounds) < planned_total_rounds:
+            next_round_num = len(rounds) + 1
+            # After completing min_rounds (default 1), stop early if model already beats baseline
+            if (
+                not human_instruction
+                and next_round_num > cfg.min_rounds
+                and cfg.stop_when_baseline_beaten
+                and curr_modeling.beats_baseline
+            ):
+                break
+
+            triggered_by: list[str] = []
+            if human_instruction:
+                triggered_by.append("human_iterate")
+            else:
+                if next_round_num <= cfg.min_rounds:
+                    triggered_by.append(f"mandatory_round_{next_round_num}")
+                if not curr_modeling.beats_baseline:
+                    triggered_by.append("baseline_not_beaten")
+
+            before_metric_name = (
+                curr_modeling.comparisons[0].primary_metric_name
+                if curr_modeling.comparisons
+                else problem_spec.primary_ds_metric
+            )
+            pre_baseline_value = float(curr_modeling.baseline_metric_value)
+            pre_best_model_name = curr_modeling.best_model_name
+            pre_best_metric_value = float(curr_modeling.best_model_metric_value)
+            pre_beats_baseline = bool(curr_modeling.beats_baseline)
+            diagnostics = compute_residual_diagnostics(workspace_dir, modeling_result=curr_modeling)
+
+            try:
+                proposal = pr_agent.propose_round(
+                    problem_spec=problem_spec,
+                    data_manifest=curr_manifest,
+                    eda_report=curr_eda,
+                    modeling_result=curr_modeling,
+                    validation_card=curr_validation,
+                    residual_diagnostics=diagnostics,
+                    round_number=next_round_num,
+                    triggered_by=triggered_by,
+                    prior_rounds=rounds,
+                    human_instruction=human_instruction,
+                    allow_new_data_fetch=cfg.allow_new_data_fetch,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Peer Review round %d skipped gracefully (preserving current valid state): %s",
+                    next_round_num,
+                    exc,
+                )
+                break
+
+            snap_dir = snapshot_workspace(workspace_dir)
+            added_files: list[str] = []
+            cand_manifest = curr_manifest
+            cand_eda = curr_eda
+            cand_modeling: ModelingResultArtifact | None = None
+            cand_validation: ValidationCardArtifact | None = None
+            cand_ux_passed = False
+            commit_sha: str | None = None
+            outcome: Literal["IMPROVED_AND_KEPT", "HONEST_NULL_DOCUMENTED", "REVERTED"] = "REVERTED"
+            rationale = "Round did not complete."
+
+            try:
+                # 1. Optional incremental open-data enrichment (always allowed when configured)
+                if cfg.allow_new_data_fetch and proposal.extra_data_plan is not None:
+                    scout = OpenDataScoutAgent(ctx)
+                    cand_manifest, _, newly_added = scout.augment_manifest(
+                        problem_spec=problem_spec,
+                        existing_manifest=curr_manifest,
+                        extra_search_plan=proposal.extra_data_plan,
+                        workspace_dir=workspace_dir,
+                        toolkit=self.open_data_toolkit,
+                    )
+                    added_files = [Path(f.local_path).name for f in newly_added]
+                    if newly_added:
+                        prep_agent = DataPrepEDAAgent(ctx)
+                        cand_eda, _ = prep_agent.run(
+                            problem_spec=problem_spec,
+                            data_manifest=cand_manifest,
+                            workspace_dir=workspace_dir,
+                            code_runner=code_runner,
+                            install_deps=self.install_sandbox_deps,
+                        )
+
+                # 2. Re-model with Peer Review guidance & re-audit with Agent 5
+                guidance_payload = {
+                    "round_number": next_round_num,
+                    "human_instruction": human_instruction,
+                    "hypotheses": [h.model_dump(mode="json") for h in proposal.hypotheses],
+                    "modeling_hints": proposal.modeling_hints,
+                    "added_data_files": added_files,
+                }
+                modeler = FeatureAndModelingAgent(ctx)
+                cand_modeling, cand_mod_path = modeler.run(
+                    problem_spec=problem_spec,
+                    eda_report=cand_eda,
+                    workspace_dir=workspace_dir,
+                    code_runner=code_runner,
+                    install_deps=self.install_sandbox_deps,
+                    peer_review_guidance=guidance_payload,
+                    iteration=checkpoint.modeling_iterations + next_round_num,
+                )
+
+                reviewer = SkepticalSeniorReviewerAgent(ctx)
+                cand_validation, cand_val_path = reviewer.run(
+                    problem_spec=problem_spec,
+                    eda_report=cand_eda,
+                    modeling_result=cand_modeling,
+                    workspace_dir=workspace_dir,
+                    modeling_attempt=1,
+                    already_pivoted=checkpoint.pivoted_to_statistical_insight,
+                )
+                leakage_ok = bool(
+                    cand_validation.decision == ReviewerDecision.APPROVE_MODEL
+                    and cand_validation.leakage_audit_passed
+                )
+
+                # 3. Verify Quality Gates + Agent 7 Playwright UX (including zero internal jargon check)
+                if leakage_ok:
+                    try:
+                        local_pub = SoftwareCraftAndPublisherAgent(ctx)
+                        local_dep, _ = local_pub.run(
+                            problem_spec=problem_spec,
+                            data_manifest=cand_manifest,
+                            eda_report=cand_eda,
+                            modeling_result=cand_modeling,
+                            validation_card=cand_validation,
+                            workspace_dir=workspace_dir,
+                            platform_override=platform_override,
+                            dry_run=True,
+                            install_deps=self.install_sandbox_deps,
+                            code_runner=code_runner,
+                            revision_instruction=proposal.framing_adjustments,
+                            run_ux_review=bool(self.enable_ux_review and cfg.require_ux_audit_each_round),
+                            run_ci_guardian=False,
+                        )
+                        cand_ux_passed = bool(
+                            local_dep.ux_review_passed
+                            if local_dep.ux_review_passed is not None
+                            else True
+                        )
+                    except Exception as ux_exc:
+                        logger.warning(
+                            "Peer Review round %d failed local Quality Gates / UX audit: %s",
+                            next_round_num,
+                            ux_exc,
+                        )
+                        cand_ux_passed = False
+
+                outcome, rationale = evaluate_peer_review_outcome(
+                    before=curr_modeling,
+                    after=cand_modeling,
+                    leakage_audit_passed=leakage_ok,
+                    ux_audit_passed=cand_ux_passed,
+                    added_data_files=added_files,
+                    min_improvement=cfg.min_improvement_to_promote,
+                )
+
+                if outcome == "IMPROVED_AND_KEPT":
+                    curr_manifest = cand_manifest
+                    curr_eda = cand_eda
+                    curr_modeling = cand_modeling
+                    curr_validation = cand_validation
+                    checkpoint.mark_phase_completed(PipelinePhase.MODELING, artifact_path=cand_mod_path)
+                    checkpoint.mark_phase_completed(PipelinePhase.VALIDATION, artifact_path=cand_val_path)
+                else:
+                    restore_workspace_snapshot(workspace_dir, snap_dir)
+            except Exception as round_exc:
+                logger.warning(
+                    "Peer Review round %d encountered an error and reverted cleanly: %s",
+                    next_round_num,
+                    round_exc,
+                )
+                restore_workspace_snapshot(workspace_dir, snap_dir)
+                outcome = "REVERTED"
+                rationale = f"Reverted cleanly after round error: {type(round_exc).__name__}: {str(round_exc)[:220]}"
+            finally:
+                cleanup_workspace_snapshot(snap_dir)
+
+            record = PeerReviewRoundRecord(
+                round_number=next_round_num,
+                triggered_by=triggered_by,
+                human_instruction=human_instruction,
+                hypotheses=proposal.hypotheses,
+                added_data_files=added_files,
+                before_metric_name=before_metric_name,
+                before_baseline_value=pre_baseline_value,
+                before_best_model_name=pre_best_model_name,
+                before_best_metric_value=pre_best_metric_value,
+                before_beats_baseline=pre_beats_baseline,
+                after_best_model_name=cand_modeling.best_model_name if cand_modeling else None,
+                after_best_metric_value=float(cand_modeling.best_model_metric_value) if cand_modeling else None,
+                after_beats_baseline=bool(cand_modeling.beats_baseline) if cand_modeling else None,
+                leakage_audit_passed=bool(
+                    cand_validation is not None
+                    and cand_validation.decision == ReviewerDecision.APPROVE_MODEL
+                    and cand_validation.leakage_audit_passed
+                ),
+                ux_audit_passed=cand_ux_passed,
+                outcome=outcome,
+                decision_rationale=rationale,
+                commit_sha=commit_sha,
+            )
+            rounds.append(record)
+
+            # Persist 05b_peer_review.json + docs/EXPERIMENTS.md before pushing promoted commit
+            intermediate_report = PeerReviewReportArtifact(
+                project_slug=problem_spec.project_slug,
+                rounds=rounds,
+                final_beats_baseline=curr_modeling.beats_baseline,
+                total_rounds_executed=len(rounds),
+                promoted_rounds=sum(1 for r in rounds if r.outcome == "IMPROVED_AND_KEPT"),
+            )
+            pr_agent.save_report(
+                workspace_dir=workspace_dir,
+                problem_spec=problem_spec,
+                report=intermediate_report,
+            )
+
+            if outcome == "IMPROVED_AND_KEPT":
+                curr_deployment = self._run_packaging(
+                    ctx=ctx,
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    problem_spec=problem_spec,
+                    data_manifest=curr_manifest,
+                    eda_report=curr_eda,
+                    modeling_result=curr_modeling,
+                    validation_card=curr_validation,
+                    workspace_dir=workspace_dir,
+                    dry_run=dry_run,
+                    platform_override=platform_override,
+                    code_runner=code_runner,
+                    revision_instruction=proposal.framing_adjustments,
+                    commit_message=f"feat(peer-review): round {next_round_num} — {proposal.commit_summary}",
+                    defer_hitl_notification=True,
+                )
+
+        final_report = PeerReviewReportArtifact(
+            project_slug=problem_spec.project_slug,
+            rounds=rounds,
+            final_beats_baseline=curr_modeling.beats_baseline,
+            total_rounds_executed=len(rounds),
+            promoted_rounds=sum(1 for r in rounds if r.outcome == "IMPROVED_AND_KEPT"),
+        )
+        pr_agent.save_report(
+            workspace_dir=workspace_dir,
+            problem_spec=problem_spec,
+            report=final_report,
+        )
+
+        curr_deployment.peer_review_rounds = final_report.total_rounds_executed
+        curr_deployment.peer_review_improved = final_report.promoted_rounds > 0
+        (ctx.artifacts_dir / "06_deployment_card.json").write_text(
+            curr_deployment.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        checkpoint.peer_review_rounds = final_report.total_rounds_executed
+        checkpoint.save_atomic(checkpoint_path)
+
+        if not dry_run:
+            self._maybe_notify_telegram(
+                format_approval_card(
+                    checkpoint=checkpoint,
+                    problem_spec=problem_spec,
+                    modeling_result=curr_modeling,
+                    validation_card=curr_validation,
+                    deployment_card=curr_deployment,
+                )
+            )
+
+        return (
+            curr_manifest,
+            curr_eda,
+            curr_modeling,
+            curr_validation,
+            curr_deployment,
+            final_report,
+        )
 
     def resume_from_checkpoint(
         self,
@@ -1398,6 +1803,12 @@ class ForgeEngine:
                     "missing 04_modeling_result.json or 05_validation_card.json."
                 )
 
+            run_auto_pr = bool(
+                self.enable_peer_review
+                and self.settings.forge.peer_review.min_rounds >= 1
+                and revision_instruction is None
+                and checkpoint.peer_review_rounds == 0
+            )
             deployment_card = self._run_packaging(
                 ctx=ctx,
                 checkpoint=checkpoint,
@@ -1412,7 +1823,32 @@ class ForgeEngine:
                 platform_override=platform_override,
                 code_runner=custom_runner,
                 revision_instruction=revision_instruction,
+                defer_hitl_notification=run_auto_pr,
             )
+            peer_review_report: PeerReviewReportArtifact | None = None
+            if run_auto_pr:
+                (
+                    data_manifest,
+                    eda_report,
+                    modeling_result,
+                    validation_card,
+                    deployment_card,
+                    peer_review_report,
+                ) = self._run_peer_review_rounds(
+                    ctx=ctx,
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
+                    eda_report=eda_report,
+                    modeling_result=modeling_result,
+                    validation_card=validation_card,
+                    deployment_card=deployment_card,
+                    workspace_dir=workspace_dir,
+                    dry_run=effective_dry_run,
+                    platform_override=platform_override,
+                    code_runner=custom_runner,
+                )
             return ForgeRunResult(
                 checkpoint=checkpoint,
                 checkpoint_path=checkpoint_path,
@@ -1424,6 +1860,7 @@ class ForgeEngine:
                 eda_report=eda_report,
                 modeling_result=modeling_result,
                 validation_card=validation_card,
+                peer_review_report=peer_review_report,
                 deployment_card=deployment_card,
             )
         except Exception as exc:
@@ -1593,6 +2030,129 @@ class ForgeEngine:
             platform_override=platform_override,
             revision_instruction=cleaned,
         )
+
+    def iterate_run(
+        self,
+        *,
+        run_dir: Path,
+        instruction: str,
+        dry_run: bool | None = None,
+        platform_override: Literal["hf_spaces", "vercel"] | None = None,
+    ) -> ForgeRunResult:
+        """Execute a human-directed Peer Review DS round (`/iterate <instruction>`) on an existing run."""
+        cleaned = instruction.strip()
+        if not cleaned:
+            raise ValueError("Iteration instruction cannot be empty.")
+
+        checkpoint_path = run_dir / "checkpoint.json"
+        artifacts_dir = run_dir / "artifacts"
+        checkpoint = RunCheckpoint.load(checkpoint_path)
+        if checkpoint.status not in {RunStatus.WAITING_HUMAN_APPROVAL, RunStatus.STOPPED_EARLY}:
+            raise ValueError(
+                f"Run '{checkpoint.run_id}' cannot be iterated in status={checkpoint.status.value}."
+            )
+
+        (
+            triage_artifact,
+            problem_spec,
+            data_manifest,
+            eda_report,
+            modeling_result,
+            validation_card,
+            deployment_card,
+        ) = self._load_run_artifacts(artifacts_dir)
+
+        if (
+            problem_spec is None
+            or data_manifest is None
+            or eda_report is None
+            or modeling_result is None
+            or validation_card is None
+            or deployment_card is None
+        ):
+            raise ValueError(
+                f"Cannot iterate run '{checkpoint.run_id}': missing required artifacts (01..06)."
+            )
+
+        effective_dry_run = checkpoint.dry_run if dry_run is None else dry_run
+        checkpoint.dry_run = effective_dry_run
+        workspace_dir = self._resolve_workspace_dir(checkpoint, problem_spec.project_slug)
+        checkpoint.workspace_dir = str(workspace_dir)
+        if not (workspace_dir / "data").is_dir():
+            self._maybe_rehydrate_workspace_from_github(
+                workspace_dir=workspace_dir,
+                slug=checkpoint.owned_github_slug or problem_spec.project_slug,
+                deployment_card=deployment_card,
+                checkpoint=checkpoint,
+            )
+
+        self.router.budget_guard.restore_usage(
+            total_tokens=checkpoint.tokens_used,
+            calls_by_phase=checkpoint.llm_calls_by_phase,
+        )
+        checkpoint.status = RunStatus.RUNNING
+        checkpoint.last_error = None
+        checkpoint.save_atomic(checkpoint_path)
+
+        ctx = AgentContext(
+            run_id=checkpoint.run_id,
+            run_dir=run_dir,
+            artifacts_dir=artifacts_dir,
+            settings=self.settings,
+            router=self.router,
+            checkpoint=checkpoint,
+        )
+        custom_runner = (
+            self.code_runner_factory(workspace_dir) if self.code_runner_factory else None
+        )
+
+        try:
+            (
+                data_manifest,
+                eda_report,
+                modeling_result,
+                validation_card,
+                deployment_card,
+                peer_review_report,
+            ) = self._run_peer_review_rounds(
+                ctx=ctx,
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                deployment_card=deployment_card,
+                workspace_dir=workspace_dir,
+                dry_run=effective_dry_run,
+                platform_override=platform_override,
+                code_runner=custom_runner,
+                human_instruction=cleaned,
+            )
+            checkpoint.status = (
+                RunStatus.STOPPED_EARLY if effective_dry_run else RunStatus.WAITING_HUMAN_APPROVAL
+            )
+            checkpoint.save_atomic(checkpoint_path)
+            return ForgeRunResult(
+                checkpoint=checkpoint,
+                checkpoint_path=checkpoint_path,
+                run_dir=run_dir,
+                workspace_dir=workspace_dir,
+                triage_artifact=triage_artifact,
+                problem_spec=problem_spec,
+                data_manifest=data_manifest,
+                eda_report=eda_report,
+                modeling_result=modeling_result,
+                validation_card=validation_card,
+                peer_review_report=peer_review_report,
+                deployment_card=deployment_card,
+            )
+        except Exception as exc:
+            checkpoint.status = RunStatus.FAILED
+            checkpoint.last_error = f"{type(exc).__name__}: {exc}"
+            checkpoint.save_atomic(checkpoint_path)
+            raise
 
     def approve_run(
         self,
@@ -2076,6 +2636,32 @@ class ForgeEngine:
             self.notify_telegram = False
             try:
                 res = self.revise_run(
+                    run_dir=run_dir,
+                    instruction=command.instruction,
+                    dry_run=dry_run,
+                )
+            finally:
+                self.notify_telegram = prev_notify
+            if res.deployment_card is not None:
+                return format_approval_card(
+                    checkpoint=res.checkpoint,
+                    problem_spec=res.problem_spec,
+                    modeling_result=res.modeling_result,
+                    validation_card=res.validation_card,
+                    deployment_card=res.deployment_card,
+                )
+            return format_status_card(res.checkpoint)
+
+        if command.command == TelegramCommandType.ITERATE:
+            assert command.instruction
+            run_dir = self.resolve_run_dir(
+                command.run_id,
+                preferred_statuses={RunStatus.WAITING_HUMAN_APPROVAL, RunStatus.STOPPED_EARLY},
+            )
+            prev_notify = self.notify_telegram
+            self.notify_telegram = False
+            try:
+                res = self.iterate_run(
                     run_dir=run_dir,
                     instruction=command.instruction,
                     dry_run=dry_run,
