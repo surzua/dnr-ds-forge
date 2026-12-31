@@ -245,6 +245,18 @@ def run_cmd(
     if result.deployment_card:
         _render_deployment_card(result.deployment_card, result.workspace_dir)
 
+    if result.checkpoint.status == RunStatus.NO_VIABLE_DATA:
+        console.print(
+            Panel(
+                f"[yellow]Sin publicación esta semana (guardarraíl de datos reales).[/yellow]\n"
+                f"Candidatos descartados: {', '.join(result.checkpoint.skipped_dnr_ids) or 'ninguno'}\n"
+                f"Motivo: {result.checkpoint.last_error or 'Sin datos abiertos alineados.'}",
+                title=f"Run {result.checkpoint.run_id} — NO_VIABLE_DATA",
+                border_style="yellow",
+            )
+        )
+        return
+
     console.print(
         f"[green]Run {result.checkpoint.run_id} finished with status={result.checkpoint.status.value} "
         f"| tokens={result.checkpoint.tokens_used} | checkpoint={result.checkpoint_path}[/green]"

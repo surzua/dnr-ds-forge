@@ -331,6 +331,28 @@ def format_waiting_input_card(
     return "\n".join(lines)
 
 
+def format_no_viable_data_card(
+    checkpoint: RunCheckpoint,
+    *,
+    attempted_dnr_ids: list[str],
+    reason: str,
+) -> str:
+    """Format a clean informational Telegram card when all candidates fail Open Data / Gate 2.5."""
+    attempted_txt = ", ".join(f"<code>{_e(i)}</code>" for i in attempted_dnr_ids[:6]) or "ninguno"
+    lines = [
+        "🛡️ <b>dnr-ds-forge — Sin Publicación Esta Semana (Guardarraíl de Datos Reales)</b>",
+        "",
+        f"• <b>Run ID:</b> <code>{_e(checkpoint.run_id)}</code>",
+        f"• <b>Ventana evaluada:</b> {checkpoint.window_days} días | <b>Tokens:</b> {checkpoint.tokens_used:,}",
+        f"• <b>Candidatos descartados por falta de datos alineados:</b> {attempted_txt}",
+        f"• <b>Motivo:</b> {_e(_truncate(reason, 420))}",
+        "",
+        "✅ <i>Cero datos sintéticos y cero 'Frankenstein analíticos' publicados. "
+        "Puedes reintentar con una ventana mayor (ej. <code>window_days=30</code>) o sumar un tema con CSV abierto en DNR.</i>",
+    ]
+    return "\n".join(lines)
+
+
 def format_approval_card(
     checkpoint: RunCheckpoint,
     problem_spec: ProblemSpecArtifact | None,

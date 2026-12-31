@@ -578,3 +578,26 @@ def test_pure_time_series_vercel_app_renders_cleanly_in_headless_chrome(tmp_path
             assert "Ver Código en GitHub" in page.locator("nav").inner_text()
             browser.close()
 
+
+def test_no_viable_data_status_and_telegram_card() -> None:
+    from dnr_ds_forge.contracts.run_state import RunCheckpoint, RunStatus
+    from dnr_ds_forge.hitl.telegram_gateway import format_no_viable_data_card
+
+    cp = RunCheckpoint(
+        run_id="run_20261231_test",
+        window_days=30,
+        status=RunStatus.NO_VIABLE_DATA,
+        skipped_dnr_ids=["2026-12-29-001", "2026-12-29-003"],
+        tokens_used=18400,
+    )
+    msg = format_no_viable_data_card(
+        cp,
+        attempted_dnr_ids=cp.skipped_dnr_ids,
+        reason="Todos los candidatos solo tenían series macro genéricas de mindicador.cl.",
+    )
+    assert "Sin Publicación Esta Semana" in msg
+    assert "2026-12-29-001" in msg
+    assert "2026-12-29-003" in msg
+    assert "Cero datos sintéticos" in msg
+
+

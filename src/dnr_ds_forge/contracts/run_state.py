@@ -46,6 +46,7 @@ class RunStatus(StrEnum):
     STOPPED_EARLY = "stopped_early"
     WAITING_HUMAN_INPUT = "waiting_human_input"
     WAITING_HUMAN_APPROVAL = "waiting_human_approval"
+    NO_VIABLE_DATA = "no_viable_data"
     COMPLETED = "completed"
     DISCARDED = "discarded"
     FAILED = "failed"

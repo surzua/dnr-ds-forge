@@ -58,6 +58,7 @@ from dnr_ds_forge.hitl.telegram_gateway import (
     TelegramGateway,
     format_approval_card,
     format_help_message,
+    format_no_viable_data_card,
     format_published_card,
     format_status_card,
     format_waiting_input_card,
@@ -280,215 +281,280 @@ class ForgeEngine:
 
         try:
             # ------------------------------------------------------------------
-            # Phase: INTAKE
+            # Phases 0-2: INTAKE -> TRIAGE -> FRAMING -> DATA_SCOUT
+            # With automatic fallback queue AND automatic 30-day window expansion
+            # when the initial 7-day window yields only UNVIABLE candidates.
             # ------------------------------------------------------------------
-            candidates, window_start, window_end = self.dnr_bridge.fetch_candidates(
-                window_days=effective_window,
-                reference_time_utc=reference_time_utc,
-                exclude_ids=set(checkpoint.skipped_dnr_ids),
-                history_path_override=history_path_override,
-            )
-            if not candidates:
-                checkpoint.status = RunStatus.FAILED
-                checkpoint.last_error = (
-                    f"No accepted & unpublished DNR opportunities found in the last {effective_window} days."
-                )
-                checkpoint.save_atomic(checkpoint_path)
-                raise ValueError(checkpoint.last_error)
+            window_schedule: list[int] = [effective_window]
+            if effective_window < 30:
+                window_schedule.append(30)
 
-            checkpoint.mark_phase_completed(PipelinePhase.INTAKE)
-            checkpoint.current_phase = PipelinePhase.TRIAGE
-            checkpoint.save_atomic(checkpoint_path)
-
-            if _phase_reached(PipelinePhase.INTAKE, stop_after):
-                checkpoint.status = RunStatus.STOPPED_EARLY
-                checkpoint.save_atomic(checkpoint_path)
-                return ForgeRunResult(
-                    checkpoint=checkpoint,
-                    checkpoint_path=checkpoint_path,
-                    run_dir=run_dir,
-                )
-
-            # ------------------------------------------------------------------
-            # Phase 0: TRIAGE (Agent 0: ChiefDSEditor)
-            # ------------------------------------------------------------------
-            editor = ChiefDSEditor(ctx)
-            triage_artifact, triage_path = editor.run(
-                candidates=candidates,
-                window_start_utc=window_start,
-                window_end_utc=window_end,
-                enable_source_probe=(not dry_run and self.open_data_toolkit is None),
+            found_viable_candidate = False
+            last_unviable_reason = (
+                "All triaged candidates failed the Open Data Gate / Gate 2.5 (UNVIABLE). "
+                "Zero synthetic or misaligned projects published."
             )
 
-            min_score = self.settings.forge.triage.min_composite_score
-            if not triage_artifact.passes_gate(min_composite_score=min_score):
-                checkpoint.status = RunStatus.FAILED
-                checkpoint.last_error = (
-                    f"Weekly triage gate failed: primary candidate '{triage_artifact.selected_primary.dnr_id}' "
-                    f"scored {triage_artifact.selected_primary.scores.composite_score:.2f} "
-                    f"(min={min_score}, is_pure_rule_calculator={triage_artifact.selected_primary.is_pure_rule_calculator})."
+            for win_idx, candidate_window in enumerate(window_schedule):
+                if win_idx > 0:
+                    logger.warning(
+                        "Window=%dd yielded no viable open-data candidates (skipped=%s); "
+                        "expanding DNR intake window to %dd.",
+                        window_schedule[win_idx - 1],
+                        checkpoint.skipped_dnr_ids,
+                        candidate_window,
+                    )
+                    checkpoint.window_days = candidate_window
+                    checkpoint.save_atomic(checkpoint_path)
+
+                candidates, window_start, window_end = self.dnr_bridge.fetch_candidates(
+                    window_days=candidate_window,
+                    reference_time_utc=reference_time_utc,
+                    exclude_ids=set(checkpoint.skipped_dnr_ids),
+                    history_path_override=history_path_override,
                 )
-                checkpoint.save_atomic(checkpoint_path)
-                raise ValueError(checkpoint.last_error)
+                if not candidates:
+                    if win_idx + 1 < len(window_schedule):
+                        continue
+                    if win_idx == 0:
+                        checkpoint.status = RunStatus.NO_VIABLE_DATA
+                        checkpoint.last_error = (
+                            f"No accepted & unpublished DNR opportunities found in the last {candidate_window} days."
+                        )
+                        checkpoint.save_atomic(checkpoint_path)
+                        if not dry_run:
+                            self._maybe_notify_telegram(
+                                format_no_viable_data_card(
+                                    checkpoint,
+                                    attempted_dnr_ids=list(checkpoint.skipped_dnr_ids),
+                                    reason=checkpoint.last_error,
+                                )
+                            )
+                        return ForgeRunResult(
+                            checkpoint=checkpoint,
+                            checkpoint_path=checkpoint_path,
+                            run_dir=run_dir,
+                            triage_artifact=triage_artifact,
+                        )
+                    break
 
-            checkpoint.active_dnr_id = triage_artifact.selected_primary.dnr_id
-            checkpoint.fallback_dnr_ids = [c.dnr_id for c in triage_artifact.fallback_queue]
-            checkpoint.mark_phase_completed(PipelinePhase.TRIAGE, artifact_path=triage_path)
-            checkpoint.current_phase = PipelinePhase.FRAMING
-            checkpoint.save_atomic(checkpoint_path)
-
-            if _phase_reached(PipelinePhase.TRIAGE, stop_after):
-                checkpoint.status = RunStatus.STOPPED_EARLY
-                checkpoint.save_atomic(checkpoint_path)
-                return ForgeRunResult(
-                    checkpoint=checkpoint,
-                    checkpoint_path=checkpoint_path,
-                    run_dir=run_dir,
-                    triage_artifact=triage_artifact,
-                )
-
-            # ------------------------------------------------------------------
-            # Phases 1-2: FRAMING -> DATA_SCOUT (with automatic fallback on UNVIABLE)
-            # ------------------------------------------------------------------
-            candidates_by_id: dict[str, DNRHistoryEntry] = {c.id: c for c in candidates}
-            ordered_triaged: list[TriagedCandidate] = [
-                triage_artifact.selected_primary,
-                *triage_artifact.fallback_queue,
-            ]
-            queued_ids = {c.dnr_id for c in ordered_triaged}
-            # Emergency rescue candidates: if primary + fallback_queue all fail Open Data Gate,
-            # try up to 2 rejected candidates that still declare concrete open-data sources.
-            emergency_rescue = sorted(
-                [
-                    c
-                    for c in triage_artifact.rejected_candidates
-                    if c.dnr_id in candidates_by_id
-                    and c.dnr_id not in queued_ids
-                    and c.candidate_open_data_sources
-                    and c.scores.open_data_viability >= 3.0
-                ],
-                key=lambda c: (
-                    c.scores.open_data_viability,
-                    c.scores.community_impact,
-                    c.scores.composite_score,
-                ),
-                reverse=True,
-            )[:2]
-            ordered_triaged.extend(emergency_rescue)
-
-            for idx, triaged_candidate in enumerate(ordered_triaged):
-                selected_entry = candidates_by_id[triaged_candidate.dnr_id]
-                if idx == 0:
-                    remaining_fallbacks = [c.dnr_id for c in triage_artifact.fallback_queue]
-                else:
-                    remaining_fallbacks = [c.dnr_id for c in ordered_triaged[idx + 1 :]]
-                checkpoint.active_dnr_id = triaged_candidate.dnr_id
-                checkpoint.fallback_dnr_ids = remaining_fallbacks
-                checkpoint.current_phase = PipelinePhase.FRAMING
+                checkpoint.mark_phase_completed(PipelinePhase.INTAKE)
+                checkpoint.current_phase = PipelinePhase.TRIAGE
                 checkpoint.save_atomic(checkpoint_path)
 
-                framing_agent = BusinessFramingAgent(ctx)
-                problem_spec, framing_path = framing_agent.run(
-                    entry=selected_entry,
-                    triaged=triaged_candidate,
-                )
-
-                checkpoint.project_slug = problem_spec.project_slug
-                workspace_dir = self._allocate_workspace_dir(
-                    checkpoint.run_id, problem_spec.project_slug
-                )
-                checkpoint.workspace_dir = str(workspace_dir)
-                checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
-                checkpoint.current_phase = PipelinePhase.DATA_SCOUT
-                checkpoint.save_atomic(checkpoint_path)
-
-                if _phase_reached(PipelinePhase.FRAMING, stop_after):
+                if _phase_reached(PipelinePhase.INTAKE, stop_after):
                     checkpoint.status = RunStatus.STOPPED_EARLY
                     checkpoint.save_atomic(checkpoint_path)
                     return ForgeRunResult(
                         checkpoint=checkpoint,
                         checkpoint_path=checkpoint_path,
                         run_dir=run_dir,
-                        workspace_dir=workspace_dir,
-                        triage_artifact=triage_artifact,
-                        problem_spec=problem_spec,
                     )
 
-                scout_agent = OpenDataScoutAgent(ctx)
-                data_manifest, manifest_path = scout_agent.run(
-                    problem_spec=problem_spec,
-                    dnr_entry=selected_entry,
-                    workspace_dir=workspace_dir,
-                    toolkit=self.open_data_toolkit,
+                # Phase 0: TRIAGE (Agent 0: ChiefDSEditor)
+                editor = ChiefDSEditor(ctx)
+                triage_artifact, triage_path = editor.run(
+                    candidates=candidates,
+                    window_start_utc=window_start,
+                    window_end_utc=window_end,
+                    enable_source_probe=(not dry_run and self.open_data_toolkit is None),
                 )
 
-                if data_manifest.status == DataManifestStatus.READY:
-                    problem_spec, data_manifest, framing_path, manifest_path = (
-                        self._apply_gate_25_alignment(
-                            ctx=ctx,
-                            workspace_dir=workspace_dir,
-                            problem_spec=problem_spec,
-                            data_manifest=data_manifest,
-                            framing_path=framing_path,
-                            manifest_path=manifest_path,
-                            dnr_entry=selected_entry,
-                        )
+                min_score = self.settings.forge.triage.min_composite_score
+                if not triage_artifact.passes_gate(min_composite_score=min_score):
+                    last_unviable_reason = (
+                        f"Weekly triage gate failed ({candidate_window}d): primary candidate "
+                        f"'{triage_artifact.selected_primary.dnr_id}' scored "
+                        f"{triage_artifact.selected_primary.scores.composite_score:.2f} "
+                        f"(min={min_score}, is_pure_rule_calculator="
+                        f"{triage_artifact.selected_primary.is_pure_rule_calculator})."
                     )
-
-                if data_manifest.status == DataManifestStatus.READY:
-                    checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
-                    checkpoint.mark_phase_completed(
-                        PipelinePhase.DATA_SCOUT, artifact_path=manifest_path
-                    )
-                    checkpoint.current_phase = PipelinePhase.DATA_PREP
-                    checkpoint.pending_human_prompt = None
+                    for c in candidates:
+                        if c.id not in checkpoint.skipped_dnr_ids:
+                            checkpoint.skipped_dnr_ids.append(c.id)
                     checkpoint.save_atomic(checkpoint_path)
+                    if win_idx + 1 < len(window_schedule):
+                        continue
                     break
 
-                if data_manifest.status == DataManifestStatus.WAITING_HUMAN_INPUT:
-                    checkpoint.status = RunStatus.WAITING_HUMAN_INPUT
-                    checkpoint.current_phase = PipelinePhase.DATA_SCOUT
-                    checkpoint.artifact_paths[PipelinePhase.DATA_SCOUT.value] = str(manifest_path)
-                    checkpoint.pending_human_prompt = (
-                        data_manifest.human_input_request.instructions
-                        if data_manifest.human_input_request
-                        else "Open data source requires credentials. Reply /key NAME=VALUE or /skip."
-                    )
+                checkpoint.active_dnr_id = triage_artifact.selected_primary.dnr_id
+                checkpoint.fallback_dnr_ids = [c.dnr_id for c in triage_artifact.fallback_queue]
+                checkpoint.mark_phase_completed(PipelinePhase.TRIAGE, artifact_path=triage_path)
+                checkpoint.current_phase = PipelinePhase.FRAMING
+                checkpoint.save_atomic(checkpoint_path)
+
+                if _phase_reached(PipelinePhase.TRIAGE, stop_after):
+                    checkpoint.status = RunStatus.STOPPED_EARLY
                     checkpoint.save_atomic(checkpoint_path)
-                    if not dry_run:
-                        self._maybe_notify_telegram(
-                            format_waiting_input_card(checkpoint, problem_spec, data_manifest)
-                        )
                     return ForgeRunResult(
                         checkpoint=checkpoint,
                         checkpoint_path=checkpoint_path,
                         run_dir=run_dir,
-                        workspace_dir=workspace_dir,
                         triage_artifact=triage_artifact,
-                        problem_spec=problem_spec,
-                        data_manifest=data_manifest,
                     )
 
-                # UNVIABLE -> skip candidate and try next fallback in weekly queue
-                if triaged_candidate.dnr_id not in checkpoint.skipped_dnr_ids:
-                    checkpoint.skipped_dnr_ids.append(triaged_candidate.dnr_id)
-                if PipelinePhase.FRAMING in checkpoint.completed_phases:
-                    checkpoint.completed_phases.remove(PipelinePhase.FRAMING)
-                logger.warning(
-                    "Candidate '%s' (%s) had UNVIABLE open data; remaining fallbacks=%s",
-                    triaged_candidate.dnr_id,
-                    problem_spec.project_slug,
-                    remaining_fallbacks,
-                )
+                # Phases 1-2: FRAMING -> DATA_SCOUT (with automatic fallback on UNVIABLE)
+                candidates_by_id: dict[str, DNRHistoryEntry] = {c.id: c for c in candidates}
+                ordered_triaged: list[TriagedCandidate] = [
+                    triage_artifact.selected_primary,
+                    *triage_artifact.fallback_queue,
+                ]
+                queued_ids = {c.dnr_id for c in ordered_triaged}
+                emergency_rescue = sorted(
+                    [
+                        c
+                        for c in triage_artifact.rejected_candidates
+                        if c.dnr_id in candidates_by_id
+                        and c.dnr_id not in queued_ids
+                        and c.candidate_open_data_sources
+                        and c.scores.open_data_viability >= 3.0
+                    ],
+                    key=lambda c: (
+                        c.scores.open_data_viability,
+                        c.scores.community_impact,
+                        c.scores.composite_score,
+                    ),
+                    reverse=True,
+                )[:2]
+                ordered_triaged.extend(emergency_rescue)
+
+                for idx, triaged_candidate in enumerate(ordered_triaged):
+                    selected_entry = candidates_by_id[triaged_candidate.dnr_id]
+                    if idx == 0:
+                        remaining_fallbacks = [c.dnr_id for c in triage_artifact.fallback_queue]
+                    else:
+                        remaining_fallbacks = [c.dnr_id for c in ordered_triaged[idx + 1 :]]
+                    checkpoint.active_dnr_id = triaged_candidate.dnr_id
+                    checkpoint.fallback_dnr_ids = remaining_fallbacks
+                    checkpoint.current_phase = PipelinePhase.FRAMING
+                    checkpoint.save_atomic(checkpoint_path)
+
+                    framing_agent = BusinessFramingAgent(ctx)
+                    problem_spec, framing_path = framing_agent.run(
+                        entry=selected_entry,
+                        triaged=triaged_candidate,
+                    )
+
+                    checkpoint.project_slug = problem_spec.project_slug
+                    workspace_dir = self._allocate_workspace_dir(
+                        checkpoint.run_id, problem_spec.project_slug
+                    )
+                    checkpoint.workspace_dir = str(workspace_dir)
+                    checkpoint.mark_phase_completed(PipelinePhase.FRAMING, artifact_path=framing_path)
+                    checkpoint.current_phase = PipelinePhase.DATA_SCOUT
+                    checkpoint.save_atomic(checkpoint_path)
+
+                    if _phase_reached(PipelinePhase.FRAMING, stop_after):
+                        checkpoint.status = RunStatus.STOPPED_EARLY
+                        checkpoint.save_atomic(checkpoint_path)
+                        return ForgeRunResult(
+                            checkpoint=checkpoint,
+                            checkpoint_path=checkpoint_path,
+                            run_dir=run_dir,
+                            workspace_dir=workspace_dir,
+                            triage_artifact=triage_artifact,
+                            problem_spec=problem_spec,
+                        )
+
+                    scout_agent = OpenDataScoutAgent(ctx)
+                    data_manifest, manifest_path = scout_agent.run(
+                        problem_spec=problem_spec,
+                        dnr_entry=selected_entry,
+                        workspace_dir=workspace_dir,
+                        toolkit=self.open_data_toolkit,
+                    )
+
+                    if data_manifest.status == DataManifestStatus.READY:
+                        problem_spec, data_manifest, framing_path, manifest_path = (
+                            self._apply_gate_25_alignment(
+                                ctx=ctx,
+                                workspace_dir=workspace_dir,
+                                problem_spec=problem_spec,
+                                data_manifest=data_manifest,
+                                framing_path=framing_path,
+                                manifest_path=manifest_path,
+                                dnr_entry=selected_entry,
+                            )
+                        )
+
+                    if data_manifest.status == DataManifestStatus.READY:
+                        checkpoint.mark_phase_completed(
+                            PipelinePhase.FRAMING, artifact_path=framing_path
+                        )
+                        checkpoint.mark_phase_completed(
+                            PipelinePhase.DATA_SCOUT, artifact_path=manifest_path
+                        )
+                        checkpoint.current_phase = PipelinePhase.DATA_PREP
+                        checkpoint.pending_human_prompt = None
+                        checkpoint.save_atomic(checkpoint_path)
+                        found_viable_candidate = True
+                        break
+
+                    if data_manifest.status == DataManifestStatus.WAITING_HUMAN_INPUT:
+                        checkpoint.status = RunStatus.WAITING_HUMAN_INPUT
+                        checkpoint.current_phase = PipelinePhase.DATA_SCOUT
+                        checkpoint.artifact_paths[PipelinePhase.DATA_SCOUT.value] = str(manifest_path)
+                        checkpoint.pending_human_prompt = (
+                            data_manifest.human_input_request.instructions
+                            if data_manifest.human_input_request
+                            else "Open data source requires credentials. Reply /key NAME=VALUE or /skip."
+                        )
+                        checkpoint.save_atomic(checkpoint_path)
+                        if not dry_run:
+                            self._maybe_notify_telegram(
+                                format_waiting_input_card(checkpoint, problem_spec, data_manifest)
+                            )
+                        return ForgeRunResult(
+                            checkpoint=checkpoint,
+                            checkpoint_path=checkpoint_path,
+                            run_dir=run_dir,
+                            workspace_dir=workspace_dir,
+                            triage_artifact=triage_artifact,
+                            problem_spec=problem_spec,
+                            data_manifest=data_manifest,
+                        )
+
+                    # UNVIABLE -> skip candidate and try next fallback in queue
+                    if triaged_candidate.dnr_id not in checkpoint.skipped_dnr_ids:
+                        checkpoint.skipped_dnr_ids.append(triaged_candidate.dnr_id)
+                    if PipelinePhase.FRAMING in checkpoint.completed_phases:
+                        checkpoint.completed_phases.remove(PipelinePhase.FRAMING)
+                    if data_manifest.alignment_report and data_manifest.alignment_report.reasons:
+                        last_unviable_reason = "; ".join(
+                            data_manifest.alignment_report.reasons[:2]
+                        )
+                    logger.warning(
+                        "Candidate '%s' (%s) had UNVIABLE open data; remaining fallbacks=%s",
+                        triaged_candidate.dnr_id,
+                        problem_spec.project_slug,
+                        remaining_fallbacks,
+                    )
+                    checkpoint.save_atomic(checkpoint_path)
+
+                if found_viable_candidate:
+                    break
+
+            if not found_viable_candidate:
+                checkpoint.status = RunStatus.NO_VIABLE_DATA
+                checkpoint.last_error = last_unviable_reason
                 checkpoint.save_atomic(checkpoint_path)
-            else:
-                checkpoint.status = RunStatus.FAILED
-                checkpoint.last_error = (
-                    "All triaged candidates failed the Open Data Gate (UNVIABLE). "
-                    "Zero synthetic data generated."
+                if not dry_run:
+                    self._maybe_notify_telegram(
+                        format_no_viable_data_card(
+                            checkpoint,
+                            attempted_dnr_ids=list(checkpoint.skipped_dnr_ids),
+                            reason=last_unviable_reason,
+                        )
+                    )
+                return ForgeRunResult(
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    run_dir=run_dir,
+                    workspace_dir=workspace_dir,
+                    triage_artifact=triage_artifact,
+                    problem_spec=problem_spec,
+                    data_manifest=data_manifest,
                 )
-                checkpoint.save_atomic(checkpoint_path)
-                raise ValueError(checkpoint.last_error)
 
             assert problem_spec is not None and data_manifest is not None and workspace_dir is not None
 
