@@ -1438,3 +1438,76 @@ def test_reviewer_enforces_llm_semantic_leakage_block_even_when_deterministic_pa
     )
     assert card2.decision == ReviewerDecision.RETRY_MODELING
     assert card2.leakage_audit_passed is False
+
+
+def test_audit_blocks_high_cardinality_geo_id_code_feature_and_modeler_drops_it(
+    tmp_path: Path,
+) -> None:
+    """High-cardinality row-unique geo code `codigo_comuna` must be flagged by Agent 5 and dropped by Agent 4."""
+    from dnr_ds_forge.agents.feature_modeler import ModelingPlan, _sanitize_modeling_plan
+
+    ws = tmp_path / "geo_id_ws"
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "models").mkdir(parents=True)
+    (ws / "src" / "features").mkdir(parents=True)
+    (ws / "src" / "models").mkdir(parents=True)
+    (ws / "src" / "features" / "build_features.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "src" / "models" / "train.py").write_text("y = 1\n", encoding="utf-8")
+
+    rows = ["region,codigo_comuna,monto_por_beneficiario"]
+    for i in range(40):
+        rows.append(f"{(i % 16) + 1},{1101 + i},{110.0 + (i % 7) * 4.5}")
+    (ws / "data" / "processed" / "dataset_clean.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "target_column": "monto_por_beneficiario",
+                "higher_is_better": False,
+                "feature_names": ["region", "codigo_comuna"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spec = _sample_spec(split="descriptive_inference", task_family=DSTaskFamily.STATISTICAL_OR_ECONOMETRIC_INFERENCE)
+    mod_res = _sample_modeling_result(
+        split_strategy="descriptive_inference",
+        baseline_mae=6.49,
+        best_mae=6.55,
+        best_r2=0.0001,
+        top_features=[
+            {"feature": "codigo_comuna", "importance": 1.40, "method": "standardized_ols_coef"},
+            {"feature": "region", "importance": 1.32, "method": "standardized_ols_coef"},
+        ],
+    )
+    audit = audit_modeling_workspace(workspace_dir=ws, problem_spec=spec, modeling_result=mod_res)
+    assert audit.leakage_audit_passed is False
+    assert any(f.code == "HIGH_CARDINALITY_ID_CODE_FEATURE" for f in audit.critical_findings)
+
+    # Verify Agent 4's _sanitize_modeling_plan drops high-cardinality `codigo_comuna` while keeping `region`
+    preview = {
+        "row_count": 40,
+        "column_names": ["region", "codigo_comuna", "monto_por_beneficiario"],
+        "columns_stats": [
+            {"name": "region", "dtype": "float64", "n_unique": 16},
+            {"name": "codigo_comuna", "dtype": "float64", "n_unique": 40},
+            {"name": "monto_por_beneficiario", "dtype": "float64", "n_unique": 7},
+        ],
+        "sample_rows": [{"region": "1", "codigo_comuna": "1101", "monto_por_beneficiario": "110.0"}],
+    }
+    raw_plan = ModelingPlan(
+        target_column="monto_por_beneficiario",
+        feature_columns=["region", "codigo_comuna"],
+        task_type="descriptive_inference",
+        split_strategy="descriptive_inference",
+    )
+    sanitized = _sanitize_modeling_plan(
+        plan=raw_plan,
+        problem_spec=spec,
+        dataset_preview=preview,
+        effective_split="descriptive_inference",
+        pivot_to_statistical_insight=True,
+    )
+    assert "codigo_comuna" not in sanitized.feature_columns
+    assert "codigo_comuna" in sanitized.exclude_columns
+    assert "region" in sanitized.feature_columns

@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from dnr_ds_forge.agents.base import BaseAgent
 from dnr_ds_forge.agents.feature_modeler import compute_beats_baseline, is_higher_better_metric
 from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.column_semantics import is_geo_or_id_code_column
 from dnr_ds_forge.contracts.pipeline_contracts import (
     DSTaskFamily,
     EDAReportArtifact,
@@ -1218,6 +1219,41 @@ def audit_modeling_workspace(
                 )
             )
 
+        # Numerical Check 4d: High-cardinality row-unique geo/ID code used as model feature
+        # (e.g. codigo_comuna=15101 treated as continuous predictor in a 344-row communal dataset)
+        if clean_csv_path.is_file() and active_feature_names:
+            try:
+                with clean_csv_path.open("r", encoding="utf-8", errors="replace", newline="") as _fh:
+                    _reader = csv.DictReader(_fh)
+                    _c_rows = list(_reader)
+                    _c_cols = list(_reader.fieldnames or [])
+                if len(_c_rows) >= 15:
+                    for _col in _c_cols:
+                        if _col.lower() not in active_feature_names:
+                            continue
+                        if not is_geo_or_id_code_column(_col):
+                            continue
+                        _vals = {
+                            str(r.get(_col) or "").strip()
+                            for r in _c_rows
+                            if str(r.get(_col) or "").strip()
+                        }
+                        if len(_vals) > 30 and len(_vals) / len(_c_rows) >= 0.80:
+                            findings.append(
+                                AuditFinding(
+                                    code="HIGH_CARDINALITY_ID_CODE_FEATURE",
+                                    severity="critical",
+                                    location="data/processed/dataset_clean.csv",
+                                    message=(
+                                        f"High-cardinality territorial/ID code `{_col}` "
+                                        f"({len(_vals)} unique values in {len(_c_rows)} rows) is used as a "
+                                        f"model feature; exclude `{_col}` via `exclude_columns`."
+                                    ),
+                                )
+                            )
+            except OSError:
+                pass
+
     # Numerical Check 5: Baseline honesty comparison
     primary_metric_name = (
         baseline_rows[0].primary_metric_name
@@ -1791,6 +1827,16 @@ class SkepticalSeniorReviewerAgent(BaseAgent):
                 if fp.exists():
                     code_snippets[rel] = fp.read_text(encoding="utf-8")[:8000]
 
+            eda_column_units: dict[str, str] = {}
+            eda_sum_fp = resolved_workspace / "data" / "processed" / "eda_summary.json"
+            if eda_sum_fp.is_file():
+                try:
+                    raw_units = json.loads(eda_sum_fp.read_text(encoding="utf-8")).get("column_units")
+                    if isinstance(raw_units, dict):
+                        eda_column_units = {str(k): str(v) for k, v in raw_units.items() if v}
+                except Exception:
+                    eda_column_units = {}
+
             review_payload = {
                 "modeling_attempt": modeling_attempt,
                 "max_review_retries": modeling_cfg.max_review_retries,
@@ -1810,6 +1856,7 @@ class SkepticalSeniorReviewerAgent(BaseAgent):
                     "row_count_clean": eda_report.row_count_clean,
                     "column_count": eda_report.column_count,
                     "temporal_coverage": eda_report.temporal_coverage,
+                    "column_units": eda_column_units,
                     "preliminary_findings": eda_report.preliminary_findings[:3],
                 },
                 "modeling_result": modeling_result.model_dump(mode="json"),

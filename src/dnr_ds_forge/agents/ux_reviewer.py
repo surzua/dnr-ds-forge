@@ -23,6 +23,10 @@ from pydantic import BaseModel, Field
 
 from dnr_ds_forge.agents.base import BaseAgent
 from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.column_semantics import is_geo_entity_column
+from dnr_ds_forge.contracts.column_semantics import (
+    is_geo_or_id_code_column as _is_geo_or_id_code_column,
+)
 from dnr_ds_forge.contracts.pipeline_contracts import (
     ProblemSpecArtifact,
     UXFinding,
@@ -59,32 +63,9 @@ _NON_CATEGORY_COLS = frozenset(
         "codigo_comuna", "cod_comuna", "codigo_provincia", "cod_provincia",
     }
 )
-_GEO_OR_ID_CODE_EXACT = frozenset(
-    {
-        "cut", "codigo", "código", "code", "cod", "id", "row_id", "record_id",
-        "fips", "geoid", "geo_id", "zip", "zipcode", "zip_code", "postal_code",
-        "codigo_postal", "iso", "iso2", "iso3", "iso_code", "iso_num", "ubigeo",
-        "ine_code", "codigo_ine",
-    }
-)
-_GEO_OR_ID_CODE_PREFIXES = (
-    "cod_", "codigo_", "código_", "code_", "cut_", "id_",
-    "geo_", "ine_", "zip_", "fips_", "iso_",
-)
-_GEO_OR_ID_CODE_SUFFIXES = (
-    "_cod", "_codigo", "_código", "_code", "_cut", "_id",
-    "_geo", "_ine", "_fips", "_iso", "_zip", "_postal",
-)
-
-
 def is_geo_or_id_code_column(col: str) -> bool:
-    """Return True if a column identifier represents a geographic/territorial code or ID."""
-    low = re.sub(r"[-\s]+", "_", (col or "").strip().lower()).strip("_")
-    if not low:
-        return False
-    if low in _GEO_OR_ID_CODE_EXACT:
-        return True
-    return low.startswith(_GEO_OR_ID_CODE_PREFIXES) or low.endswith(_GEO_OR_ID_CODE_SUFFIXES)
+    """Return True if a column identifier represents a geographic/territorial code, entity, or ID."""
+    return _is_geo_or_id_code_column(col) or is_geo_entity_column(col)
 
 CHROME_CANDIDATE_PATHS: tuple[str, ...] = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",

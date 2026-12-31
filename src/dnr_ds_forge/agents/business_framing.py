@@ -36,7 +36,8 @@ GUARDARRAÍLES NO NEGOCIABLES:
 7. `preferred_deployment_platform`:
    - Prioriza `vercel` por defecto ($0, web estática precomputada ultrarrápida <1s en móvil, sin requerir plan HF PRO para Docker Spaces).
    - Elige `hf_spaces` solo si la app requiere estrictamente ejecución Python en vivo en servidor.
-8. Escribe todo el contenido descriptivo en español claro y profesional.
+8. **Honestidad de producto (prohibido prometer herramientas personales inexistentes):** la app pública generada es un **explorador empírico y tablero estadístico reproducible sobre datos abiertos agregados**, NO un formulario individual de trámites ni verificador de elegibilidad personal. JAMÁS titules o enmarques el proyecto como "Verificador de Cargas", "Calculadora personal de elegibilidad" ni prometas que un ciudadano ingresará sus datos personales para validar requisitos legales; enfoca siempre `title`, `executive_question` y `community_value_proposition` en el **análisis empírico territorial, temporal o comparativo** respaldado por datos abiertos.
+9. Escribe todo el contenido descriptivo en español claro y profesional.
 """
 
 
@@ -48,7 +49,8 @@ REGLAS INQUEBRANTABLES DE HONESTIDAD EPISTEMOLÓGICA:
 2. Si `detected_grain` es `pais_anio` o `serie_macro_nacional`, está ESTRICTAMENTE PROHIBIDO afirmar en `title`, `executive_question`, `hypotheses` o `business_or_citizen_metric` que el proyecto mide o predice "por comuna", "por distribuidora" o "por barrio". Encuadra honestamente como benchmark internacional o análisis macro nacional.
 3. Si `detected_grain` es `region`, encuadra estrictamente a nivel regional (sin prometer grano comunal).
 4. Mantén `dnr_id` y `project_slug` exactamente iguales a los originales para preservar continuidad del workspace y checkpoint.
-5. Incluye explícitamente en `explicit_non_goals` la limitación de granularidad descubierta en los datos abiertos reales.
+5. Si el spec original prometía un "Verificador de cargas", "Calculadora personal" o herramienta individual sobre datos agregados (`comuna`, `region`, `pais_anio`, `serie_macro_nacional`), elimina por completo esa promesa y re-encuadra `title`, `executive_question`, `community_value_proposition` y `baseline_definition` estrictamente como un análisis empírico territorial/agregado honesto.
+6. Incluye explícitamente en `explicit_non_goals` la limitación de granularidad descubierta en los datos abiertos reales.
 """
 
 

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from dnr_ds_forge.agents.base import BaseAgent
 from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.column_semantics import is_categorical_or_identifier_code
 from dnr_ds_forge.contracts.pipeline_contracts import (
     EDAReportArtifact,
     ModelComparisonRow,
@@ -181,7 +182,7 @@ NO escribas código Python. Devuelve EXCLUSIVAMENTE un objeto JSON `ModelingPlan
 REGLAS ESTRICTAS:
 1. `target_column`: debe ser una columna real y no constante presente en `dataset_preview.column_names` que responda directamente a `executive_question`.
 2. `date_column` / `group_column`: usa nombres reales si existen (o `null` si no aplica). Jamás iguales a `target_column`.
-3. `feature_columns`: lista de columnas reales explicativas (JAMÁS incluyas `target_column`, `date_column`, URLs, proxies casi idénticos al target ni **componentes contemporáneos o desagregaciones del propio target** como subtotales `n_hombres`/`n_mujeres`, montos parciales o proporciones derivadas como `proporcion_mujeres` que permitan reconstruir algebraicamente el target; coloca esas columnas explícitamente en `exclude_columns`).
+3. `feature_columns`: lista de columnas reales explicativas (JAMÁS incluyas `target_column`, `date_column`, URLs, **identificadores únicos por fila o códigos territoriales de alta cardinalidad** como `codigo_comuna`/`cut_comuna`/`id_*`, proxies casi idénticos al target ni **componentes contemporáneos o desagregaciones del propio target** como subtotales `n_hombres`/`n_mujeres`, montos parciales o proporciones derivadas como `proporcion_mujeres` que permitan reconstruir algebraicamente el target; coloca esas columnas explícitamente en `exclude_columns`). Las columnas territoriales discretas de baja cardinalidad (ej. `region` 1..16) se codifican como categóricas, nunca como magnitud continua.
 4. `task_type` y `split_strategy`:
    - Si `pivot_to_statistical_insight` es `true` o `required_split_strategy == "descriptive_inference"`: usa `task_type="descriptive_inference"`, `split_strategy="descriptive_inference"`, `use_target_lags=false` (prioriza variables exógenas reales) y `candidate_models=["ols_inference", "ridge"]`.
    - Para predicción numérica usa `task_type="regression"`; para categorías discretas (2..10 clases) usa `task_type="classification"`.
@@ -1264,19 +1265,26 @@ def _sanitize_modeling_plan(
     if date_col:
         excluded.add(date_col)
 
+    row_count_total = int(dataset_preview.get("row_count") or 0)
     sanitized_features: list[str] = []
     seen_f: set[str] = set()
     for raw in plan.feature_columns:
         resolved = _resolve_col(raw)
-        if (
-            resolved
-            and resolved not in excluded
-            and resolved not in seen_f
-            and "url" not in resolved.lower()
-            and "fuente" not in resolved.lower()
-        ):
-            sanitized_features.append(resolved)
-            seen_f.add(resolved)
+        if not resolved or resolved in excluded or resolved in seen_f:
+            continue
+        if "url" in resolved.lower() or "fuente" in resolved.lower():
+            continue
+        # Drop high-cardinality / row-unique geo or ID codes (e.g. codigo_comuna with 344/344 unique rows)
+        if is_categorical_or_identifier_code(resolved):
+            c_stat = stats_by_col.get(resolved) or {}
+            c_unique = c_stat.get("n_unique")
+            if c_unique is not None:
+                n_u = int(c_unique)
+                if n_u > 30 or (row_count_total >= 15 and n_u >= int(0.85 * row_count_total)):
+                    excluded.add(resolved)
+                    continue
+        sanitized_features.append(resolved)
+        seen_f.add(resolved)
     if not sanitized_features:
         sanitized_features = [c for c in default_plan.feature_columns if c not in excluded]
 
@@ -1390,6 +1398,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -1403,6 +1412,40 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_PATH = PROJECT_ROOT / {processed_dataset_path!r}
 MODELING_PLAN: dict[str, Any] = json.loads({plan_json!r})
+
+_GEO_OR_ID_EXACT = frozenset(
+    {{
+        "region", "región", "provincia", "comuna", "distrito", "pais", "país",
+        "country", "estado", "state", "municipio", "localidad", "zona",
+        "circunscripcion", "territorio", "id", "row_id", "record_id", "uuid",
+        "cut", "codigo", "código", "code", "cod", "fips", "geoid", "geo_id",
+        "zip", "zipcode", "zip_code", "postal_code", "codigo_postal", "iso",
+        "iso2", "iso3", "iso_code", "ubigeo", "ine_code", "codigo_ine",
+    }}
+)
+_CODE_PREFIXES = ("cod_", "codigo_", "código_", "code_", "cut_", "id_", "geo_", "ine_", "zip_", "fips_", "iso_")
+_CODE_SUFFIXES = ("_cod", "_codigo", "_código", "_code", "_cut", "_id", "_geo", "_ine", "_fips", "_iso", "_zip", "_postal")
+
+
+def _is_categorical_or_id_code(col: str) -> bool:
+    low = re.sub(r"[-\\s]+", "_", str(col or "").strip().lower()).strip("_")
+    if not low:
+        return False
+    return low in _GEO_OR_ID_EXACT or low.startswith(_CODE_PREFIXES) or low.endswith(_CODE_SUFFIXES)
+
+
+def _format_discrete_code_series(series: pd.Series) -> pd.Series:
+    def _fmt(v: Any) -> str:
+        if pd.isna(v):
+            return "missing"
+        if isinstance(v, float) and v.is_integer():
+            return str(int(v))
+        text = str(v).strip()
+        if text.endswith(".0") and text[:-2].lstrip("-").isdigit():
+            return text[:-2]
+        return text
+
+    return series.map(_fmt)
 
 
 def _apply_derived_feature(df: pd.DataFrame, spec: dict[str, Any]) -> pd.Series | None:
@@ -1489,11 +1532,19 @@ def load_and_prepare_features(
     feature_df = pd.DataFrame(index=df.index)
     planned_features = [c for c in MODELING_PLAN.get("feature_columns", []) if c in df.columns]
 
-    # 1. Include validated exogenous features (excluding near-perfect univariate proxy leaks)
+    # 1. Include validated exogenous features (never treat geo/ID codes as continuous numbers!)
     for col in planned_features:
         if col in {{target_col, date_col, "_parsed_date", "_target_encoded"}}:
             continue
-        if df[col].isna().mean() > 0.80 or df[col].nunique(dropna=True) < 2:
+        n_uniq = int(df[col].nunique(dropna=True))
+        if df[col].isna().mean() > 0.80 or n_uniq < 2:
+            continue
+        if _is_categorical_or_id_code(col):
+            # Drop row-unique / high-cardinality territorial or ID codes (e.g. codigo_comuna)
+            if n_uniq > 30 or (len(df) >= 15 and n_uniq >= int(0.85 * len(df))):
+                continue
+            # Keep low-cardinality discrete geo codes (e.g. region 1..16) strictly as categorical
+            feature_df[col] = _format_discrete_code_series(df[col])
             continue
         num_s = pd.to_numeric(df[col], errors="coerce")
         if num_s.notna().mean() >= 0.80:
@@ -1504,7 +1555,7 @@ def load_and_prepare_features(
                     if math.isfinite(corr) and abs(corr) > 0.985:
                         continue
             feature_df[col] = num_s
-        elif df[col].nunique(dropna=True) <= 30:
+        elif n_uniq <= 30:
             feature_df[col] = df[col].astype(str)
 
     # 2. Apply declarative derived features (strictly causal)
@@ -1958,21 +2009,36 @@ def _evaluate_candidate(
 def _compute_statistical_effects(X: pd.DataFrame, y: pd.Series) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compute standardized OLS (with 95% CI & p-values when valid) or Ridge effect sizes."""
     num_cols = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c])]
+    cat_cols = [c for c in X.columns if c not in num_cols]
     inference_summary: dict[str, Any] = {{"method": "ridge_standardized_coef", "coefficients": []}}
-    if not num_cols:
+
+    design_parts: list[pd.DataFrame] = []
+    if num_cols:
+        x_num_raw = X[num_cols].apply(pd.to_numeric, errors="coerce")
+        design_parts.append(x_num_raw.fillna(x_num_raw.median(numeric_only=True)).fillna(0.0))
+    if cat_cols:
+        # Encode low-cardinality discrete categories (e.g. region) as clean indicator dummies
+        cat_frame = X[cat_cols].fillna("missing").astype(str)
+        dummies = pd.get_dummies(cat_frame, drop_first=True, dtype=float)
+        if dummies.shape[1] > 20:
+            top_dummy_cols = list(dummies.sum().sort_values(ascending=False).head(20).index)
+            dummies = dummies[top_dummy_cols]
+        if dummies.shape[1] > 0:
+            design_parts.append(dummies)
+
+    if not design_parts:
         return [
             {{"feature": str(c), "importance": 0.0, "method": "descriptive_profile"}}
             for c in X.columns[:10]
         ], inference_summary
 
-    x_num = X[num_cols].apply(pd.to_numeric, errors="coerce")
-    x_num = x_num.fillna(x_num.median(numeric_only=True)).fillna(0.0)
+    x_num = pd.concat(design_parts, axis=1)
     stds = x_num.std(ddof=0).replace(0.0, np.nan)
-    valid_cols = [c for c in num_cols if pd.notna(stds.get(c))]
+    valid_cols = [c for c in x_num.columns if pd.notna(stds.get(c))]
     if not valid_cols:
         return [
             {{"feature": str(c), "importance": 0.0, "method": "descriptive_profile"}}
-            for c in num_cols[:10]
+            for c in X.columns[:10]
         ], inference_summary
 
     x_std = (x_num[valid_cols] - x_num[valid_cols].mean()) / stds[valid_cols]
@@ -2477,8 +2543,27 @@ def load_and_prepare_features(
     planned = [c for c in MODELING_PLAN.get("feature_columns", []) if c in filtered_rows[0]]
     numeric_cols: list[str] = []
     cat_cols: list[str] = []
+    _geo_or_id_exact = {{
+        "region", "región", "provincia", "comuna", "distrito", "pais", "país",
+        "country", "estado", "state", "municipio", "localidad", "zona",
+        "circunscripcion", "territorio", "id", "row_id", "record_id", "uuid",
+        "cut", "codigo", "código", "code", "cod", "fips", "geoid", "geo_id",
+        "zip", "zipcode", "zip_code", "postal_code", "codigo_postal", "iso",
+        "iso2", "iso3", "iso_code", "ubigeo", "ine_code", "codigo_ine",
+    }}
+    _code_prefixes = ("cod_", "codigo_", "código_", "code_", "cut_", "id_", "geo_", "ine_", "zip_", "fips_", "iso_")
+    _code_suffixes = ("_cod", "_codigo", "_código", "_code", "_cut", "_id", "_geo", "_ine", "_fips", "_iso", "_zip", "_postal")
     for col in planned:
         if col in {{target_col, date_col}}:
+            continue
+        low_c = col.strip().lower()
+        is_geo_id = low_c in _geo_or_id_exact or low_c.startswith(_code_prefixes) or low_c.endswith(_code_suffixes)
+        if is_geo_id:
+            uniques = {{str(r.get(col) or "").strip() for r in filtered_rows if str(r.get(col) or "").strip()}}
+            if len(uniques) > 30 or (len(filtered_rows) >= 15 and len(uniques) >= int(0.85 * len(filtered_rows))):
+                continue
+            if len(uniques) >= 2:
+                cat_cols.append(col)
             continue
         parsed = [_to_float(r.get(col)) for r in filtered_rows]
         non_null = [v for v in parsed if v is not None]
@@ -3250,12 +3335,22 @@ class FeatureAndModelingAgent(BaseAgent):
                 self.name,
                 verify_res.combined_output(max_chars=500),
             )
+            preserved_excludes = set(active_plan.exclude_columns)
             active_plan = _infer_default_modeling_plan(
                 problem_spec=problem_spec,
                 dataset_preview=dataset_preview,
                 effective_split=effective_split,
                 pivot_to_statistical_insight=pivot_to_statistical_insight,
             )
+            if preserved_excludes:
+                active_plan = active_plan.model_copy(
+                    update={
+                        "feature_columns": [
+                            c for c in active_plan.feature_columns if c not in preserved_excludes
+                        ],
+                        "exclude_columns": sorted(preserved_excludes | set(active_plan.exclude_columns)),
+                    }
+                )
             runner.write_files(_compile_files(active_plan))
             verify_res = _verify_modeling()
 

@@ -519,9 +519,17 @@ _ID_OR_TIME_RE = re.compile(
     r"(?:^|_)(?:year|anio|ano|fecha|date|id|code|codigo|cut|iso|lat|lon|lng|index)(?:$|_)",
     re.IGNORECASE,
 )
-_CHILE_THOUSANDS_RE = re.compile(r"^[+-]?\\d{{1,3}}(?:\\.\\d{{3}})+$")
+_CHILE_THOUSANDS_RE = re.compile(r"^[+-]?[1-9]\\d{{0,2}}(?:\\.\\d{{3}})+$")
+_CHILE_MULTI_DOT_RE = re.compile(r"^[+-]?[1-9]\\d{{0,2}}(?:\\.\\d{{3}}){{2,}}$")
 _CHILE_THOUSANDS_DEC_RE = re.compile(r"^[+-]?\\d{{1,3}}(?:\\.\\d{{3}})+,\\d+$")
 _COMMA_DEC_RE = re.compile(r"^[+-]?\\d+,\\d+$")
+_US_COMMA_THOUSANDS_RE = re.compile(r"^[+-]?[1-9]\\d{{0,2}}(?:,\\d{{3}})+(?:\\.\\d+)?$")
+_ENG_DEC_NON3_RE = re.compile(r"^[+-]?(?:0\\.\\d+|\\d+\\.(?:\\d{{1,2}}|\\d{{4,}}))$")
+_LEADING_ZERO_CODE_RE = re.compile(r"^0\\d+$")
+_PRESERVE_CODE_COL_RE = re.compile(
+    r"(?:^|_)(?:cod|codigo|code|cut|iso|zip|fips|geoid|ubigeo)(?:$|_)",
+    re.IGNORECASE,
+)
 _ISO_DATE_RE = re.compile(r"\\b(\\d{{4}}-\\d{{2}}-\\d{{2}})\\b")
 
 
@@ -549,7 +557,49 @@ def _dedupe_columns(cols: list[str]) -> list[str]:
     return out
 
 
-def _parse_float(raw: Any) -> float | None:
+def _infer_column_number_locale(raw_values: list[Any]) -> str:
+    """Infer column-wide number formatting ('chile' | 'us_comma' | 'standard') to avoid 1000x float corruption."""
+    has_multi_dot = False
+    has_chile_dec = False
+    has_comma_dec_non3 = False
+    has_eng_dec_non3 = False
+    has_single_dot3 = False
+    has_us_comma = False
+    has_zero_dot = False
+
+    for raw in raw_values[:500]:
+        if raw is None or isinstance(raw, (int, float)):
+            continue
+        s = str(raw).strip().replace("$", "").replace("%", "").replace(" ", "")
+        if not s or s.lower() in _NULL_TOKENS:
+            continue
+        if _CHILE_THOUSANDS_DEC_RE.fullmatch(s):
+            has_chile_dec = True
+        elif _CHILE_MULTI_DOT_RE.fullmatch(s):
+            has_multi_dot = True
+        elif _US_COMMA_THOUSANDS_RE.fullmatch(s):
+            has_us_comma = True
+        elif _COMMA_DEC_RE.fullmatch(s):
+            frac = s.split(",", 1)[1]
+            if len(frac) != 3:
+                has_comma_dec_non3 = True
+        if _ENG_DEC_NON3_RE.fullmatch(s):
+            has_eng_dec_non3 = True
+            if s.lstrip("+-").startswith("0."):
+                has_zero_dot = True
+        elif _CHILE_THOUSANDS_RE.fullmatch(s):
+            has_single_dot3 = True
+
+    if has_chile_dec or has_multi_dot or (has_comma_dec_non3 and not has_eng_dec_non3):
+        return "chile"
+    if has_single_dot3 and not has_eng_dec_non3 and not has_zero_dot:
+        return "chile"
+    if has_us_comma and not has_chile_dec and not has_comma_dec_non3:
+        return "us_comma"
+    return "standard"
+
+
+def _parse_float(raw: Any, locale: str = "standard") -> float | None:
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -559,12 +609,23 @@ def _parse_float(raw: Any) -> float | None:
     if s.lower() in _NULL_TOKENS:
         return None
     s_clean = s.replace("$", "").replace("%", "").replace(" ", "")
-    if _CHILE_THOUSANDS_RE.fullmatch(s_clean):
-        s_clean = s_clean.replace(".", "")
-    elif _CHILE_THOUSANDS_DEC_RE.fullmatch(s_clean):
-        s_clean = s_clean.replace(".", "").replace(",", ".")
-    elif _COMMA_DEC_RE.fullmatch(s_clean):
-        s_clean = s_clean.replace(",", ".")
+    if locale == "chile":
+        if _CHILE_THOUSANDS_DEC_RE.fullmatch(s_clean):
+            s_clean = s_clean.replace(".", "").replace(",", ".")
+        elif _CHILE_THOUSANDS_RE.fullmatch(s_clean):
+            s_clean = s_clean.replace(".", "")
+        elif _COMMA_DEC_RE.fullmatch(s_clean):
+            s_clean = s_clean.replace(",", ".")
+    elif locale == "us_comma":
+        if _US_COMMA_THOUSANDS_RE.fullmatch(s_clean):
+            s_clean = s_clean.replace(",", "")
+    else:
+        if _CHILE_THOUSANDS_DEC_RE.fullmatch(s_clean):
+            s_clean = s_clean.replace(".", "").replace(",", ".")
+        elif _CHILE_MULTI_DOT_RE.fullmatch(s_clean):
+            s_clean = s_clean.replace(".", "")
+        elif _COMMA_DEC_RE.fullmatch(s_clean) and len(s_clean.split(",", 1)[1]) != 3:
+            s_clean = s_clean.replace(",", ".")
     try:
         val = float(s_clean)
     except ValueError:
@@ -893,7 +954,7 @@ def _clean_table(
             continue
         filtered_rows.append(row)
 
-    # Identify numeric columns & parse Chilean thousands-dot values
+    # Identify numeric columns with column-level locale inference & preserve leading-zero territorial codes
     numeric_cols: set[str] = set()
     for col in cols:
         if _ID_OR_TIME_RE.search(col) and any(tok in col for tok in ("fecha", "date")):
@@ -905,11 +966,16 @@ def _clean_table(
         ]
         if not non_empty:
             continue
-        parsed_vals = [_parse_float(v) for v in non_empty]
+        if _PRESERVE_CODE_COL_RE.search(col) and any(
+            isinstance(v, str) and _LEADING_ZERO_CODE_RE.fullmatch(v.strip()) for v in non_empty[:200]
+        ):
+            continue
+        col_locale = _infer_column_number_locale(non_empty)
+        parsed_vals = [_parse_float(v, locale=col_locale) for v in non_empty]
         if sum(1 for v in parsed_vals if v is not None) / len(non_empty) >= 0.75:
             numeric_cols.add(col)
             for r in filtered_rows:
-                p = _parse_float(r.get(col))
+                p = _parse_float(r.get(col), locale=col_locale)
                 r[col] = p if p is not None else ""
 
     # Apply planned renames, drops, and derived columns BEFORE sparse/collinearity hygiene gates
@@ -1960,6 +2026,19 @@ class DataPrepEDAAgent(BaseAgent):
             narrative=narrative,
         )
         data_dict_path.write_text(data_dict_content, encoding="utf-8")
+
+        # Persist verified column units back into eda_summary.json so downstream Agents 5 & 6 never guess units
+        column_units = {
+            doc.name: doc.unit_or_format.strip()
+            for doc in narrative.column_docs
+            if doc.name and doc.unit_or_format and doc.unit_or_format.strip().upper() != "N/A"
+        }
+        if column_units:
+            eda_summary["column_units"] = column_units
+            eda_summary_path.write_text(
+                json.dumps(eda_summary, indent=2, ensure_ascii=False, default=str),
+                encoding="utf-8",
+            )
 
         # Merge real computed findings/outliers with grounded narrative
         findings = narrative.preliminary_findings or [

@@ -938,5 +938,176 @@ def test_ranking_excludes_geographic_and_id_codes_everywhere(tmp_path: Path) -> 
             browser.close()
 
 
+def test_numeric_region_excluded_from_ranking_and_personal_verifier_triggers_reframe(
+    tmp_path: Path,
+) -> None:
+    """Reproduces bono-marzo-2027-verificador-cargas: numeric `region` (1..16) + personal verifier framing."""
+    from dnr_ds_forge.agents.craft_publisher import (
+        _compute_full_entity_rankings,
+        _is_non_ranking_metric_column,
+        _render_build_bundle_py,
+    )
+    from dnr_ds_forge.agents.ux_reviewer import is_geo_or_id_code_column
+
+    assert _is_non_ranking_metric_column("region") is True
+    assert _is_non_ranking_metric_column("comuna") is True
+    assert _is_non_ranking_metric_column("provincia") is True
+    assert is_geo_or_id_code_column("region") is True
+
+    # IPS-style records where `region` is numeric (1..16) and `comuna` is the entity name
+    ips_records = [
+        {"region": 15.0, "codigo_comuna": 15101.0, "comuna": "ARICA", "monto_por_beneficiario": 126.76},
+        {"region": 13.0, "codigo_comuna": 13101.0, "comuna": "SANTIAGO", "monto_por_beneficiario": 124.10},
+        {"region": 5.0, "codigo_comuna": 5101.0, "comuna": "VALPARAISO", "monto_por_beneficiario": 125.40},
+    ]
+    cols = list(ips_records[0].keys())
+    assert _detect_category_column(cols, ips_records) == "comuna"
+    rankings = _compute_full_entity_rankings(ips_records, columns=cols, category_column="comuna")
+    assert set(rankings.keys()) == {"monto_por_beneficiario"}
+
+    # Verify standalone build_bundle.py also preserves model_display_name & excludes numeric `region`
+    ws = tmp_path / "ips_ws"
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "models").mkdir(parents=True)
+    (ws / "app" / "data").mkdir(parents=True)
+    (ws / "src" / "app").mkdir(parents=True)
+    (ws / "data" / "processed" / "dataset_clean.csv").write_text(
+        "region,codigo_comuna,comuna,monto_por_beneficiario\n"
+        "15,15101,ARICA,126.76\n13,13101,SANTIAGO,124.10\n5,5101,VALPARAISO,125.40\n",
+        encoding="utf-8",
+    )
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "comparisons": [
+                    {"model_name": "NullMeanBenchmark", "is_baseline": True, "primary_metric_name": "MAE", "primary_metric_value": 6.49},
+                    {"model_name": "Ridge_Econometric_L2", "is_baseline": False, "primary_metric_name": "MAE", "primary_metric_value": 6.55},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws / "app" / "data" / "bundle_meta.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"project_slug": "bono-marzo-territorial"},
+                "comparisons": [
+                    {"model_name": "NullMeanBenchmark", "model_display_name": "Baseline: Media Histórica"},
+                    {"model_name": "Ridge_Econometric_L2", "model_display_name": "Regresión Ridge (L2)"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bb_path = ws / "src" / "app" / "build_bundle.py"
+    bb_path.write_text(_render_build_bundle_py(), encoding="utf-8")
+    ns: dict[str, object] = {"__file__": str(bb_path)}
+    exec(compile(bb_path.read_text(encoding="utf-8"), str(bb_path), "exec"), ns)
+    rebuilt = ns["build_bundle"](ws)  # type: ignore[operator]
+    assert set(rebuilt["precomputed_rankings"].keys()) == {"monto_por_beneficiario"}
+    assert rebuilt["comparisons"][1]["model_display_name"] == "Regresión Ridge (L2)"
+
+    # Gate 2.5 MUST trigger REFRAME_AS_BENCHMARK when title promises a personal verifier over communal data
+    raw_dir = ws / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    raw_csv = raw_dir / "ips_bono_2024.csv"
+    raw_csv.write_text(
+        "region;cod_comuna;comuna;n_beneficiarios;monto_m\n"
+        + "\n".join(f"{(i % 16) + 1};{1101 + i};COMUNA_{i};{100 + i * 10};{6179 + i * 50}" for i in range(25))
+        + "\n",
+        encoding="utf-8",
+    )
+    manifest = DataManifestArtifact(
+        dnr_id="2026-12-30-001",
+        project_slug="bono-marzo-2027-verificador-cargas",
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path="data/raw/ips_bono_2024.csv",
+                source_name="datos_gob_cl: IPS Bono Marzo 2024",
+                source_url="https://datos.gob.cl/dataset/ips",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                sha256="c" * 64,
+                size_bytes=raw_csv.stat().st_size,
+                row_count=25,
+                column_names=["region", "cod_comuna", "comuna", "n_beneficiarios", "monto_m"],
+            )
+        ],
+    )
+    verifier_spec = _make_housing_iva_spec().model_copy(
+        update={
+            "project_slug": "bono-marzo-2027-verificador-cargas",
+            "title": "Verificador de Cargas y Simulador del Bono Marzo 2027",
+            "executive_question": "¿Cómo garantizar que las familias verifiquen a tiempo si sus cargas cumplen el requisito de vigencia al 31-dic-2026?",
+        }
+    )
+    report = evaluate_data_question_alignment(
+        workspace_dir=ws,
+        problem_spec=verifier_spec,
+        data_manifest=manifest,
+        reference_year=2026,
+    )
+    assert report.decision == DataAlignmentDecision.REFRAME_AS_BENCHMARK
+    assert any("verificador" in r.lower() for r in report.reasons)
+
+
+def test_clean_py_column_locale_prevents_1000x_float_corruption_and_preserves_cut_codes(
+    tmp_path: Path,
+) -> None:
+    """Verify English 3-decimal floats (0.125, 1.234) are NOT corrupted by 1000x and CUT leading zeros survive."""
+    from dnr_ds_forge.agents.data_prep_eda import CleaningPlan, _render_plan_clean_py
+
+    ws = tmp_path / "locale_ws"
+    (ws / "data" / "raw").mkdir(parents=True)
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "src" / "data").mkdir(parents=True)
+
+    raw_csv = ws / "data" / "raw" / "mixed_locale.csv"
+    lines = ["cod_comuna;tasa_eng;monto_chile"]
+    for i in range(20):
+        # English floats with 1, 2, 3, and 4 decimals including 0.125 and 1.250!
+        eng_val = ["0.125", "1.250", "0.45", "0.5125", "2.100"][i % 5]
+        # Chilean dot-thousands integers including > 1 million
+        cl_val = f"{1 + (i % 3)}.{100 + i * 10:03d}.{200 + i * 5:03d}" if i % 2 == 0 else f"{7 + i}.{834 + i:03d}"
+        lines.append(f"051{i:02d};{eng_val};{cl_val}")
+    raw_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    raw_previews = [
+        {
+            "relative_path": "data/raw/mixed_locale.csv",
+            "file_format": "csv",
+            "encoding": "utf-8",
+            "delimiter": ";",
+            "header_row_index": 0,
+            "row_count": 20,
+        }
+    ]
+    plan = CleaningPlan(primary_file="data/raw/mixed_locale.csv", combine_strategy="single_primary")
+    clean_path = ws / "src" / "data" / "clean.py"
+    clean_path.write_text(
+        _render_plan_clean_py(raw_previews, plan=plan, min_clean_rows=15),
+        encoding="utf-8",
+    )
+    ns: dict[str, object] = {"__file__": str(clean_path)}
+    exec(compile(clean_path.read_text(encoding="utf-8"), str(clean_path), "exec"), ns)
+    ns["run_cleaning_pipeline"]()  # type: ignore[operator]
+
+    import csv
+
+    with (ws / "data" / "processed" / "dataset_clean.csv").open("r", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 20
+    # Leading-zero CUT code preserved!
+    assert rows[0]["cod_comuna"] == "05100"
+    # English 3-decimal floats NOT multiplied by 1000!
+    assert float(rows[0]["tasa_eng"]) == 0.125
+    assert float(rows[1]["tasa_eng"]) == 1.25
+    # Chilean thousands-dot integers parsed cleanly!
+    assert float(rows[0]["monto_chile"]) == 1100200.0
+    assert float(rows[1]["monto_chile"]) == 8835.0
+
+
+
 
 

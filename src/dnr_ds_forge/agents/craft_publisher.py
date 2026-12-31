@@ -20,6 +20,10 @@ from dnr_ds_forge.agents.ci_guardian import CIGuardianAgent
 from dnr_ds_forge.agents.feature_modeler import is_higher_better_metric
 from dnr_ds_forge.agents.ux_reviewer import BrowserUXAuditResult, UXVisualReviewerAgent
 from dnr_ds_forge.config import CapabilityTier
+from dnr_ds_forge.contracts.column_semantics import (
+    is_geo_or_id_code_column,
+    is_non_ranking_metric_column,
+)
 from dnr_ds_forge.contracts.pipeline_contracts import (
     CIGuardianArtifact,
     DataManifestArtifact,
@@ -219,7 +223,8 @@ TU MISIÓN:
 
 REGLAS ABSOLUTAS:
 - Jamás inventes cifras, fechas ni porcentajes que no estén en el contexto provisto.
-- Verifica siempre las UNIDADES reales de la variable objetivo (`target_column`): por ejemplo, si el target es `uf` (valor de la UF), sus valores y el `RMSE`/`MAE` están en **pesos chilenos (CLP)**, JAMÁS en "UF". Nunca confundas el nombre de la variable con su unidad de medida.
+- Verifica siempre las UNIDADES reales de la variable objetivo (`target_column`): usa estrictamente `target_unit` / `column_units` (del diccionario de datos verificado) y `target_stats` (min/mediana/max reales). Por ejemplo, si `target_unit` es `Miles de CLP` (valores ~60-160), escribe **miles de CLP** y JAMÁS "CLP"; si el target es `uf` (valor de la UF), sus valores y `RMSE`/`MAE` están en **pesos chilenos (CLP)**, JAMÁS en "UF".
+- Nunca prometas un "verificador personal" ni una "calculadora individual de trámites/elegibilidad" que esta app estática exploratoria no implementa; describe fielmente lo que muestran los datos reales y el análisis estadístico.
 - No repitas ni parafrasees casi textualmente `citizen_impact_translation` dentro de `headline_finding`: `headline_finding` debe ser una síntesis ejecutiva breve (1-2 frases con cifras exactas y unidades correctas) que complemente, no duplique, el párrafo de impacto ciudadano.
 - Si el proyecto pivotó a inferencia estadística/descriptiva (`descriptive_inference`) o tiene `R² < 0`, sé riguroso y honesto con el límite predictivo en lugar de vender ML mágico.
 - Sé conciso y directo para que la salida JSON sea siempre válida y completa.
@@ -376,159 +381,10 @@ PREFERRED_CATEGORY_COLUMN_NAMES: tuple[str, ...] = (
     "rubro",
 )
 
-NON_RANKING_EXACT_NAMES: frozenset[str] = frozenset(
-    {
-        "year",
-        "anio",
-        "ano",
-        "año",
-        "month",
-        "mes",
-        "quarter",
-        "trimestre",
-        "day",
-        "dia",
-        "día",
-        "week",
-        "semana",
-        "periodo",
-        "period",
-        "fecha",
-        "date",
-        "timestamp",
-        "time_index",
-        "row_order_index",
-        "index",
-        "idx",
-        "id",
-        "row_id",
-        "record_id",
-        "uuid",
-        "cut",
-        "codigo",
-        "código",
-        "code",
-        "cod",
-        "fips",
-        "geoid",
-        "geo_id",
-        "zip",
-        "zipcode",
-        "zip_code",
-        "postal_code",
-        "codigo_postal",
-        "iso",
-        "iso2",
-        "iso3",
-        "iso_code",
-        "iso_num",
-        "ubigeo",
-        "ine_code",
-        "codigo_ine",
-        "lat",
-        "latitud",
-        "latitude",
-        "lon",
-        "lng",
-        "longitud",
-        "longitude",
-    }
-)
-
-NON_RANKING_CODE_PREFIXES: tuple[str, ...] = (
-    "cod_",
-    "codigo_",
-    "código_",
-    "code_",
-    "cut_",
-    "id_",
-    "geo_",
-    "ine_",
-    "zip_",
-    "fips_",
-    "iso_",
-)
-
-NON_RANKING_CODE_SUFFIXES: tuple[str, ...] = (
-    "_cod",
-    "_codigo",
-    "_código",
-    "_code",
-    "_cut",
-    "_id",
-    "_geo",
-    "_ine",
-    "_fips",
-    "_iso",
-    "_zip",
-    "_postal",
-)
-
-GEO_NUMBER_CODE_RE = re.compile(
-    r"^(?:(?:num|nro|numero|número)_(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)"
-    r"|(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)_(?:num|nro|numero|número))$",
-    re.IGNORECASE,
-)
-
-GEO_CODE_TOKEN_SET: frozenset[str] = frozenset(
-    {
-        "cod",
-        "codigo",
-        "código",
-        "code",
-        "cut",
-        "fips",
-        "geoid",
-        "ubigeo",
-        "postal",
-        "zip",
-        "iso",
-    }
-)
-GEO_ENTITY_TOKEN_SET: frozenset[str] = frozenset(
-    {
-        "region",
-        "región",
-        "reg",
-        "comuna",
-        "com",
-        "provincia",
-        "prov",
-        "pais",
-        "país",
-        "country",
-        "distrito",
-        "circunscripcion",
-        "territorio",
-        "territorial",
-        "geo",
-        "geografico",
-        "geográfico",
-        "ine",
-        "municipio",
-        "county",
-        "state",
-        "estado",
-        "ciudad",
-        "city",
-        "localidad",
-    }
-)
-
 
 def _is_non_ranking_metric_column(col: str) -> bool:
-    """Return True if a column is a calendar index, geographic/territorial code, ID, or coordinate."""
-    low = re.sub(r"[-\s]+", "_", (col or "").strip().lower()).strip("_")
-    if not low:
-        return True
-    if low in NON_RANKING_EXACT_NAMES:
-        return True
-    if low.startswith(NON_RANKING_CODE_PREFIXES) or low.endswith(NON_RANKING_CODE_SUFFIXES):
-        return True
-    if GEO_NUMBER_CODE_RE.match(low):
-        return True
-    tokens = set(low.split("_"))
-    return bool((tokens & GEO_CODE_TOKEN_SET) and (tokens & GEO_ENTITY_TOKEN_SET))
+    """Return True if a column is a calendar index, geographic/territorial code or entity, ID, or coordinate."""
+    return is_non_ranking_metric_column(col)
 
 DATE_LIKE_VALUE_RE = re.compile(
     r"^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[T\s]\d{2}:\d{2}.*)?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}[-\s]?Q[1-4])$",
@@ -568,8 +424,8 @@ def _detect_category_column(columns: list[str], all_records: list[dict[str, Any]
         low = col.strip().lower()
         if (
             low in NON_CATEGORY_COLUMN_NAMES
-            or low.endswith(("_date", "_fecha", "_id", "_url", "_cod", "_codigo", "_code", "_cut"))
-            or low.startswith(("cod_", "codigo_", "código_", "code_", "cut_", "id_"))
+            or low.endswith(("_date", "_fecha", "_id", "_url"))
+            or is_geo_or_id_code_column(col)
         ):
             continue
         vals = [r.get(col) for r in sample if r.get(col) is not None and str(r.get(col)).strip() != ""]
@@ -828,6 +684,9 @@ _NON_RANKING_EXACT = frozenset(
         "postal_code", "codigo_postal", "iso", "iso2", "iso3", "iso_code",
         "iso_num", "ubigeo", "ine_code", "codigo_ine", "lat", "latitud",
         "latitude", "lon", "lng", "longitud", "longitude",
+        "region", "región", "provincia", "comuna", "distrito", "pais", "país",
+        "country", "estado", "state", "municipio", "localidad", "zona",
+        "circunscripcion", "circunscripción", "territorio",
     }
 )
 _NON_RANKING_PREFIXES = (
@@ -1057,9 +916,27 @@ def build_bundle(
         }
     )
 
+    meta_display_by_name = {
+        str(c.get("model_name") or ""): str(c.get("model_display_name") or "")
+        for c in (meta.get("comparisons") or [])
+        if isinstance(c, dict) and c.get("model_name") and c.get("model_display_name")
+    }
+    raw_comparisons = metrics.get("comparisons") or meta.get("comparisons", [])
+    comparisons_out: list[dict[str, Any]] = []
+    for row in raw_comparisons:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        if not item.get("model_display_name"):
+            m_name = str(item.get("model_name") or "")
+            item["model_display_name"] = meta_display_by_name.get(m_name) or re.sub(
+                r"[_-]+", " ", m_name
+            ).strip()
+        comparisons_out.append(item)
+
     bundle = {
         "metadata": metadata,
-        "comparisons": metrics.get("comparisons") or meta.get("comparisons", []),
+        "comparisons": comparisons_out,
         "top_features": (metrics.get("top_features_or_shap") or meta.get("top_features", []))[:12],
         "limitations": meta.get("limitations", []),
         "sources": sources,
@@ -1844,6 +1721,8 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
         workspace_dir: Path | None = None,
     ) -> EditorialCraftOutput:
         target_column = ""
+        column_units: dict[str, str] = {}
+        target_stats: str = ""
         if workspace_dir is not None:
             metrics_path = workspace_dir / "models" / "modeling_metrics.json"
             if metrics_path.is_file():
@@ -1854,6 +1733,21 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
                     )
                 except Exception:
                     target_column = ""
+            eda_sum_path = workspace_dir / "data" / "processed" / "eda_summary.json"
+            if eda_sum_path.is_file():
+                try:
+                    eda_sum_obj = json.loads(eda_sum_path.read_text(encoding="utf-8"))
+                    raw_units = eda_sum_obj.get("column_units")
+                    if isinstance(raw_units, dict):
+                        column_units = {str(k): str(v) for k, v in raw_units.items() if v}
+                    if target_column:
+                        for cinfo in eda_sum_obj.get("columns") or []:
+                            if isinstance(cinfo, dict) and str(cinfo.get("name") or "") == target_column:
+                                target_stats = str(cinfo.get("stats") or "")
+                                break
+                except Exception:
+                    pass
+        target_unit = column_units.get(target_column, "") if target_column else ""
         context = {
             "project_slug": problem_spec.project_slug,
             "title": problem_spec.title,
@@ -1861,6 +1755,9 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             "community_value_proposition": problem_spec.community_value_proposition,
             "ds_task_family": problem_spec.ds_task_family.value,
             "target_column": target_column,
+            "target_unit": target_unit,
+            "target_stats": target_stats,
+            "column_units": column_units,
             "target_platform": target_platform,
             "raw_columns_and_features": raw_columns_and_features or [],
             "row_count_clean": eda_report.row_count_clean,

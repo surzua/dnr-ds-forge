@@ -60,6 +60,16 @@ PURE_MACRO_TOPIC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Personal / individual rule-checker promises that CANNOT be fulfilled by an aggregate static data explorer
+PERSONAL_TOOL_PROMISE_RE = re.compile(
+    r"\b(?:verificador(?:\s+de\s+cargas|\s+personal|\s+de\s+elegibilidad)?|"
+    r"verificar\s+(?:a\s+tiempo\s+)?si\s+(?:sus|tus)\s+cargas|"
+    r"calculadora\s+(?:personal|individual|de\s+elegibilidad|de\s+bono|de\s+beneficio|manual)|"
+    r"simulador\s+(?:personal|individual|de\s+tr[aá]mite)|"
+    r"cumplen\s+el\s+requisito\s+de\s+vigencia)\b",
+    re.IGNORECASE,
+)
+
 CHILE_PORTALS = frozenset(
     {
         "datos_gob_cl",
@@ -573,6 +583,32 @@ def evaluate_data_question_alignment(
         reasons.append(
             "La especificación promete análisis a nivel comunal, pero los datos verificados "
             "tienen grano regional (`region`). Se requiere re-encuadrar la pregunta y métricas a nivel regional."
+        )
+        return DataAlignmentReport(
+            decision=DataAlignmentDecision.REFRAME_AS_BENCHMARK,
+            detected_grain=detected_grain,
+            is_chile_scoped_request=is_chile_scoped,
+            chile_row_count=total_chile_rows,
+            total_effective_rows=total_effective_rows,
+            chile_latest_year=chile_latest_year,
+            domain_overlap_terms=overlap,
+            reasons=reasons,
+        )
+
+    # Rule 4: Personal eligibility checker / calculator framing vs aggregate territorial/macro dataset
+    # Prevents publishing an aggregate communal explorer under a title promising an individual verifier form
+    title_and_q = f"{problem_spec.title} {problem_spec.executive_question}"
+    if PERSONAL_TOOL_PROMISE_RE.search(title_and_q) and detected_grain in {
+        DataGrain.COMUNA,
+        DataGrain.REGION,
+        DataGrain.PAIS_ANIO,
+        DataGrain.SERIE_MACRO_NACIONAL,
+    }:
+        reasons.append(
+            f"El título o pregunta promete un verificador/calculadora individual de trámites o elegibilidad, "
+            f"pero los datos verificados son agregados de grano `{detected_grain.value}` y la app es un "
+            "explorador empírico de datos abiertos (no un formulario de acreditación personal). "
+            "Se requiere re-encuadrar `01_problem_spec.json` estrictamente como análisis empírico territorial/agregado."
         )
         return DataAlignmentReport(
             decision=DataAlignmentDecision.REFRAME_AS_BENCHMARK,

@@ -146,7 +146,10 @@ class GoogleGenAIProviderClient:
         except Exception as exc:
             self._translate_exception(exc)
 
-        content = (getattr(response, "text", None) or "").strip()
+        try:
+            content = (getattr(response, "text", None) or "").strip()
+        except Exception as exc:
+            raise LLMProviderError(f"Gemini model {model} failed extracting text: {exc}") from exc
         if not content:
             raise LLMProviderError(f"Gemini model {model} returned empty content.")
 
@@ -285,7 +288,12 @@ class OpenAICompatibleProviderClient:
                 response = self._post(url, headers=headers, json_body=body)
 
         self._raise_for_status(response, provider=spec.name, model=model)
-        data = response.json()
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise LLMProviderError(
+                f"{spec.name}/{model} returned invalid JSON body: {exc}"
+            ) from exc
 
         choices = data.get("choices") or []
         if not choices:
