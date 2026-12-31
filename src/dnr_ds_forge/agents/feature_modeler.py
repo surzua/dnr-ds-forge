@@ -181,7 +181,7 @@ NO escribas código Python. Devuelve EXCLUSIVAMENTE un objeto JSON `ModelingPlan
 REGLAS ESTRICTAS:
 1. `target_column`: debe ser una columna real y no constante presente en `dataset_preview.column_names` que responda directamente a `executive_question`.
 2. `date_column` / `group_column`: usa nombres reales si existen (o `null` si no aplica). Jamás iguales a `target_column`.
-3. `feature_columns`: lista de columnas reales explicativas (JAMÁS incluyas `target_column`, `date_column`, URLs ni proxies casi idénticos al target).
+3. `feature_columns`: lista de columnas reales explicativas (JAMÁS incluyas `target_column`, `date_column`, URLs, proxies casi idénticos al target ni **componentes contemporáneos o desagregaciones del propio target** como subtotales `n_hombres`/`n_mujeres`, montos parciales o proporciones derivadas como `proporcion_mujeres` que permitan reconstruir algebraicamente el target; coloca esas columnas explícitamente en `exclude_columns`).
 4. `task_type` y `split_strategy`:
    - Si `pivot_to_statistical_insight` es `true` o `required_split_strategy == "descriptive_inference"`: usa `task_type="descriptive_inference"`, `split_strategy="descriptive_inference"`, `use_target_lags=false` (prioriza variables exógenas reales) y `candidate_models=["ols_inference", "ridge"]`.
    - Para predicción numérica usa `task_type="regression"`; para categorías discretas (2..10 clases) usa `task_type="classification"`.
@@ -699,6 +699,7 @@ def run_training_pipeline() -> dict[str, Any]:
         "target_column": str(meta["target_column"]),
         "sample_size": len(y),
         "n_features": int(X.shape[1]),
+        "feature_names": list(X.columns),
         "comparisons": comparisons,
         "top_features_or_shap": top_features,
         "exported_artifacts": [
@@ -1842,6 +1843,7 @@ def run_training_pipeline() -> dict[str, Any]:
         "target_column": str(meta["target_column"]),
         "sample_size": len(y),
         "n_features": int(X.shape[1]),
+        "feature_names": list(X.columns),
         "comparisons": comparisons,
         "top_features_or_shap": top_features,
         "exported_artifacts": [
@@ -2109,6 +2111,7 @@ def run_training_pipeline() -> dict[str, Any]:
         "target_column": str(meta["target_column"]),
         "sample_size": len(y),
         "n_features": int(X.shape[1]),
+        "feature_names": list(X.columns),
         "comparisons": comparisons,
         "top_features_or_shap": top_features,
         "statistical_inference": inference_summary,
@@ -2333,6 +2336,7 @@ def run_training_pipeline() -> dict[str, Any]:
         "target_column": str(meta["target_column"]),
         "sample_size": len(y),
         "n_features": int(X.shape[1]),
+        "feature_names": list(X.columns),
         "comparisons": comparisons,
         "top_features_or_shap": top_features,
         "exported_artifacts": [
@@ -2861,6 +2865,7 @@ def run_training_pipeline() -> dict[str, Any]:
         "target_column": str(meta["target_column"]),
         "sample_size": len(y),
         "n_features": max(1, len(expanded_names)),
+        "feature_names": list(meta.get("feature_names") or []),
         "comparisons": comparisons,
         "top_features_or_shap": top_features,
         "exported_artifacts": [

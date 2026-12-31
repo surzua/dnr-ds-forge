@@ -55,8 +55,36 @@ _NON_CATEGORY_COLS = frozenset(
         "year", "anio", "ano", "año", "month", "mes", "quarter", "trimestre",
         "semana", "week", "dia", "day", "id", "row_id", "uuid",
         "url", "fuente_url", "source_url", "sha256", "hash",
+        "cut", "codigo", "code", "cod", "codigo_region", "cod_region",
+        "codigo_comuna", "cod_comuna", "codigo_provincia", "cod_provincia",
     }
 )
+_GEO_OR_ID_CODE_EXACT = frozenset(
+    {
+        "cut", "codigo", "código", "code", "cod", "id", "row_id", "record_id",
+        "fips", "geoid", "geo_id", "zip", "zipcode", "zip_code", "postal_code",
+        "codigo_postal", "iso", "iso2", "iso3", "iso_code", "iso_num", "ubigeo",
+        "ine_code", "codigo_ine",
+    }
+)
+_GEO_OR_ID_CODE_PREFIXES = (
+    "cod_", "codigo_", "código_", "code_", "cut_", "id_",
+    "geo_", "ine_", "zip_", "fips_", "iso_",
+)
+_GEO_OR_ID_CODE_SUFFIXES = (
+    "_cod", "_codigo", "_código", "_code", "_cut", "_id",
+    "_geo", "_ine", "_fips", "_iso", "_zip", "_postal",
+)
+
+
+def is_geo_or_id_code_column(col: str) -> bool:
+    """Return True if a column identifier represents a geographic/territorial code or ID."""
+    low = re.sub(r"[-\s]+", "_", (col or "").strip().lower()).strip("_")
+    if not low:
+        return False
+    if low in _GEO_OR_ID_CODE_EXACT:
+        return True
+    return low.startswith(_GEO_OR_ID_CODE_PREFIXES) or low.endswith(_GEO_OR_ID_CODE_SUFFIXES)
 
 CHROME_CANDIDATE_PATHS: tuple[str, ...] = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -201,6 +229,11 @@ DOM_AUDIT_JS = """
   const rankingPills = rankingVisible
     ? Array.from(document.querySelectorAll('#ranking-chart .dir-pill')).map((el) => (el.innerText || '').trim())
     : [];
+  const rankingMetricOptions = rankingVisible
+    ? Array.from(document.querySelectorAll('#ranking-metric-select option'))
+        .map((o) => (o.value || '').trim())
+        .filter((v) => v.length > 0)
+    : [];
 
   // 8. Count rendered negative feature bars to verify signed coefficients are never flipped positive
   const renderedNegFeatureCount = document.querySelectorAll('#features-chart .bar-fill.neg').length;
@@ -220,6 +253,7 @@ DOM_AUDIT_JS = """
     rankingVisible,
     rankingLabels,
     rankingPills,
+    rankingMetricOptions,
     renderedNegFeatureCount,
   };
 }
@@ -681,6 +715,25 @@ def audit_url_with_browser(
                                 message=(
                                     "All ranking bars display a noisy '1 obs.' pill; omit observation-count "
                                     "badges when every entity has count=1."
+                                ),
+                            )
+                        )
+                    r_metric_opts = [
+                        str(opt).strip()
+                        for opt in (metrics.get("rankingMetricOptions") or [])
+                        if str(opt).strip()
+                    ]
+                    bad_geo_opts = [opt for opt in r_metric_opts if is_geo_or_id_code_column(opt)]
+                    if bad_geo_opts:
+                        result.findings.append(
+                            UXFinding(
+                                code="GEO_CODE_IN_RANKING",
+                                severity="critical",
+                                viewport="both",
+                                location="#ranking-metric-select",
+                                message=(
+                                    "Geographic or identifier code column(s) exposed as Ranking metrics "
+                                    f"({', '.join(bad_geo_opts[:5])}); exclude territorial/ID codes from Ranking."
                                 ),
                             )
                         )

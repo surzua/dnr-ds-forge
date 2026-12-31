@@ -324,6 +324,30 @@ NON_CATEGORY_COLUMN_NAMES: frozenset[str] = frozenset(
         "source_url",
         "sha256",
         "hash",
+        "cut",
+        "codigo",
+        "code",
+        "cod",
+        "codigo_region",
+        "cod_region",
+        "cod_reg",
+        "cut_region",
+        "codigo_provincia",
+        "cod_provincia",
+        "cod_prov",
+        "cut_provincia",
+        "codigo_comuna",
+        "cod_comuna",
+        "cod_com",
+        "cut_comuna",
+        "codigo_pais",
+        "cod_pais",
+        "iso_code",
+        "iso2",
+        "iso3",
+        "geoid",
+        "fips",
+        "ubigeo",
     }
 )
 
@@ -334,8 +358,13 @@ PREFERRED_CATEGORY_COLUMN_NAMES: tuple[str, ...] = (
     "país",
     "region",
     "región",
+    "nombre_region",
+    "glosa_region",
     "comuna",
+    "nombre_comuna",
+    "glosa_comuna",
     "provincia",
+    "nombre_provincia",
     "distribuidora",
     "empresa",
     "institucion",
@@ -346,6 +375,160 @@ PREFERRED_CATEGORY_COLUMN_NAMES: tuple[str, ...] = (
     "grupo",
     "rubro",
 )
+
+NON_RANKING_EXACT_NAMES: frozenset[str] = frozenset(
+    {
+        "year",
+        "anio",
+        "ano",
+        "año",
+        "month",
+        "mes",
+        "quarter",
+        "trimestre",
+        "day",
+        "dia",
+        "día",
+        "week",
+        "semana",
+        "periodo",
+        "period",
+        "fecha",
+        "date",
+        "timestamp",
+        "time_index",
+        "row_order_index",
+        "index",
+        "idx",
+        "id",
+        "row_id",
+        "record_id",
+        "uuid",
+        "cut",
+        "codigo",
+        "código",
+        "code",
+        "cod",
+        "fips",
+        "geoid",
+        "geo_id",
+        "zip",
+        "zipcode",
+        "zip_code",
+        "postal_code",
+        "codigo_postal",
+        "iso",
+        "iso2",
+        "iso3",
+        "iso_code",
+        "iso_num",
+        "ubigeo",
+        "ine_code",
+        "codigo_ine",
+        "lat",
+        "latitud",
+        "latitude",
+        "lon",
+        "lng",
+        "longitud",
+        "longitude",
+    }
+)
+
+NON_RANKING_CODE_PREFIXES: tuple[str, ...] = (
+    "cod_",
+    "codigo_",
+    "código_",
+    "code_",
+    "cut_",
+    "id_",
+    "geo_",
+    "ine_",
+    "zip_",
+    "fips_",
+    "iso_",
+)
+
+NON_RANKING_CODE_SUFFIXES: tuple[str, ...] = (
+    "_cod",
+    "_codigo",
+    "_código",
+    "_code",
+    "_cut",
+    "_id",
+    "_geo",
+    "_ine",
+    "_fips",
+    "_iso",
+    "_zip",
+    "_postal",
+)
+
+GEO_NUMBER_CODE_RE = re.compile(
+    r"^(?:(?:num|nro|numero|número)_(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)"
+    r"|(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)_(?:num|nro|numero|número))$",
+    re.IGNORECASE,
+)
+
+GEO_CODE_TOKEN_SET: frozenset[str] = frozenset(
+    {
+        "cod",
+        "codigo",
+        "código",
+        "code",
+        "cut",
+        "fips",
+        "geoid",
+        "ubigeo",
+        "postal",
+        "zip",
+        "iso",
+    }
+)
+GEO_ENTITY_TOKEN_SET: frozenset[str] = frozenset(
+    {
+        "region",
+        "región",
+        "reg",
+        "comuna",
+        "com",
+        "provincia",
+        "prov",
+        "pais",
+        "país",
+        "country",
+        "distrito",
+        "circunscripcion",
+        "territorio",
+        "territorial",
+        "geo",
+        "geografico",
+        "geográfico",
+        "ine",
+        "municipio",
+        "county",
+        "state",
+        "estado",
+        "ciudad",
+        "city",
+        "localidad",
+    }
+)
+
+
+def _is_non_ranking_metric_column(col: str) -> bool:
+    """Return True if a column is a calendar index, geographic/territorial code, ID, or coordinate."""
+    low = re.sub(r"[-\s]+", "_", (col or "").strip().lower()).strip("_")
+    if not low:
+        return True
+    if low in NON_RANKING_EXACT_NAMES:
+        return True
+    if low.startswith(NON_RANKING_CODE_PREFIXES) or low.endswith(NON_RANKING_CODE_SUFFIXES):
+        return True
+    if GEO_NUMBER_CODE_RE.match(low):
+        return True
+    tokens = set(low.split("_"))
+    return bool((tokens & GEO_CODE_TOKEN_SET) and (tokens & GEO_ENTITY_TOKEN_SET))
 
 DATE_LIKE_VALUE_RE = re.compile(
     r"^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[T\s]\d{2}:\d{2}.*)?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}[-\s]?Q[1-4])$",
@@ -383,7 +566,11 @@ def _detect_category_column(columns: list[str], all_records: list[dict[str, Any]
     candidates: list[str] = []
     for col in columns:
         low = col.strip().lower()
-        if low in NON_CATEGORY_COLUMN_NAMES or low.endswith(("_date", "_fecha", "_id", "_url")):
+        if (
+            low in NON_CATEGORY_COLUMN_NAMES
+            or low.endswith(("_date", "_fecha", "_id", "_url", "_cod", "_codigo", "_code", "_cut"))
+            or low.startswith(("cod_", "codigo_", "código_", "code_", "cut_", "id_"))
+        ):
             continue
         vals = [r.get(col) for r in sample if r.get(col) is not None and str(r.get(col)).strip() != ""]
         if not vals or not all(isinstance(v, str) for v in vals):
@@ -536,8 +723,7 @@ def _compute_full_entity_rankings(
         return {}
     rankings: dict[str, list[dict[str, Any]]] = {}
     for col in columns:
-        low = col.strip().lower()
-        if low in {"year", "anio", "año"}:
+        if _is_non_ranking_metric_column(col):
             continue
         buckets: dict[str, list[float]] = {}
         for row in all_records:
@@ -619,12 +805,52 @@ _NON_CAT_COLS = frozenset(
         "year", "anio", "ano", "año", "month", "mes", "quarter", "trimestre",
         "semana", "week", "dia", "day", "id", "row_id", "uuid",
         "url", "fuente_url", "source_url", "sha256", "hash",
+        "cut", "codigo", "code", "cod", "codigo_region", "cod_region",
+        "cod_reg", "cut_region", "codigo_provincia", "cod_provincia",
+        "cod_prov", "cut_provincia", "codigo_comuna", "cod_comuna",
+        "cod_com", "cut_comuna", "codigo_pais", "cod_pais", "iso_code",
+        "iso2", "iso3", "geoid", "fips", "ubigeo",
     }
 )
 _PREF_CAT_COLS = (
-    "entity", "country", "pais", "país", "region", "región", "comuna",
-    "provincia", "distribuidora", "empresa", "institucion", "sector",
-    "categoria", "categoría", "tipo", "grupo", "rubro",
+    "entity", "country", "pais", "país", "region", "región",
+    "nombre_region", "glosa_region", "comuna", "nombre_comuna", "glosa_comuna",
+    "provincia", "nombre_provincia", "distribuidora", "empresa", "institucion",
+    "sector", "categoria", "categoría", "tipo", "grupo", "rubro",
+)
+_NON_RANKING_EXACT = frozenset(
+    {
+        "year", "anio", "ano", "año", "month", "mes", "quarter", "trimestre",
+        "day", "dia", "día", "week", "semana", "periodo", "period", "fecha",
+        "date", "timestamp", "time_index", "row_order_index", "index", "idx",
+        "id", "row_id", "record_id", "uuid", "cut", "codigo", "código", "code",
+        "cod", "fips", "geoid", "geo_id", "zip", "zipcode", "zip_code",
+        "postal_code", "codigo_postal", "iso", "iso2", "iso3", "iso_code",
+        "iso_num", "ubigeo", "ine_code", "codigo_ine", "lat", "latitud",
+        "latitude", "lon", "lng", "longitud", "longitude",
+    }
+)
+_NON_RANKING_PREFIXES = (
+    "cod_", "codigo_", "código_", "code_", "cut_", "id_",
+    "geo_", "ine_", "zip_", "fips_", "iso_",
+)
+_NON_RANKING_SUFFIXES = (
+    "_cod", "_codigo", "_código", "_code", "_cut", "_id",
+    "_geo", "_ine", "_fips", "_iso", "_zip", "_postal",
+)
+_GEO_NUM_RE = re.compile(
+    r"^(?:(?:num|nro|numero|número)_(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)"
+    r"|(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)_(?:num|nro|numero|número))$",
+    re.IGNORECASE,
+)
+_GEO_CODE_TOKS = frozenset({"cod", "codigo", "código", "code", "cut", "fips", "geoid", "ubigeo", "postal", "zip", "iso"})
+_GEO_ENT_TOKS = frozenset(
+    {
+        "region", "región", "reg", "comuna", "com", "provincia", "prov",
+        "pais", "país", "country", "distrito", "circunscripcion",
+        "territorio", "territorial", "geo", "geografico", "geográfico",
+        "ine", "municipio", "county", "state", "estado", "ciudad", "city", "localidad",
+    }
 )
 _DATE_VAL_RE = re.compile(
     r"^(?:\\d{4}[-/]\\d{1,2}(?:[-/]\\d{1,2})?(?:[T\\s]\\d{2}:\\d{2}.*)?|\\d{1,2}[-/]\\d{1,2}[-/]\\d{4}|\\d{4}[-\\s]?Q[1-4])$",
@@ -632,12 +858,28 @@ _DATE_VAL_RE = re.compile(
 )
 
 
+def _is_non_ranking_metric(col: str) -> bool:
+    low = re.sub(r"[-\\s]+", "_", (col or "").strip().lower()).strip("_")
+    if not low or low in _NON_RANKING_EXACT:
+        return True
+    if low.startswith(_NON_RANKING_PREFIXES) or low.endswith(_NON_RANKING_SUFFIXES):
+        return True
+    if _GEO_NUM_RE.match(low):
+        return True
+    tokens = set(low.split("_"))
+    return bool((tokens & _GEO_CODE_TOKS) and (tokens & _GEO_ENT_TOKS))
+
+
 def _detect_category_column(columns: list[str], all_records: list[dict[str, Any]]) -> str:
     sample = all_records[:200]
     candidates: list[str] = []
     for col in columns:
         low = col.strip().lower()
-        if low in _NON_CAT_COLS or low.endswith(("_date", "_fecha", "_id", "_url")):
+        if (
+            low in _NON_CAT_COLS
+            or low.endswith(("_date", "_fecha", "_id", "_url", "_cod", "_codigo", "_code", "_cut"))
+            or low.startswith(("cod_", "codigo_", "código_", "code_", "cut_", "id_"))
+        ):
             continue
         vals = [r.get(col) for r in sample if r.get(col) is not None and str(r.get(col)).strip() != ""]
         if not vals or not all(isinstance(v, str) for v in vals):
@@ -713,7 +955,7 @@ def _compute_rankings(
         return {}
     rankings: dict[str, list[dict[str, Any]]] = {}
     for col in columns:
-        if col.strip().lower() in {"year", "anio", "año"}:
+        if _is_non_ranking_metric(col):
             continue
         buckets: dict[str, list[float]] = {}
         for row in all_records:
@@ -1977,7 +2219,7 @@ class SoftwareCraftAndPublisherAgent(BaseAgent):
             numeric_bundle_cols = [
                 c
                 for c in (bundle.get("columns") or [])
-                if c.strip().lower() not in {"year", "anio", "año"}
+                if not _is_non_ranking_metric_column(c)
                 and any(isinstance(r.get(c), (int, float)) for r in (bundle.get("records") or [])[:50])
             ]
             default_metric = (

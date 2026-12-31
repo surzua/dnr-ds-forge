@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -26,6 +27,36 @@ LIMITATIONS = {{ limitations | tojson }}
 COLUMN_LABELS: dict[str, str] = {{ column_labels | tojson }}
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+
+
+_NON_RANKING_EXACT = frozenset(
+    {
+        "year", "anio", "ano", "año", "month", "mes", "quarter", "trimestre",
+        "day", "dia", "día", "week", "semana", "periodo", "period", "fecha",
+        "date", "timestamp", "time_index", "row_order_index", "index", "idx",
+        "id", "row_id", "record_id", "uuid", "cut", "codigo", "código", "code",
+        "cod", "fips", "geoid", "geo_id", "zip", "zipcode", "zip_code",
+        "postal_code", "codigo_postal", "iso", "iso2", "iso3", "iso_code",
+        "iso_num", "ubigeo", "ine_code", "codigo_ine", "lat", "latitud",
+        "latitude", "lon", "lng", "longitud", "longitude",
+    }
+)
+_NON_RANKING_PREFIXES = (
+    "cod_", "codigo_", "código_", "code_", "cut_", "id_",
+    "geo_", "ine_", "zip_", "fips_", "iso_",
+)
+_NON_RANKING_SUFFIXES = (
+    "_cod", "_codigo", "_código", "_code", "_cut", "_id",
+    "_geo", "_ine", "_fips", "_iso", "_zip", "_postal",
+)
+
+
+def is_non_ranking_metric(col: str) -> bool:
+    """Return True when a numeric column is a geographic code, ID, calendar index, or coordinate."""
+    low = re.sub(r"[-\s]+", "_", str(col or "").strip().lower()).strip("_")
+    if not low or low in _NON_RANKING_EXACT:
+        return True
+    return low.startswith(_NON_RANKING_PREFIXES) or low.endswith(_NON_RANKING_SUFFIXES)
 
 
 def humanize_column(col: str) -> str:
@@ -258,10 +289,11 @@ def main() -> None:
 
         numeric_col: str | None = None
         numeric_range: tuple[float, float] | None = None
-        if roles["numeric"]:
+        ranking_numeric_cols = [c for c in roles["numeric"] if not is_non_ranking_metric(c)] or roles["numeric"]
+        if ranking_numeric_cols:
             numeric_col = st.selectbox(
                 "Variable numérica principal",
-                options=roles["numeric"],
+                options=ranking_numeric_cols,
                 format_func=humanize_column,
                 index=0,
             )

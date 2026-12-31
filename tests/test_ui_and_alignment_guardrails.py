@@ -636,4 +636,307 @@ def test_triage_prefilter_caps_30d_candidates_and_demotes_devtools() -> None:
     assert shortlisted[0].id == "2026-12-10-open"
 
 
+def test_ranking_excludes_geographic_and_id_codes_everywhere(tmp_path: Path) -> None:
+    """Geographic/territorial codes (codigo_region, cod_comuna, cut_comuna, etc.) must NEVER appear in Ranking."""
+    from jinja2 import Environment, FileSystemLoader
+    from playwright.sync_api import sync_playwright
+
+    from dnr_ds_forge.agents.craft_publisher import (
+        _build_precomputed_vercel_bundle,
+        _compute_full_entity_rankings,
+        _is_non_ranking_metric_column,
+        _render_build_bundle_py,
+    )
+    from dnr_ds_forge.agents.ux_reviewer import (
+        find_browser_executable,
+        is_geo_or_id_code_column,
+    )
+    from dnr_ds_forge.contracts.pipeline_contracts import ReviewerDecision, ValidationCardArtifact
+
+    # 1. Unit assertions on Python code classifier (zero false positives on analytical metrics)
+    for blocked in (
+        "codigo_region",
+        "cod_region",
+        "cod_reg",
+        "region_id",
+        "id_region",
+        "num_region",
+        "codigo_comuna",
+        "cod_comuna",
+        "cut_comuna",
+        "cut",
+        "codigo_provincia",
+        "cod_prov",
+        "codigo_ine",
+        "codigo_pais",
+        "geoid",
+        "fips",
+        "zip_code",
+        "latitud",
+        "longitud",
+        "anio",
+        "year",
+    ):
+        assert _is_non_ranking_metric_column(blocked) is True, f"Expected {blocked} excluded"
+
+    for allowed in (
+        "total_beneficiarios",
+        "monto_promedio",
+        "tasa_cobertura",
+        "numero_hogares",
+        "poblacion_regional",
+        "cobertura_comunal",
+        "eg_elc_accs_zs_without_number_region",
+    ):
+        assert _is_non_ranking_metric_column(allowed) is False, f"False positive on {allowed}"
+
+    assert is_geo_or_id_code_column("codigo_region") is True
+    assert is_geo_or_id_code_column("cod_comuna") is True
+    assert is_geo_or_id_code_column("cut_comuna") is True
+    assert is_geo_or_id_code_column("total_beneficiarios") is False
+
+    # 2. Panel records with Chilean territorial codes (both int and leading-zero string)
+    panel_records = [
+        {
+            "anio": 2024,
+            "codigo_region": 13,
+            "codigo_comuna": "05101",
+            "cod_provincia": 51,
+            "cut_comuna": 13101,
+            "region": "Metropolitana",
+            "total_beneficiarios": 420000.0,
+            "monto_promedio": 61793.0,
+        },
+        {
+            "anio": 2024,
+            "codigo_region": 5,
+            "codigo_comuna": "05102",
+            "cod_provincia": 51,
+            "cut_comuna": 5101,
+            "region": "Valparaíso",
+            "total_beneficiarios": 190000.0,
+            "monto_promedio": 61793.0,
+        },
+        {
+            "anio": 2025,
+            "codigo_region": 8,
+            "codigo_comuna": "08101",
+            "cod_provincia": 81,
+            "cut_comuna": 8101,
+            "region": "Biobío",
+            "total_beneficiarios": 165000.0,
+            "monto_promedio": 64574.0,
+        },
+    ]
+    cols = list(panel_records[0].keys())
+    assert _detect_category_column(cols, panel_records) == "region"
+    rankings = _compute_full_entity_rankings(panel_records, columns=cols, category_column="region")
+    assert set(rankings.keys()) == {"total_beneficiarios", "monto_promedio"}
+
+    # 3. Standalone generated `src/app/build_bundle.py` must also exclude geographic codes
+    ws = tmp_path / "bono_ranking_e2e"
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "models").mkdir(parents=True)
+    (ws / "app" / "data").mkdir(parents=True)
+    (ws / "src" / "app").mkdir(parents=True)
+
+    csv_lines = [
+        "anio,codigo_region,cod_comuna,cut_comuna,region,total_beneficiarios,monto_promedio",
+        "2024,13,13101,13101,Metropolitana,420000,61793",
+        "2024,5,05101,5101,Valparaíso,190000,61793",
+        "2025,8,08101,8101,Biobío,165000,64574",
+        "2025,13,13102,13102,Metropolitana,435000,64574",
+    ]
+    (ws / "data" / "processed" / "dataset_clean.csv").write_text(
+        "\n".join(csv_lines) + "\n", encoding="utf-8"
+    )
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps({"target_column": "total_beneficiarios", "higher_is_better": False}),
+        encoding="utf-8",
+    )
+
+    spec = _make_pure_macro_spec().model_copy(
+        update={
+            "project_slug": "cobertura-regional-chile",
+            "title": "Cobertura Regional de Beneficios Sociales en Chile",
+        }
+    )
+    manifest = DataManifestArtifact(
+        dnr_id=spec.dnr_id,
+        project_slug=spec.project_slug,
+        status=DataManifestStatus.READY,
+        verified_files=[
+            VerifiedDataFile(
+                local_path="data/raw/ips.csv",
+                source_name="IPS Chile — Beneficiarios Regionales",
+                source_url="https://datos.gob.cl/dataset/ips",
+                downloaded_at_utc=datetime.now(UTC),
+                http_status=200,
+                sha256="b" * 64,
+                size_bytes=500,
+                row_count=4,
+                column_names=[
+                    "anio",
+                    "codigo_region",
+                    "cod_comuna",
+                    "cut_comuna",
+                    "region",
+                    "total_beneficiarios",
+                    "monto_promedio",
+                ],
+            )
+        ],
+    )
+    eda = EDAReportArtifact(
+        project_slug=spec.project_slug,
+        fetch_script_path="src/data/fetch.py",
+        clean_script_path="src/data/clean.py",
+        processed_dataset_path="data/processed/dataset_clean.csv",
+        row_count_clean=4,
+        column_count=7,
+        temporal_coverage="2024 to 2025",
+        data_dictionary_path="docs/DATA_DICTIONARY.md",
+        missingness_summary={},
+        outlier_notes=[],
+        preliminary_findings=["Cobertura regional verificada."],
+    )
+    modeling = ModelingResultArtifact(
+        project_slug=spec.project_slug,
+        train_script_module="src.models.train",
+        split_strategy="descriptive_inference",
+        comparisons=[
+            ModelComparisonRow(
+                model_name="NullMeanBenchmark",
+                is_baseline=True,
+                primary_metric_name="MAE",
+                primary_metric_value=95000.0,
+                secondary_metrics={"R2": 0.0},
+            ),
+            ModelComparisonRow(
+                model_name="Ridge_Econometric_L2",
+                is_baseline=False,
+                primary_metric_name="MAE",
+                primary_metric_value=48000.0,
+                secondary_metrics={"R2": 0.62},
+            ),
+        ],
+        best_model_name="Ridge_Econometric_L2",
+        baseline_metric_value=95000.0,
+        best_model_metric_value=48000.0,
+        beats_baseline=True,
+        top_features_or_shap=[
+            {"feature": "monto_promedio", "importance": 0.55, "standardized_beta": 0.55, "method": "standardized_ols_coef"}
+        ],
+        reproducibility_verified=True,
+    )
+    validation = ValidationCardArtifact(
+        project_slug=spec.project_slug,
+        decision=ReviewerDecision.APPROVE_MODEL,
+        leakage_audit_passed=True,
+        baseline_comparison_summary="Ridge reduce el MAE frente a la media histórica.",
+        citizen_impact_translation="Permite comparar cobertura regional con datos abiertos verificados.",
+        limitations=["Serie acotada a 2 años."],
+        model_card_path="docs/MODEL_CARD.md",
+    )
+    col_labels = {
+        "anio": "Año",
+        "codigo_region": "Código Región",
+        "cod_comuna": "Código Comuna",
+        "cut_comuna": "Código CUT Comuna",
+        "region": "Región",
+        "total_beneficiarios": "Total Beneficiarios",
+        "monto_promedio": "Monto Promedio (CLP)",
+    }
+
+    bundle = _build_precomputed_vercel_bundle(
+        workspace_dir=ws,
+        problem_spec=spec,
+        data_manifest=manifest,
+        eda_report=eda,
+        modeling_result=modeling,
+        validation_card=validation,
+        column_labels=col_labels,
+    )
+    assert bundle["category_column"] == "region"
+    assert set(bundle["precomputed_rankings"].keys()) == {"total_beneficiarios", "monto_promedio"}
+
+    # Verify standalone build_bundle.py produces the exact same clean ranking keys
+    (ws / "app" / "data" / "bundle_meta.json").write_text(
+        json.dumps({"metadata": bundle["metadata"], "column_labels": col_labels}),
+        encoding="utf-8",
+    )
+    build_bundle_path = ws / "src" / "app" / "build_bundle.py"
+    build_bundle_path.write_text(_render_build_bundle_py(), encoding="utf-8")
+    ns: dict[str, object] = {"__file__": str(build_bundle_path)}
+    exec(compile(build_bundle_path.read_text(encoding="utf-8"), str(build_bundle_path), "exec"), ns)
+    rebuilt = ns["build_bundle"](ws)  # type: ignore[operator]
+    assert set(rebuilt["precomputed_rankings"].keys()) == {"total_beneficiarios", "monto_promedio"}
+
+    # 4. End-to-end Playwright check: #ranking-metric-select never exposes geographic codes
+    (ws / "app" / "data" / "bundle.json").write_text(
+        json.dumps(bundle, ensure_ascii=False), encoding="utf-8"
+    )
+    (ws / "app" / "data" / "app_spec.json").write_text(
+        json.dumps({"primary_view": "ranking", "default_metric": "total_beneficiarios"}),
+        encoding="utf-8",
+    )
+    env = Environment(loader=FileSystemLoader(str(TPL)), autoescape=False)
+    tpl_ctx = {
+        "project_slug": spec.project_slug,
+        "title": spec.title,
+        "executive_tagline": "Análisis regional reproducible de cobertura social.",
+        "executive_question": spec.executive_question,
+        "split_strategy_label": "Inferencia Estadística / Benchmark Agrupado",
+        "row_count_clean": 4,
+        "temporal_coverage": "2024-2025",
+        "primary_metric_name": "MAE",
+        "baseline_metric_value": 95000.0,
+        "baseline_metric_display": "95,0 K",
+        "best_model_name": "Ridge_Econometric_L2",
+        "best_model_display_name": "Regresión Ridge (L2)",
+        "best_model_metric_value": 48000.0,
+        "best_model_metric_display": "48,0 K",
+        "best_model_r2": 0.62,
+        "best_model_r2_display": "0,62",
+        "target_label": "Total Beneficiarios",
+        "verified_files": manifest.verified_files,
+        "headline_finding": "Cobertura concentrada en la Región Metropolitana.",
+        "citizen_impact_translation": validation.citizen_impact_translation,
+        "show_citizen_impact": True,
+        "baseline_comparison_summary": validation.baseline_comparison_summary,
+        "sources_aggregated_note": None,
+        "author_name": "Sebastian Urzua",
+        "github_url": "https://github.com/surzua/cobertura-regional-chile",
+    }
+    (ws / "app" / "index.html").write_text(
+        env.get_template("index.html.j2").render(**tpl_ctx), encoding="utf-8"
+    )
+    (ws / "app" / "app.js").write_text(
+        env.get_template("app.js.j2").render(**tpl_ctx), encoding="utf-8"
+    )
+
+    with _serve_local_app(ws, "vercel") as url:
+        audit = audit_url_with_browser(
+            url,
+            expected_categories=load_expected_categories(ws) or None,
+        )
+        assert audit.deterministic_passed, [f.model_dump() for f in audit.findings]
+        assert not any(f.code == "GEO_CODE_IN_RANKING" for f in audit.findings)
+
+        exe = find_browser_executable()
+        launch_kw = {"headless": True, **({"executable_path": exe} if exe else {})}
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(**launch_kw)
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(url, wait_until="networkidle")
+            page.wait_for_timeout(400)
+            assert page.locator("#ranking").is_visible()
+            opt_vals = page.locator("#ranking-metric-select option").evaluate_all(
+                "els => els.map(e => e.value)"
+            )
+            assert set(opt_vals) == {"total_beneficiarios", "monto_promedio"}
+            browser.close()
+
+
+
 

@@ -252,6 +252,399 @@ def _compute_proxy_feature_correlations(
         if abs(r_val) > threshold:
             flagged.append((col, r_val))
     return flagged
+_CALENDAR_OR_INDEX_COLS: frozenset[str] = frozenset(
+    {
+        "year",
+        "anio",
+        "ano",
+        "año",
+        "month",
+        "mes",
+        "quarter",
+        "trimestre",
+        "day",
+        "dia",
+        "día",
+        "week",
+        "semana",
+        "time_index",
+        "row_order_index",
+        "index",
+        "idx",
+    }
+)
+_LAG_OR_ROLLING_HINTS: tuple[str, ...] = (
+    "_lag",
+    "lag_",
+    "rezago",
+    "_prev",
+    "prev_",
+    "_roll",
+    "roll_",
+    "_t_1",
+    "_t_2",
+    "_shifted",
+)
+_NON_LEAKAGE_PHRASES: frozenset[str] = frozenset(
+    {
+        "ninguno",
+        "ninguna",
+        "none",
+        "n/a",
+        "na",
+        "sin hallazgos",
+        "sin hallazgos adicionales",
+        "sin leakage",
+        "no leakage",
+        "no se detectó leakage",
+        "no se detecto leakage",
+        "no se detectaron fugas",
+        "cero leakage",
+    }
+)
+
+
+def _is_calendar_or_lag_column(col: str) -> bool:
+    low = col.strip().lower()
+    if low in _CALENDAR_OR_INDEX_COLS:
+        return True
+    return any(tok in low for tok in _LAG_OR_ROLLING_HINTS)
+
+
+def _pearson_r(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) < 15 or len(xs) != len(ys):
+        return None
+    n = len(xs)
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    den_x = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    den_y = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if den_x == 0.0 or den_y == 0.0:
+        return None
+    r_val = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=False)) / (den_x * den_y)
+    return r_val if math.isfinite(r_val) else None
+
+
+def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float] | None:
+    """Solve Ax = b via Gaussian elimination with partial pivoting (pure stdlib)."""
+    n = len(b)
+    mat = [[*row, b[i]] for i, row in enumerate(a)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(mat[r][col]))
+        if abs(mat[pivot][col]) < 1e-12:
+            return None
+        if pivot != col:
+            mat[col], mat[pivot] = mat[pivot], mat[col]
+        piv_val = mat[col][col]
+        for j in range(col, n + 1):
+            mat[col][j] /= piv_val
+        for r in range(n):
+            if r == col:
+                continue
+            factor = mat[r][col]
+            if factor == 0.0:
+                continue
+            for j in range(col, n + 1):
+                mat[r][j] -= factor * mat[col][j]
+    sol = [mat[i][n] for i in range(n)]
+    return sol if all(math.isfinite(v) for v in sol) else None
+
+
+def _standardized_ols_r2(
+    cols_x: list[list[float]], ys: list[float]
+) -> tuple[float, list[float]] | None:
+    """Fit standardized OLS y ~ X (pure stdlib) and return (R², [|beta_j|, ...])."""
+    k = len(cols_x)
+    n = len(ys)
+    if k == 0 or n < max(15, k + 5):
+        return None
+    my = sum(ys) / n
+    sy = math.sqrt(sum((y - my) ** 2 for y in ys) / n)
+    if sy <= 1e-12:
+        return None
+    y_std = [(y - my) / sy for y in ys]
+
+    x_std: list[list[float]] = []
+    for col in cols_x:
+        mx = sum(col) / n
+        sx = math.sqrt(sum((v - mx) ** 2 for v in col) / n)
+        if sx <= 1e-12:
+            return None
+        x_std.append([(v - mx) / sx for v in col])
+
+    xtx: list[list[float]] = [[0.0] * k for _ in range(k)]
+    xty: list[float] = [0.0] * k
+    for i in range(k):
+        xi = x_std[i]
+        xty[i] = sum(xi[t] * y_std[t] for t in range(n))
+        for j in range(i, k):
+            xj = x_std[j]
+            dot = sum(xi[t] * xj[t] for t in range(n))
+            xtx[i][j] = dot
+            xtx[j][i] = dot
+        xtx[i][i] += 1e-8  # tiny ridge for numerical stability on exact collinearity
+
+    betas = _solve_linear_system(xtx, xty)
+    if betas is None:
+        return None
+
+    ss_res = 0.0
+    for t in range(n):
+        pred = sum(betas[j] * x_std[j][t] for j in range(k))
+        err = y_std[t] - pred
+        ss_res += err * err
+    r2 = 1.0 - (ss_res / float(n))
+    if not math.isfinite(r2):
+        return None
+    return r2, [abs(b) for b in betas]
+
+
+def _normalize_proportion_series(vals: list[float]) -> list[float] | None:
+    """Return values normalized to [0, 1] when a series represents proportions or percentages."""
+    if not vals:
+        return None
+    lo = min(vals)
+    hi = max(vals)
+    if lo < -1e-6 or hi <= 0.0:
+        return None
+    if hi <= 1.001:
+        return vals
+    if hi <= 100.01:
+        return [v / 100.0 for v in vals]
+    return None
+
+
+def _detect_target_component_leakage(
+    dataset_csv: Path,
+    target_col: str,
+    *,
+    active_features: set[str] | None = None,
+    pair_r_threshold: float = 0.988,
+    linear_r2_threshold: float = 0.992,
+) -> list[tuple[list[str], str, float]]:
+    """Detect multivariate/algebraic target-component reconstructions (e.g. n_hombres + prop_mujeres -> total)."""
+    if not dataset_csv.is_file() or not target_col:
+        return []
+    try:
+        with dataset_csv.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+            reader = csv.DictReader(handle)
+            cols = list(reader.fieldnames or [])
+            rows = list(reader)
+    except OSError:
+        return []
+
+    target_actual = next((c for c in cols if c.lower() == target_col.lower()), None)
+    if target_actual is None or len(rows) < 15:
+        return []
+
+    def _f(v: Any) -> float | None:
+        try:
+            x = float(str(v).strip())
+            return x if math.isfinite(x) else None
+        except (TypeError, ValueError):
+            return None
+
+    y_all = [_f(r.get(target_actual)) for r in rows]
+
+    # Collect numeric, non-calendar, non-lag candidate columns actually used by the model
+    candidates: list[str] = []
+    col_vals: dict[str, list[float | None]] = {}
+    uni_abs_r: dict[str, float] = {}
+    for col in cols:
+        if col == target_actual or _is_calendar_or_lag_column(col):
+            continue
+        if active_features and col.lower() not in active_features:
+            continue
+        parsed = [_f(r.get(col)) for r in rows]
+        xs: list[float] = []
+        ys: list[float] = []
+        for xv, yv in zip(parsed, y_all, strict=False):
+            if xv is not None and yv is not None:
+                xs.append(xv)
+                ys.append(yv)
+        r_uni = _pearson_r(xs, ys)
+        if r_uni is None:
+            continue
+        candidates.append(col)
+        col_vals[col] = parsed
+        uni_abs_r[col] = abs(r_uni)
+        if len(candidates) >= 25:
+            break
+
+    if len(candidates) < 2:
+        return []
+
+    hits: list[tuple[list[str], str, float]] = []
+
+    # 1. Pairwise additive, multiplicative, ratio, share, and proportion-complement identities
+    for idx_a in range(len(candidates)):
+        col_a = candidates[idx_a]
+        va_all = col_vals[col_a]
+        for idx_b in range(idx_a + 1, len(candidates)):
+            col_b = candidates[idx_b]
+            vb_all = col_vals[col_b]
+
+            ys: list[float] = []
+            xa: list[float] = []
+            xb: list[float] = []
+            for yv, av, bv in zip(y_all, va_all, vb_all, strict=False):
+                if yv is not None and av is not None and bv is not None:
+                    ys.append(yv)
+                    xa.append(av)
+                    xb.append(bv)
+            if len(ys) < 15:
+                continue
+
+            base_r = max(uni_abs_r[col_a], uni_abs_r[col_b])
+            best_score = 0.0
+            best_desc = ""
+
+            # 1a. Linear combination: y ~ 1 + a + b (e.g. total = n_hombres + n_mujeres)
+            lin = _standardized_ols_r2([xa, xb], ys)
+            if lin is not None:
+                r2_lin, betas_lin = lin
+                r_lin = math.sqrt(max(0.0, r2_lin))
+                both_contribute = min(betas_lin) >= 0.04
+                if r2_lin >= linear_r2_threshold and (
+                    r_lin > base_r + 0.004 or (r2_lin >= 0.998 and both_contribute)
+                ):
+                    best_score = r_lin
+                    best_desc = f"linear combination R²={r2_lin:.4f}"
+
+            # 1b. Zero-free-parameter algebraic identities
+            formulas: list[tuple[str, list[float], list[float]]] = []
+            formulas.append(("product (a * b)", [a * b for a, b in zip(xa, xb, strict=False)], ys))
+
+            div_ab_x, div_ab_y = [], []
+            div_ba_x, div_ba_y = [], []
+            sh_a_x, sh_a_y = [], []
+            sh_b_x, sh_b_y = [], []
+            for a, b, y in zip(xa, xb, ys, strict=False):
+                if abs(b) > 1e-9:
+                    div_ab_x.append(a / b)
+                    div_ab_y.append(y)
+                if abs(a) > 1e-9:
+                    div_ba_x.append(b / a)
+                    div_ba_y.append(y)
+                if abs(a + b) > 1e-9:
+                    sh_a_x.append(a / (a + b))
+                    sh_a_y.append(y)
+                    sh_b_x.append(b / (a + b))
+                    sh_b_y.append(y)
+            formulas.extend(
+                [
+                    ("ratio (a / b)", div_ab_x, div_ab_y),
+                    ("ratio (b / a)", div_ba_x, div_ba_y),
+                    ("share (a / (a + b))", sh_a_x, sh_a_y),
+                    ("share (b / (a + b))", sh_b_x, sh_b_y),
+                ]
+            )
+
+            # Proportion-complement identities (catches n_hombres + proporcion_mujeres -> total or n_mujeres)
+            for num_name, num_vals, prop_vals in (
+                (col_a, xa, _normalize_proportion_series(xb)),
+                (col_b, xb, _normalize_proportion_series(xa)),
+            ):
+                if prop_vals is None:
+                    continue
+                c_inv_x, c_inv_y = [], []
+                c_mul_x, c_mul_y = [], []
+                c_odds_x, c_odds_y = [], []
+                c_iodds_x, c_iodds_y = [], []
+                for nv, pv, y in zip(num_vals, prop_vals, ys, strict=False):
+                    c_mul_x.append(nv * (1.0 - pv))
+                    c_mul_y.append(y)
+                    if (1.0 - pv) > 1e-6:
+                        c_inv_x.append(nv / (1.0 - pv))
+                        c_inv_y.append(y)
+                        c_odds_x.append(nv * pv / (1.0 - pv))
+                        c_odds_y.append(y)
+                    if pv > 1e-6:
+                        c_iodds_x.append(nv * (1.0 - pv) / pv)
+                        c_iodds_y.append(y)
+                formulas.extend(
+                    [
+                        (f"proportion complement ({num_name} / (1 - p))", c_inv_x, c_inv_y),
+                        (f"complement product ({num_name} * (1 - p))", c_mul_x, c_mul_y),
+                        (f"proportion odds ({num_name} * p / (1 - p))", c_odds_x, c_odds_y),
+                        (f"inverse proportion odds ({num_name} * (1 - p) / p)", c_iodds_x, c_iodds_y),
+                    ]
+                )
+
+            for desc, fx, fy in formulas:
+                r_f = _pearson_r(fx, fy)
+                if r_f is None:
+                    continue
+                abs_rf = abs(r_f)
+                if (
+                    abs_rf >= pair_r_threshold
+                    and (abs_rf > base_r + 0.004 or (abs_rf >= 0.999 and abs_rf > base_r + 0.0005))
+                    and abs_rf > best_score
+                ):
+                    best_score = abs_rf
+                    best_desc = f"{desc}, |r|={abs_rf:.4f}"
+
+            # 1c. Log-linear identity: log(y) ~ log(a) + log(b) for positive variables
+            if not best_desc and min(ys) > 0.0 and min(xa) > 0.0 and min(xb) > 0.0:
+                log_ols = _standardized_ols_r2(
+                    [[math.log(v) for v in xa], [math.log(v) for v in xb]],
+                    [math.log(v) for v in ys],
+                )
+                if log_ols is not None:
+                    r2_log, betas_log = log_ols
+                    r_log = math.sqrt(max(0.0, r2_log))
+                    if (
+                        r2_log >= linear_r2_threshold
+                        and r_log > base_r + 0.005
+                        and min(betas_log) >= 0.05
+                    ):
+                        best_score = r_log
+                        best_desc = f"log-linear multiplicative identity R²={r2_log:.4f}"
+
+            if best_desc:
+                hits.append(([col_a, col_b], best_desc, best_score))
+
+    # 2. Multi-feature linear decomposition (e.g. total = part_1 + part_2 + part_3)
+    if not hits and 3 <= len(candidates) <= 12:
+        aligned_idx = [
+            i
+            for i in range(len(rows))
+            if y_all[i] is not None and all(col_vals[c][i] is not None for c in candidates)
+        ]
+        if len(aligned_idx) >= max(20, 3 * len(candidates)):
+            ys_m = [float(y_all[i]) for i in aligned_idx if y_all[i] is not None]
+            xs_m = [[float(col_vals[c][i]) for i in aligned_idx] for c in candidates]  # type: ignore[arg-type]
+            multi = _standardized_ols_r2(xs_m, ys_m)
+            if multi is not None:
+                r2_m, betas_m = multi
+                max_uni_r2 = max(uni_abs_r[c] ** 2 for c in candidates)
+                if r2_m >= 0.995 and r2_m > max_uni_r2 + 0.01:
+                    contrib_cols = [
+                        c for c, b in zip(candidates, betas_m, strict=False) if b >= 0.05
+                    ] or candidates[:4]
+                    hits.append(
+                        (
+                            contrib_cols,
+                            f"multivariate linear decomposition R²={r2_m:.4f}",
+                            math.sqrt(max(0.0, r2_m)),
+                        )
+                    )
+
+    return hits
+
+
+def _has_substantive_llm_leakage_finding(findings: list[str]) -> bool:
+    """Return True when the LLM reviewer reported at least one concrete leakage finding."""
+    for item in findings:
+        cleaned = " ".join((item or "").strip().lower().split()).rstrip(".")
+        if not cleaned or cleaned in _NON_LEAKAGE_PHRASES:
+            continue
+        if cleaned.startswith(("sin hallazgo", "no se detect", "ningun", "none", "no leakage")):
+            continue
+        return True
+    return False
+
+
 def _is_inside_pipeline_call(node: ast.AST, parent_map: dict[ast.AST, ast.AST]) -> bool:
     cur = parent_map.get(node)
     while cur is not None:
@@ -776,13 +1169,21 @@ def audit_modeling_workspace(
             str(item.get("feature") or item.get("name") or "").strip().lower().split("__")[-1]
             for item in modeling_result.top_features_or_shap
         }
+        raw_feature_names = metrics_raw.get("feature_names")
+        active_feature_names = {
+            str(fn).strip().lower().split("__")[-1]
+            for fn in (raw_feature_names if isinstance(raw_feature_names, list) else [])
+            if str(fn).strip()
+        } | {f for f in top_feat_stripped if f}
+
+        clean_csv_path = workspace_dir / "data" / "processed" / "dataset_clean.csv"
         proxy_hits = _compute_proxy_feature_correlations(
-            workspace_dir / "data" / "processed" / "dataset_clean.csv",
+            clean_csv_path,
             target_col,
             threshold=0.985,
         )
         for col_name, r_val in proxy_hits:
-            if not top_feat_stripped or col_name.lower() in top_feat_stripped:
+            if not active_feature_names or col_name.lower() in active_feature_names:
                 findings.append(
                     AuditFinding(
                         code="NEAR_PERFECT_PROXY_FEATURE",
@@ -794,6 +1195,28 @@ def audit_modeling_workspace(
                         ),
                     )
                 )
+
+        # Numerical Check 4c: Multivariate / algebraic target-component leakage
+        # (e.g. n_hombres + proporcion_mujeres reconstructing total_beneficiarios or n_mujeres)
+        component_hits = _detect_target_component_leakage(
+            clean_csv_path,
+            target_col,
+            active_features=active_feature_names or None,
+        )
+        for involved_cols, formula_desc, _score in component_hits:
+            cols_str = ", ".join(f"`{c}`" for c in involved_cols)
+            findings.append(
+                AuditFinding(
+                    code="TARGET_COMPONENT_LEAKAGE",
+                    severity="critical",
+                    location="data/processed/dataset_clean.csv",
+                    message=(
+                        f"Target-component leakage detected: features {cols_str} reconstruct target "
+                        f"`{target_col}` ({formula_desc}). Exclude contemporaneous target components "
+                        f"and derived proportions ({cols_str}) via `exclude_columns`."
+                    ),
+                )
+            )
 
     # Numerical Check 5: Baseline honesty comparison
     primary_metric_name = (
@@ -914,6 +1337,7 @@ TU MISIÓN:
 
 REGLA ABSOLUTA:
 - Jamás inventes métricas ni afirmes que un modelo superó al baseline si los números reales no lo respaldan.
+- Audita SIEMPRE fuga estructural/semántica de **componentes del target** (ej. subtotales o particiones contemporáneas como `n_hombres`/`n_mujeres`, proporciones/tasas derivadas del target como `proporcion_mujeres`, o identidades contables que reconstruyan el target). Si existe tal fuga, DEBES devolver `decision="RETRY_MODELING"`, listar las columnas culpables en `additional_leakage_findings` y ordenar excluirlas en `retry_instructions` (`exclude_columns`).
 - Verifica estrictamente las UNIDADES reales de la variable objetivo (`target_column`): por ejemplo, si el target es `uf`, su valor y su RMSE/MAE están en **pesos chilenos (CLP)**, nunca en "UF".
 - Si `R² < 0` o los `p_value` de las variables son `>= 0.05`, decláralo explícitamente y jamás afirmes causalidad ni que una variable es "el principal determinante" de un resultado que no está en el dataset.
 - Si `deterministic_audit.leakage_audit_passed` es `false`, NO puedes aprobar el modelo (`APPROVE_MODEL` está prohibido).
@@ -1108,13 +1532,46 @@ def _enforce_deterministic_policy(
         if cleaned and cleaned not in all_findings:
             all_findings.append(f"[LLM_REVIEW] {cleaned}")
 
-    # Once already pivoted to descriptive_inference with verified zero leakage, NEVER bounce back to RETRY_MODELING
-    if (already_pivoted or modeling_result.split_strategy == "descriptive_inference") and det_leakage_passed:
-        return ReviewerDecision.APPROVE_MODEL, True, all_findings, None
-
     # Deterministic failure (leakage or baseline miss) always wins
     if det_decision != ReviewerDecision.APPROVE_MODEL:
         return det_decision, det_leakage_passed, all_findings, llm_review.retry_instructions or det_retry
+
+    can_retry = modeling_attempt <= max_review_retries
+    has_llm_leakage = _has_substantive_llm_leakage_finding(llm_review.additional_leakage_findings)
+    llm_blocks_for_leakage = has_llm_leakage and (
+        llm_review.decision != ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT
+    )
+
+    # Hard Guardrail: substantive semantic/target-component leakage flagged by the senior LLM reviewer
+    # MUST block approval (even in descriptive_inference or when LLM forgot to flip decision to RETRY_MODELING)
+    if llm_blocks_for_leakage:
+        leak_summary = "; ".join(llm_review.additional_leakage_findings[:3])
+        retry_instr = (
+            llm_review.retry_instructions
+            or f"Corrige obligatoriamente el leakage de componentes del target detectado por el Revisor Escéptico: {leak_summary}"
+        )
+        if can_retry:
+            return ReviewerDecision.RETRY_MODELING, False, all_findings, retry_instr
+        if not already_pivoted:
+            return (
+                ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT,
+                False,
+                all_findings,
+                f"Reintentos agotados con leakage semántico ({leak_summary}). Pivota a inferencia descriptiva excluyendo esas columnas.",
+            )
+        return ReviewerDecision.RETRY_MODELING, False, all_findings, retry_instr
+
+    # Respect an explicit LLM RETRY_MODELING decision while retry budget remains
+    if llm_review.decision == ReviewerDecision.RETRY_MODELING and can_retry:
+        retry_instr = (
+            llm_review.retry_instructions
+            or "Corrige los problemas metodológicos o de selección de variables reportados por el Revisor Escéptico."
+        )
+        return ReviewerDecision.RETRY_MODELING, det_leakage_passed, all_findings, retry_instr
+
+    # Once already pivoted to descriptive_inference with verified zero leakage, NEVER bounce back to RETRY_MODELING
+    if (already_pivoted or modeling_result.split_strategy == "descriptive_inference") and det_leakage_passed:
+        return ReviewerDecision.APPROVE_MODEL, True, all_findings, None
 
     # Deterministic audit approved predictive model; honor an explicit LLM pivot request only if not yet pivoted
     if llm_review.decision == ReviewerDecision.PIVOT_TO_STATISTICAL_INSIGHT and not already_pivoted:
@@ -1361,11 +1818,16 @@ class SkepticalSeniorReviewerAgent(BaseAgent):
             }
 
             user_prompt = (
-                "La auditoría determinista AST + numérica ya validó este análisis. "
-                "Redacta los textos honestos y rigurosos para `docs/MODEL_CARD.md` en español "
-                "(comparación contra baseline, impacto ciudadano, metodología y limitaciones)."
+                "La auditoría determinista AST + numérica pasó los chequeos automáticos, pero aún debes "
+                "auditar rigurosamente cualquier fuga semántica o estructural de componentes del target "
+                "(por ejemplo: subtotales contemporáneos como `n_hombres`/`n_mujeres`, proporciones o tasas "
+                "derivadas del target como `proporcion_mujeres`, o identidades contables que reconstruyan el target). "
+                "Si detectas leakage de componentes del target, devuelve `decision='RETRY_MODELING'`, enumera "
+                "las columnas exactas en `additional_leakage_findings` e indica excluirlas en `retry_instructions`. "
+                "Si no existe leakage, devuelve `decision='APPROVE_MODEL'` con `additional_leakage_findings=[]` "
+                "y redacta los textos honestos y rigurosos para `docs/MODEL_CARD.md` en español."
                 + (
-                    " NOTA: `already_pivoted=true` (modo inferencia estadística/descriptiva aprobada)."
+                    " NOTA: `already_pivoted=true` (modo inferencia estadística/descriptiva; bloquea solo si persiste leakage)."
                     if already_pivoted
                     else ""
                 )

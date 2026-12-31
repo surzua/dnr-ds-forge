@@ -1221,3 +1221,220 @@ def test_engine_layer3_pivots_to_statistical_insight_when_ml_cannot_beat_baselin
     assert res.workspace_dir is not None
     card_text = (res.workspace_dir / "docs" / "MODEL_CARD.md").read_text(encoding="utf-8")
     assert "Pivote honesto a Inferencia Estadística / Descriptiva" in card_text
+
+
+# =============================================================================
+# 5. Target-Component Leakage Blocking (Deterministic + LLM Semantic Policy)
+# =============================================================================
+
+
+def test_audit_blocks_bono_marzo_target_component_leakage_n_hombres_plus_proporcion_mujeres(
+    tmp_path: Path,
+) -> None:
+    """Reproduces bono-marzo-2027-forecast-cobertura: n_hombres + proporcion_mujeres -> total_beneficiarios."""
+    ws = tmp_path / "bono_marzo_leak"
+    (ws / "data" / "processed").mkdir(parents=True)
+    (ws / "models").mkdir(parents=True)
+    (ws / "src" / "features").mkdir(parents=True)
+    (ws / "src" / "models").mkdir(parents=True)
+    (ws / "src" / "features" / "build_features.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "src" / "models" / "train.py").write_text("y = 1\n", encoding="utf-8")
+
+    # Varying gender shares (0.28..0.76) so univariate r(n_hombres, total) < 0.90 (passes univariate check!)
+    # yet total_beneficiarios = n_hombres / (1 - proporcion_mujeres) and n_mujeres = total - n_hombres.
+    rows = ["anio,codigo_region,region,poblacion_objetivo,n_hombres,n_mujeres,proporcion_mujeres,total_beneficiarios"]
+    for i in range(40):
+        total = 1000 + (i % 10) * 450 + (i // 10) * 300
+        prop_m = round(0.28 + ((i * 7) % 13) * 0.04, 4)
+        n_m = round(total * prop_m, 2)
+        n_h = round(total - n_m, 2)
+        pob_obj = round(total * (1.4 + (i % 5) * 0.25) + 500, 1)
+        rows.append(f"{2020 + (i % 5)},{(i % 16) + 1},Region_{i % 16},{pob_obj},{n_h},{n_m},{prop_m},{total}")
+    (ws / "data" / "processed" / "dataset_clean.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    spec = _sample_spec(split="grouped", task_family=DSTaskFamily.SUPERVISED_TABULAR)
+
+    # Case A: n_hombres + proporcion_mujeres -> total_beneficiarios (proportion-complement identity)
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "target_column": "total_beneficiarios",
+                "higher_is_better": False,
+                "feature_names": ["poblacion_objetivo", "n_hombres", "proporcion_mujeres"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mod_prop = _sample_modeling_result(
+        split_strategy="grouped",
+        baseline_mae=850.0,
+        best_mae=120.0,
+        best_r2=0.94,
+        top_features=[
+            {"feature": "n_hombres", "importance": 0.78, "method": "permutation_importance"},
+            {"feature": "proporcion_mujeres", "importance": 0.19, "method": "permutation_importance"},
+            {"feature": "poblacion_objetivo", "importance": 0.03, "method": "permutation_importance"},
+        ],
+    )
+    audit_prop = audit_modeling_workspace(
+        workspace_dir=ws,
+        problem_spec=spec,
+        modeling_result=mod_prop,
+    )
+    assert audit_prop.leakage_audit_passed is False
+    comp_findings = [f for f in audit_prop.critical_findings if f.code == "TARGET_COMPONENT_LEAKAGE"]
+    assert comp_findings, audit_prop.findings
+    assert any("n_hombres" in f.message and "proporcion_mujeres" in f.message for f in comp_findings)
+
+    # Case B: n_hombres + n_mujeres -> total_beneficiarios (exact additive decomposition)
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "target_column": "total_beneficiarios",
+                "higher_is_better": False,
+                "feature_names": ["n_hombres", "n_mujeres"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mod_add = _sample_modeling_result(
+        split_strategy="grouped",
+        baseline_mae=850.0,
+        best_mae=15.0,
+        best_r2=0.99,
+        top_features=[
+            {"feature": "n_hombres", "importance": 0.52, "method": "permutation_importance"},
+            {"feature": "n_mujeres", "importance": 0.48, "method": "permutation_importance"},
+        ],
+    )
+    audit_add = audit_modeling_workspace(
+        workspace_dir=ws,
+        problem_spec=spec,
+        modeling_result=mod_add,
+    )
+    assert audit_add.leakage_audit_passed is False
+    assert any(f.code == "TARGET_COMPONENT_LEAKAGE" for f in audit_add.critical_findings)
+
+    # Case C: n_hombres + proporcion_mujeres -> n_mujeres (proportion odds identity)
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "target_column": "n_mujeres",
+                "higher_is_better": False,
+                "feature_names": ["n_hombres", "proporcion_mujeres"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    audit_odds = audit_modeling_workspace(
+        workspace_dir=ws,
+        problem_spec=spec,
+        modeling_result=mod_prop,
+    )
+    assert audit_odds.leakage_audit_passed is False
+    assert any(f.code == "TARGET_COMPONENT_LEAKAGE" for f in audit_odds.critical_findings)
+
+    # Case D: Clean exogenous-only model (poblacion_objetivo + anio) -> NO false positive!
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps(
+            {
+                "target_column": "total_beneficiarios",
+                "higher_is_better": False,
+                "feature_names": ["anio", "poblacion_objetivo"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mod_clean = _sample_modeling_result(
+        split_strategy="grouped",
+        baseline_mae=850.0,
+        best_mae=420.0,
+        best_r2=0.72,
+        top_features=[
+            {"feature": "poblacion_objetivo", "importance": 0.85, "method": "permutation_importance"},
+            {"feature": "anio", "importance": 0.15, "method": "permutation_importance"},
+        ],
+    )
+    audit_clean = audit_modeling_workspace(
+        workspace_dir=ws,
+        problem_spec=spec,
+        modeling_result=mod_clean,
+    )
+    assert audit_clean.leakage_audit_passed is True
+    assert not any(f.code == "TARGET_COMPONENT_LEAKAGE" for f in audit_clean.findings)
+
+
+def test_reviewer_enforces_llm_semantic_leakage_block_even_when_deterministic_passes(
+    tmp_path: Path,
+) -> None:
+    """When deterministic checks pass, LLM-detected semantic target-component leakage MUST block approval."""
+    settings = _test_settings(tmp_path, max_review_retries=2)
+    spec = _sample_spec(split="temporal")
+    ws = settings.workspaces_dir / spec.project_slug
+    eda = _sample_eda_report(ws)
+    (ws / "models").mkdir(parents=True, exist_ok=True)
+    (ws / "models" / "modeling_metrics.json").write_text(
+        json.dumps({"target_column": "duracion_horas", "higher_is_better": False}),
+        encoding="utf-8",
+    )
+    good_res = _sample_modeling_result(baseline_mae=2.10, best_mae=0.85, best_r2=0.78)
+
+    # Even if LLM mistakenly leaves decision=APPROVE_MODEL while listing concrete leakage in
+    # additional_leakage_findings, Agent 5 MUST block and return RETRY_MODELING with leakage_audit_passed=False.
+    leaky_llm_payload = _review_narrative_payload("APPROVE_MODEL")
+    leaky_llm_payload["additional_leakage_findings"] = [
+        "Las columnas `n_hombres` y `proporcion_mujeres` son componentes contemporáneos del target y causan data leakage."
+    ]
+    leaky_llm_payload["retry_instructions"] = (
+        "Excluye `n_hombres` y `proporcion_mujeres` en `exclude_columns` y reentrena con variables exógenas."
+    )
+
+    # Test 1: Predictive mode, attempt 1 -> RETRY_MODELING + leakage_audit_passed=False
+    router1 = _ScriptedRouter(settings, responses=[leaky_llm_payload])
+    run_dir1 = tmp_path / "runs" / "r_sem_leak_1"
+    ctx1 = AgentContext(
+        run_id="r_sem_leak_1",
+        run_dir=run_dir1,
+        artifacts_dir=run_dir1 / "artifacts",
+        settings=settings,
+        router=router1,
+        checkpoint=RunCheckpoint(run_id="r_sem_leak_1"),
+    )
+    card1, _ = SkepticalSeniorReviewerAgent(ctx1).run(
+        problem_spec=spec,
+        eda_report=eda,
+        modeling_result=good_res,
+        workspace_dir=ws,
+        modeling_attempt=1,
+    )
+    assert card1.decision == ReviewerDecision.RETRY_MODELING
+    assert card1.leakage_audit_passed is False
+    assert card1.retry_instructions is not None and "n_hombres" in card1.retry_instructions
+
+    # Test 2: Already pivoted (descriptive_inference) + retries exhausted -> STILL blocked (RETRY_MODELING, False)
+    desc_res = _sample_modeling_result(
+        split_strategy="descriptive_inference",
+        baseline_mae=2.10,
+        best_mae=0.85,
+        best_r2=0.78,
+    )
+    router2 = _ScriptedRouter(settings, responses=[leaky_llm_payload])
+    run_dir2 = tmp_path / "runs" / "r_sem_leak_2"
+    ctx2 = AgentContext(
+        run_id="r_sem_leak_2",
+        run_dir=run_dir2,
+        artifacts_dir=run_dir2 / "artifacts",
+        settings=settings,
+        router=router2,
+        checkpoint=RunCheckpoint(run_id="r_sem_leak_2"),
+    )
+    card2, _ = SkepticalSeniorReviewerAgent(ctx2).run(
+        problem_spec=spec,
+        eda_report=eda,
+        modeling_result=desc_res,
+        workspace_dir=ws,
+        modeling_attempt=3,
+        already_pivoted=True,
+    )
+    assert card2.decision == ReviewerDecision.RETRY_MODELING
+    assert card2.leakage_audit_passed is False

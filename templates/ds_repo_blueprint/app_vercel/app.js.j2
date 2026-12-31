@@ -8,6 +8,29 @@ const NUMBER_FMT = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 2 });
 const INT_FMT = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 0 });
 const DATE_LIKE_RE = /^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[T\s]\d{2}:\d{2}.*)?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}[-\s]?Q[1-4])$/i;
 const TIME_COL_RE = /^(year|anio|ano|año|fecha|date|periodo|period|month|mes|timestamp)$/i;
+const NON_RANKING_EXACT = new Set([
+  "year", "anio", "ano", "año", "month", "mes", "quarter", "trimestre",
+  "day", "dia", "día", "week", "semana", "periodo", "period", "fecha",
+  "date", "timestamp", "time_index", "row_order_index", "index", "idx",
+  "id", "row_id", "record_id", "uuid", "cut", "codigo", "código", "code",
+  "cod", "fips", "geoid", "geo_id", "zip", "zipcode", "zip_code",
+  "postal_code", "codigo_postal", "iso", "iso2", "iso3", "iso_code",
+  "iso_num", "ubigeo", "ine_code", "codigo_ine", "lat", "latitud",
+  "latitude", "lon", "lng", "longitud", "longitude",
+]);
+const NON_RANKING_PREFIX_RE = /^(?:cod|codigo|código|code|cut|id|geo|ine|zip|fips|iso)_/i;
+const NON_RANKING_SUFFIX_RE = /_(?:cod|codigo|código|code|cut|id|geo|ine|fips|iso|zip|postal)$/i;
+const GEO_NUMBER_CODE_RE =
+  /^(?:(?:num|nro|numero|número)_(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)|(?:region|región|reg|comuna|com|provincia|prov|pais|país|distrito|zona|territorio|circunscripcion)_(?:num|nro|numero|número))$/i;
+const GEO_CODE_TOKENS = new Set([
+  "cod", "codigo", "código", "code", "cut", "fips", "geoid", "ubigeo", "postal", "zip", "iso",
+]);
+const GEO_ENTITY_TOKENS = new Set([
+  "region", "región", "reg", "comuna", "com", "provincia", "prov",
+  "pais", "país", "country", "distrito", "circunscripcion",
+  "territorio", "territorial", "geo", "geografico", "geográfico",
+  "ine", "municipio", "county", "state", "estado", "ciudad", "city", "localidad",
+]);
 
 const MODEL_NAME_MAP = {
   NullMeanBenchmark: "Baseline: Media Histórica",
@@ -73,6 +96,21 @@ function humanizeModelName(row) {
 function isYearColumn(col) {
   const low = String(col || "").toLowerCase();
   return low === "year" || low === "anio" || low === "año";
+}
+
+function isNonRankingMetricColumn(col) {
+  const low = String(col || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[-\s]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!low || NON_RANKING_EXACT.has(low)) return true;
+  if (NON_RANKING_PREFIX_RE.test(low) || NON_RANKING_SUFFIX_RE.test(low)) return true;
+  if (GEO_NUMBER_CODE_RE.test(low)) return true;
+  const tokens = low.split("_");
+  const hasCode = tokens.some((t) => GEO_CODE_TOKENS.has(t));
+  const hasGeo = tokens.some((t) => GEO_ENTITY_TOKENS.has(t));
+  return hasCode && hasGeo;
 }
 
 function isDateLikeSeries(values) {
@@ -368,7 +406,7 @@ function setupTemporalChart(records, columns, labelMap, defaultMetric) {
 
   const timeCol = (columns || []).find((c) => TIME_COL_RE.test(c));
   const numericCols = (columns || []).filter((col) => {
-    if (col === timeCol || isYearColumn(col)) return false;
+    if (col === timeCol || isYearColumn(col) || isNonRankingMetricColumn(col)) return false;
     const nums = records.map((r) => r[col]).filter((v) => typeof v === "number" && Number.isFinite(v));
     return nums.length >= 3;
   });
@@ -500,12 +538,14 @@ function setupRankingChart(records, columns, categoryColumn, labelMap, precomput
     return;
   }
 
-  const precomputedKeys = Object.keys(precomputedRankings || {});
+  const precomputedKeys = Object.keys(precomputedRankings || {}).filter(
+    (col) => !isNonRankingMetricColumn(col)
+  );
   const numericCols =
     precomputedKeys.length > 0
       ? precomputedKeys
       : (columns || []).filter((col) => {
-          if (isYearColumn(col)) return false;
+          if (isYearColumn(col) || isNonRankingMetricColumn(col)) return false;
           const nums = records
             .map((r) => r[col])
             .filter((v) => typeof v === "number" && Number.isFinite(v));
